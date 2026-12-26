@@ -1,7 +1,7 @@
 # Membangun biner untuk tiap platform, lalu melampirkannya ke sebuah GitHub
 # Release berikut manifes dan checksum-nya.
 #
-# Dijalankan dengan mendorong tag `v*` (mis. `v0.6.5`), atau manual dari tab
+# Dijalankan dengan mendorong tag `v*` (mis. `v0.7.0`), atau manual dari tab
 # Actions: dijalankan manual, semuanya dibangun dan dicoba dipasang, tapi TIDAK
 # ada yang terbit. Yang terbit cuma dari tag, karena itu yang diputuskan orang.
 #

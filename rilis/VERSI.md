@@ -3,7 +3,7 @@
 JRG mengikuti [Semantic Versioning 2.0.0](https://semver.org/lang/id/).
 
 ```
-MAYOR.MINOR.TAMBALAN        contoh: 0.6.1
+MAYOR.MINOR.TAMBALAN        contoh: 0.7.0
 ```
 
 ## Apa yang dihitung "memutus"
@@ -37,7 +37,7 @@ melenceng.
 berubah lagi sebelum 1.0:
 
 - semantik nilai (nilai tidak pernah beralias),
-- tiga mesin menjawab sama,
+- semua mesin menjawab sama,
 - galat tidak pernah diam.
 
 Yang masih bisa berubah: nama dan tanda tangan di pustaka standar, dan sintaks
@@ -45,8 +45,8 @@ yang belum punya tes paritas.
 
 ## Yang menahan 1.0.0
 
-1. Backend LLVM belum menjalankan seluruh bahasa: sebar di pemanggilan, argumen bernama, konstruktor sebagai nilai, dan
-   pewarisan struct generik masih ditolak.
+1. Backend LLVM belum menjalankan seluruh bahasa: bilangan bulatnya 64 bit, dan satu tempat (variabel, elemen, field)
+   cuma bisa memegang satu jenis nilai.
 2. Belum ada registri paket pusat; dependensi diambil dari folder lokal atau repositori git.
 3. Urutan argumen di pustaka standar belum seragam antar-namespace (`re::` memakai `(pola, teks)`, sementara `str::` dan
    `arr::` memakai `(subjek, …)`).

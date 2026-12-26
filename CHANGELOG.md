@@ -4,9 +4,10 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), dan p
 [Semantic Versioning](https://semver.org/lang/id/). Selama versi `0.x`, perubahan yang memutus program lama masih
 mungkin terjadi; semuanya dicatat di bagian **Memutus**.
 
-## [0.6.5], biner baru
+## [0.7.0] — 2026-12-27
 
-Nomor versinya tetap; binernya diganti. Biner lama menjawab `jrgc 0.6.5`, yang baru `jrgc 0.6.5 (<tanggal>)`.
+`f32` dan `f128` sungguhan, vektor SIMD, biner `--release` dan `-g`, 21 modul `std/` baru, dan `--emit-llvm` yang tidak lagi
+menumpuk memori.
 
 ### Memutus
 

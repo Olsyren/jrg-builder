@@ -1,5 +1,5 @@
-Biner 0.6.5 di halaman ini sudah diganti dengan yang baru; nomornya tetap. Yang lama menjawab `jrgc 0.6.5`, yang baru
-`jrgc 0.6.5 (<tanggal>)`. Kalau JRG sudah terpasang, jalankan lagi pemasangnya:
+JRG 0.7.0 membawa `f32` dan `f128` sungguhan, vektor SIMD, biner `--release` dan `-g`, 21 modul `std/` baru, dan `--emit-llvm`
+yang tidak lagi menumpuk memori. Pasang atau perbarui dengan:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.sh | sh    # Linux, macOS, Termux

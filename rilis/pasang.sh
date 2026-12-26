@@ -13,7 +13,7 @@ while [ $# -gt 0 ]; do
     --versi) VERSI="$2"; shift 2 ;;
     --ke)    KE="$2"; KE_DIPILIH=1; shift 2 ;;
     --bantuan|-h)
-      echo "pakai: sh pasang.sh [--versi 0.6.5] [--ke folder]"
+      echo "pakai: sh pasang.sh [--versi 0.7.0] [--ke folder]"
       exit 0 ;;
     *) echo "pilihan tidak dikenal: $1" >&2; exit 2 ;;
   esac

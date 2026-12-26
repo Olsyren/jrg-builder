@@ -315,7 +315,7 @@ td code { white-space: nowrap; }
 <header class="kepala">
   <a class="merek" href="../index.html" aria-label="JRG++ beranda"><svg class="logo-jrg" viewBox="12 6 406 116" width="84" height="24" aria-hidden="true"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg></a>
   <nav class="situs" aria-label="Situs"><a class="aktif" aria-current="page" href="../web_dokumentasi/index.html">Dokumentasi</a><a href="../matematika_x_jrg/index.html">Matematika × JRG</a><a href="../profil.html">Profil</a></nav>
-  <span class="versi">v0.6.5</span>
+  <span class="versi">v0.7.0</span>
   <div class="kepala-kanan">
     <button class="tombol-cari" type="button" data-aksi="cari" aria-label="Cari"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Cari</span><kbd>/</kbd></button>
     <a class="tombol-bahasa" href="../../web_dokumentasi/pasang.html" hreflang="en" lang="en" aria-label="English">EN</a>
@@ -339,13 +339,13 @@ td code { white-space: nowrap; }
 <figure class="kode"><figcaption><span>terminal</span></figcaption><pre><code>curl -fsSL https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.sh | sh
 
 <span class="k-kom"># versi tertentu, atau folder lain</span>
-sh pasang.sh --versi 0.6.5 --ke /usr/local/bin</code></pre></figure>
+sh pasang.sh --versi 0.7.0 --ke /usr/local/bin</code></pre></figure>
 <p>Di Windows, lewat PowerShell. Checksum-nya juga diperiksa, dan foldernya langsung ditambahkan ke <code>PATH</code>:</p>
 <figure class="kode"><figcaption><span>terminal</span></figcaption><pre><code>irm https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.ps1 | iex</code></pre></figure>
 <p>Di Linux dan macOS, pastikan <code>~/.local/bin</code> ada di <code>PATH</code>. Lalu periksa:</p>
 <figure class="kode"><figcaption><span>terminal</span></figcaption><pre><code>jrgc --version</code></pre></figure>
 <h3 id="ikon-berkas"><a class="jangkar" href="#ikon-berkas">Ikon berkas</a></h3>
-<p>Di rilis sesudah 0.6.5, pemasangnya ikut mendaftarkan ikon, jadi berkas <code>.jrg</code> yang kamu buat tampil dengan logo JRG di pengelola berkas Linux, macOS, dan Windows. Di Linux, <code>jrgm.toml</code> juga punya ikonnya sendiri; berkas <code>.toml</code> milik program lain tidak ikut berubah.</p>
+<p>Sejak 0.7.0, pemasangnya ikut mendaftarkan ikon, jadi berkas <code>.jrg</code> yang kamu buat tampil dengan logo JRG di pengelola berkas Linux, macOS, dan Windows. Di Linux, <code>jrgm.toml</code> juga punya ikonnya sendiri; berkas <code>.toml</code> milik program lain tidak ikut berubah.</p>
 <p>Untuk mencabutnya, jalankan skrip ikon dari dalam arsip rilis:</p>
 <figure class="kode"><figcaption><span>terminal</span></figcaption><pre><code><span class="k-kom"># Linux, macOS</span>
 sh ikon/pasang.sh --copot
@@ -372,14 +372,14 @@ cargo build --release -j 1</code></pre></figure>
 <p><code>-j 1</code> penting di HP: build paralel bisa kehabisan memori di tahap optimisasi.</p>
 <h2 id="yang-opsional"><a class="jangkar" href="#yang-opsional">Yang opsional</a></h2>
 <p>JRG jalan tanpa apa pun di bawah ini. Masing-masing cuma dibutuhkan fitur tertentu.</p>
-<div class="tabel"><table><thead><tr><th>Fitur</th><th>Butuh</th></tr></thead><tbody><tr><td>mesin native (<code>--emit-llvm</code>)</td><td><code>clang</code>; kalau JRG dibangun dari sumber, juga toolchain Rust untuk membangun runtime-nya sekali</td></tr><tr><td><code>py::</code></td><td><code>python3</code></td></tr><tr><td><code>js::</code></td><td><code>node</code></td></tr><tr><td><code>php::</code></td><td><code>php</code> 8.0 ke atas</td></tr><tr><td><code>lua::</code></td><td><code>lua</code> 5.3 ke atas</td></tr><tr><td><code>jvm::</code>, <code>kotlin::</code></td><td>JDK (<code>libjvm.so</code>)</td></tr><tr><td><code>dotnet::</code></td><td>runtime .NET, misalnya <code>dotnet-sdk-8.0</code> (<code>libhostfxr</code>)</td></tr><tr><td><code>dok::db_*</code> (SQLite)</td><td><code>libsqlite3</code></td></tr><tr><td><code>suara::</code> (memutar bunyi)</td><td>PulseAudio atau PipeWire</td></tr><tr><td>jendela <code>Canvas</code></td><td>build dengan <code>--features canvas</code></td></tr><tr><td><code>jrgm apk</code></td><td>Android SDK dan NDK, atau <code>jrgm siapkan android</code></td></tr></tbody></table></div>
+<div class="tabel"><table><thead><tr><th>Fitur</th><th>Butuh</th></tr></thead><tbody><tr><td>mesin native (<code>--emit-llvm</code>)</td><td><code>clang</code>; kalau JRG dibangun dari sumber, juga toolchain Rust untuk membangun runtime-nya sekali</td></tr><tr><td><code>py::</code></td><td><code>python3</code></td></tr><tr><td><code>js::</code></td><td><code>node</code></td></tr><tr><td><code>php::</code></td><td><code>php</code> 8.0 ke atas</td></tr><tr><td><code>lua::</code></td><td><code>lua</code> 5.3 ke atas</td></tr><tr><td><code>jvm::</code>, <code>kotlin::</code></td><td>JDK (<code>libjvm.so</code>)</td></tr><tr><td><code>dotnet::</code></td><td>runtime .NET, misalnya <code>dotnet-sdk-8.0</code> (<code>libhostfxr</code>)</td></tr><tr><td><code>dok::db_*</code> (SQLite)</td><td><code>libsqlite3</code></td></tr><tr><td><code>suara::</code> (memutar bunyi)</td><td>PulseAudio atau PipeWire</td></tr><tr><td>jendela <code>Canvas</code></td><td>layar desktop; di Linux X11 atau Wayland</td></tr><tr><td><code>jrgm apk</code></td><td>Android SDK dan NDK, atau <code>jrgm siapkan android</code></td></tr></tbody></table></div>
 <h2 id="berkas-pertama"><a class="jangkar" href="#berkas-pertama">Berkas pertama</a></h2>
 <figure class="kode"><figcaption><span>terminal</span></figcaption><pre><code>echo &#x27;wok(&quot;halo&quot;)&#x27; &gt; halo.jrg
 jrgc halo.jrg</code></pre></figure>
 <p>Lanjut ke <a href="tur.html">Tur singkat</a>.</p>
 </article>
 <nav class="langkah" aria-label="Halaman berurutan"><a class="ke-kiri" href="index.html"><small>Sebelumnya</small><strong>Pengantar</strong></a><a class="ke-kanan" href="tur.html"><small>Berikutnya</small><strong>Tur singkat</strong></a></nav>
-<footer class="kaki"><span class="kaki-merek"><svg class="logo-jrg" viewBox="12 6 406 116" width="98" height="28" role="img" aria-label="JRG++"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg><span>versi 0.6.5</span></span><span><a href="../web_dokumentasi/pasang.html">Pasang</a> · <a href="../web_dokumentasi/rilis.html">Catatan rilis</a> · <a href="../profil.html">Profil</a> · <a href="https://github.com/Olsyren/jrg">Kode sumber</a> · <a href="https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U" rel="noopener">Saluran WhatsApp</a></span></footer>
+<footer class="kaki"><span class="kaki-merek"><svg class="logo-jrg" viewBox="12 6 406 116" width="98" height="28" role="img" aria-label="JRG++"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg><span>versi 0.7.0</span></span><span><a href="../web_dokumentasi/pasang.html">Pasang</a> · <a href="../web_dokumentasi/rilis.html">Catatan rilis</a> · <a href="../profil.html">Profil</a> · <a href="https://github.com/Olsyren/jrg">Kode sumber</a> · <a href="https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U" rel="noopener">Saluran WhatsApp</a></span></footer>
 </main>
 <nav class="di-halaman" aria-label="Di halaman ini"><p>Di halaman ini</p><ol><li><a href="#biner-siap-pakai">Biner siap pakai</a></li><li><a href="#dari-sumber">Dari sumber</a></li><li><a href="#termux-android">Termux (Android)</a></li><li><a href="#yang-opsional">Yang opsional</a></li><li><a href="#berkas-pertama">Berkas pertama</a></li></ol></nav>
 </div>
@@ -387,7 +387,7 @@ jrgc halo.jrg</code></pre></figure>
   <input type="search" placeholder="Cari di dokumentasi dan kelas…" aria-label="Kata yang dicari">
   <ol class="hasil-cari"></ol>
 </div></div>
-<script defer src="../../aset/cari-id.js?v=e7ed5e0fbc"></script>
+<script defer src="../../aset/cari-id.js?v=33cd5f98fe"></script>
 <script defer src="../../aset/situs.js?v=f71f1341e6"></script>
 </body>
 </html>

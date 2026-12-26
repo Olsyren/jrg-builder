@@ -126,5 +126,15 @@ coffee       3
 sweet tea   12
 ```
 
+The other modules, by purpose:
+
+- **Files and data:** `yaml`, `ini`, `dotenv`, `markdown`, `templat`, `diff`, `glob`, `base32`, `uuid`.
+- **Numbers:** `desimal`, `pecahan`, `matriks`, `statistik`, `rentang`, `romawi`, `ukuran`, `hitung`, `acak`.
+- **Time:** `tanggal`, `durasi`, `relatif`, `hari_kerja`, `cron`.
+- **Text:** `ejaan`, `mirip`, `terbilang`, `urut_alami`, `bungkus`.
+- **Data structures:** `bitset`, `trie`, `graf`, `lru`.
+- **Checks:** `validasi`, `cek_digit`, `nik`, `sandi`, `izin`, `batas`.
+- **Programs and networking:** `cli`, `shlex`, `log`, `os`, `ip`, `geo`.
+
 Your own `.jrg` files win over these names: if there is a `set.jrg` in the program's folder, `import "set"` loads that
 file, while `import "std/set"` still loads the standard library.

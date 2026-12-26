@@ -1,6 +1,6 @@
 ---
 judul: Not done yet
-ringkas: The known shortcomings of JRG 0.6.5.
+ringkas: The known shortcomings of JRG 0.7.0.
 ---
 ## Language
 
@@ -40,7 +40,7 @@ Canvas programs packaged as APKs use this backend, so the same limits apply ther
 ## Library
 
 - **Time is always UTC.** `time::format` does not know time zones yet.
-- **The canvas window** needs a build with `--features canvas`; by default it draws to a file or to the browser.
+- **The canvas window** exists only on desktops. In Termux a canvas is drawn to a file or to the browser.
 - **No central package registry yet.** Dependencies come from local folders or git repositories.
 - **Java/Kotlin FFI is not available inside an APK yet.**
 - **Callbacks from C into JRG functions** (a function as an `extern "C"` argument) do not exist yet; the

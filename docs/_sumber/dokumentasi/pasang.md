@@ -17,7 +17,7 @@ yang cocok, memeriksa checksum-nya, lalu menaruh `jrgc` dan `jrgm` di `~/.local/
 curl -fsSL https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.sh | sh
 
 # versi tertentu, atau folder lain
-sh pasang.sh --versi 0.6.5 --ke /usr/local/bin
+sh pasang.sh --versi 0.7.0 --ke /usr/local/bin
 ```
 
 Di Windows, lewat PowerShell. Checksum-nya juga diperiksa, dan foldernya langsung ditambahkan ke `PATH`:
@@ -34,7 +34,7 @@ jrgc --version
 
 ### Ikon berkas
 
-Di rilis sesudah 0.6.5, pemasangnya ikut mendaftarkan ikon, jadi berkas `.jrg` yang kamu buat tampil dengan logo JRG di
+Sejak 0.7.0, pemasangnya ikut mendaftarkan ikon, jadi berkas `.jrg` yang kamu buat tampil dengan logo JRG di
 pengelola berkas Linux, macOS, dan Windows. Di Linux, `jrgm.toml` juga punya ikonnya sendiri; berkas `.toml` milik
 program lain tidak ikut berubah.
 
@@ -96,7 +96,7 @@ JRG jalan tanpa apa pun di bawah ini. Masing-masing cuma dibutuhkan fitur terten
 | `dotnet::` | runtime .NET, misalnya `dotnet-sdk-8.0` (`libhostfxr`) |
 | `dok::db_*` (SQLite) | `libsqlite3` |
 | `suara::` (memutar bunyi) | PulseAudio atau PipeWire |
-| jendela `Canvas` | build dengan `--features canvas` |
+| jendela `Canvas` | layar desktop; di Linux X11 atau Wayland |
 | `jrgm apk` | Android SDK dan NDK, atau `jrgm siapkan android` |
 
 ## Berkas pertama

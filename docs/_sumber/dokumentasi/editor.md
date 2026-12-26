@@ -1,7 +1,7 @@
 ---
 judul: Editor, REPL, dan IDE
 menu: Editor dan IDE
-ringkas: Penyunting di terminal, server bahasa untuk editor favoritmu, dan JRG IDE yang jalan di peramban dan HP.
+ringkas: Penyunting di terminal, server bahasa untuk editor favoritmu, dan JRG IDE++ untuk komputer dan HP.
 ---
 ## jrgedit
 
@@ -53,22 +53,18 @@ vim.lsp.start({ name = "jrg", cmd = { "jrgc", "--lsp" }, root_dir = vim.fn.getcw
 
 Di VS Code, pakai ekstensi LSP generik dengan perintah `jrgc --lsp` untuk berkas `*.jrg`.
 
-## JRG IDE
+## JRG IDE++
 
-JRG IDE adalah lingkungan pengembangan di peramban, dan dibuat dengan JRG sendiri. Isinya penyunting dengan
-penyorotan dan pelengkapan, panel Masalah (galat dan peringatan lint), terminal, pohon berkas, proyek `jrgm`, dan
-tombol Jalankan untuk JRG serta bahasa lain.
+[JRG IDE++](https://github.com/Olsyren/jrg-ide) adalah penyunting kode untuk JRG, JavaScript, Python, C, dan bahasa lain,
+dan pelayannya ditulis dengan JRG sendiri. Isinya saran ketik, panel Masalah, terminal, panel Git, dan pembungkus proyek
+jadi APK.
 
-```sh
-cd ide && jrgm run       # buka http://127.0.0.1:8080
-```
+| Sistem | Yang diunduh |
+|---|---|
+| Android 8 ke atas (arm64) | APK, dipasang langsung |
+| Linux x86_64 (Ubuntu 22.04, Debian 12, atau lebih baru) | arsip `.tar.gz` |
+| macOS 11 ke atas (Apple Silicon, Intel) | arsip `.tar.gz` |
+| Windows 10/11 | arsip `.zip` |
 
-Di HP ada dua versi APK:
-
-| | JRG IDE | JRG IDE Terminal |
-|---|---|---|
-| untuk | Play Store | dipasang langsung |
-| bahasa yang jalan | JRG, Lua, JavaScript, SQL, ditambah Python dan Ruby di halaman | semuanya, plus apa pun yang dipasang di Ubuntu |
-| Linux | tidak ada | Ubuntu di dalam aplikasi (`pkg install gcc`, `rustc`, `python3`, …) |
-| mesin Native (LLVM) | tidak ada | sesudah `pkg install clang` di Ubuntu |
-| jalan di latar | tidak | ya, dengan notifikasi |
+Semuanya ada di halaman [Releases](https://github.com/Olsyren/jrg-ide/releases/latest). Di komputer, IDE-nya terbuka di
+peramban yang sudah terpasang; di Android ia bisa memasang Ubuntu atau Debian di dalam aplikasi, tanpa root.

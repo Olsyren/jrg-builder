@@ -16,8 +16,8 @@ jrgc program.jrg --emit-llvm --target aarch64-unknown-linux-gnu
 Yang dibutuhkan:
 
 - `clang` (versi 15 ke atas). Bisa ditunjuk lewat `JRGC_CLANG`.
-- Toolchain Rust, untuk membangun `runtime/` sekali saat pertama dipakai. Hasilnya disimpan di `runtime/target/`.
-- Untuk program yang memakai `dok::`, `crypto::`, `re::`, atau `ptr::`: `jembatan/` juga dibangun sekali.
+- Kalau JRG dibangun dari sumber: toolchain Rust, untuk membangun `runtime/` (dan `jembatan/`, untuk program yang memakai
+  `dok::`, `crypto::`, `re::`, atau `ptr::`) sekali saat pertama dipakai. Paket rilis sudah membawa keduanya.
 - Untuk PGO: `opt` dan `llvm-profdata` (atau `JRGC_LLVM_OPT`, `JRGC_LLVM_PROFDATA`).
 
 ### Optimisasi dengan profil (PGO)
@@ -62,13 +62,13 @@ program native
 
 ## Yang belum didukung
 
-Bentuk-bentuk ini ditolak saat kompilasi dengan alasannya, tidak pernah menghasilkan program yang salah:
+Bentuk-bentuk ini ditolak dengan alasannya, saat kompilasi atau saat jalan, tidak pernah dijawab salah:
 
-- sebar di pemanggilan (`f(...v)`) dan argumen bernama (`f(a: 1)`), karena urutan argumennya baru diketahui saat jalan;
-- konstruktor varian sebagai nilai (`let f = Some`);
-- mewarisi struct generik;
-- sebagian modul `std/` yang ditulis sangat dinamis;
-- `var x: T` tanpa nilai awal untuk tipe yang nilai nolnya tidak jelas (struct, enum, `Option`).
+- bilangan bulat di luar 64 bit, dan nilai yang tidak muat di tipe yang ditulis (`let x: u8 = 300`);
+- literal bulat di tempat `float` (`let x: float = 7`); tulis `7.0`;
+- `2 ** n` dengan `n` negatif dari variabel, karena hasilnya pecahan; tulis `(2 as float) ** n`;
+- tempat bertipe yang diisi nilai berjenis lain, misalnya `[]string` yang ternyata berisi angka;
+- vektor SIMD: `store` lajur `u64` ke larik `int`, dan `load` dari larik berisi campuran jenis.
 
 Daftar lengkapnya dikunci di `tests/llvm_parity.rs` (`BELUM_DIDUKUNG_LLVM`), dan tiap entri diperiksa masih ditolak
 dengan pesan yang benar.

@@ -17,7 +17,7 @@ the matching file, checks its checksum, and puts `jrgc` and `jrgm` in `~/.local/
 curl -fsSL https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.sh | sh
 
 # a specific version, or another folder
-sh pasang.sh --versi 0.6.5 --ke /usr/local/bin
+sh pasang.sh --versi 0.7.0 --ke /usr/local/bin
 ```
 
 On Windows, use PowerShell. It checks the checksum too, and adds the folder to your `PATH`:
@@ -34,7 +34,7 @@ jrgc --version
 
 ### File icons
 
-In releases after 0.6.5 the installer also registers icons, so the `.jrg` files you create show the JRG logo in the file
+Since 0.7.0 the installer also registers icons, so the `.jrg` files you create show the JRG logo in the file
 manager on Linux, macOS, and Windows. On Linux, `jrgm.toml` has its own icon too; `.toml` files that belong to other
 programs are left alone.
 
@@ -96,7 +96,7 @@ JRG runs without any of the following. Each is only needed by a particular featu
 | `dotnet::` | the .NET runtime, e.g. `dotnet-sdk-8.0` (`libhostfxr`) |
 | `dok::db_*` (SQLite) | `libsqlite3` |
 | `suara::` (playing sound) | PulseAudio or PipeWire |
-| a `Canvas` window | a build with `--features canvas` |
+| a `Canvas` window | a desktop display; X11 or Wayland on Linux |
 | `jrgm apk` | the Android SDK and NDK, or `jrgm siapkan android` |
 
 ## Your first file

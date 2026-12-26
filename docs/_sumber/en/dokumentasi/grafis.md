@@ -41,7 +41,7 @@ The fourth argument of `Canvas::new` chooses where it shows:
 | Mode | Result |
 |---|---|
 | `"polos"` (default) | no window; the image is saved to a file |
-| `"tab"` | a desktop window (needs a `--features canvas` build) |
+| `"tab"` | a desktop window |
 | `"web"` | shown in the browser through a local server |
 | `"png"` | every frame is written as a PNG file |
 
