@@ -12,13 +12,14 @@ arsip="$HOME/.cache/jrgm/ide-linux/debian-trixie-slim-$arch.tar.gz"
 if [ -z "$cc" ] || ! command -v node >/dev/null || [ ! -x "$P/bin/proot" ] || [ ! -f "$P/libexec/proot/loader" ] || [ ! -f "$arsip" ]; then
   echo "dilewati: Linux banyak OS (butuh proot Termux, cc, node, dan $arsip)"; exit 0
 fi
-d=$(mktemp -d); port=$((49000 + $$ % 900)); u="http://127.0.0.1:$port"; p=""
-trap 'curl -s -X POST "$u/api/keluar" -d "{}" >/dev/null 2>&1; sleep 0.5; kill $p 2>/dev/null; chmod -R u+rwx "$d" 2>/dev/null; rm -rf "$d"' EXIT
+d=$(mktemp -d); port=$((49000 + $$ % 900)); u="http://127.0.0.1:$port"; p=""; taruh=""
+trap 'curl -s -X POST "$u/api/keluar" -d "{}" >/dev/null 2>&1; sleep 0.5; kill $p 2>/dev/null; [ -n "$taruh" ] && rm -rf ide/linux/jrgrt; chmod -R u+rwx "$d" 2>/dev/null; rm -rf "$d"' EXIT
 gagal=0
 cek() { if [ "$1" = 1 ]; then echo "ok: $2"; else echo "GAGAL: $2"; gagal=1; fi; }
 "$cc" -O2 -o "$d/jl" ide/linux/jrglinux.c -ldl 2>"$d/cc.txt" || { echo "GAGAL: jrglinux.c tidak terkompilasi"; cat "$d/cc.txt"; exit 1; }
 mkdir -p "$d/pustaka" "$d/h"
 ln -s "$P/bin/proot" "$d/pustaka/libproot.so"; ln -s "$P/libexec/proot/loader" "$d/pustaka/libproot-loader.so"; ln -s "$d/jl" "$d/pustaka/libjrglinux_exe.so"
+[ -e ide/linux/jrgrt ] || { mkdir -p ide/linux/jrgrt && echo baru > ide/linux/jrgrt/libjrgrt.a && taruh=1; }
 ( cd ide && exec env HOME="$d/h" PORT=$port JRG_JRGC="$J" JRG_SOPAN=1 JRG_PUSTAKA="$d/pustaka" "$J" src/main.jrg ) >"$d/pelayan.txt" 2>&1 &
 p=$!
 i=0; while [ $i -lt 80 ] && ! curl -s -o /dev/null "$u/api/linux"; do i=$((i + 1)); sleep 0.25; done
@@ -41,6 +42,10 @@ const tunggu = (ms) => new Promise((r) => setTimeout(r, ms));
   // Paket dasar (pkg setup di sesi pertama) dilewati: butuh internet dan menelan ketikan uji.
   fs.mkdirSync(d + '/h/jrg-linux/debian/rootfs/var/lib/jrg-ide', { recursive: true });
   fs.writeFileSync(d + '/h/jrg-linux/debian/rootfs/var/lib/jrg-ide/setup-done', '');
+  // Pustaka Native dari APK sebelumnya: ukurannya sama dengan yang baru, isinya lain.
+  const rt = d + '/h/jrg-linux/debian/rootfs/var/lib/jrg-ide/jrgrt', besar = fs.statSync('ide/linux/jrgrt/libjrgrt.a').size;
+  fs.mkdirSync(rt + '/target/release', { recursive: true });
+  fs.writeFileSync(rt + '/target/release/libjrgrt.a', Buffer.alloc(besar)); fs.writeFileSync(rt + '/dari-apk', String(besar));
   const s = (await post('/api/pty/buka', { kolom: 90, baris: 24, linux: true, os: 'debian' })).d;
   let t = '';
   for (let i = 0; i < 40 && !/Selamat datang/.test(t); i++) { await tunggu(250); t = ((await post('/api/pty/baca', { sesi: [[s.id, 0]], ms: 200 })).d[s.id] || {}).data || ''; }
@@ -58,6 +63,7 @@ case "$h" in *'"pasang":"debian-trixie-slim-'"$arch"'.tar.gz|siap|debian|debian"
 case "$h" in *'"sesi":"Debian 13 (trixie)|debian"'*) cek 1 "sesi terminal Debian, berjudul debian";; *) cek 0 "sesi terminal Debian: $h";; esac
 case "$h" in *'"pwd":"/root/berkas,/root"'*) cek 1 "sesi Linux mulai di /root/berkas, cd .. ke /root";; *) cek 0 "folder awal sesi Linux: $h";; esac
 cek "$([ -x "$d/h/jrg-linux/bin/masuk" ] && [ -x "$d/h/jrg-linux/bin/masuk-debian" ] && echo 1)" "skrip masuk (bawaan) dan masuk-debian ditulis begitu terpasang"
+[ "$arch" = arm64 ] && cek "$(cmp -s ide/linux/jrgrt/libjrgrt.a "$d/h/jrg-linux/debian/rootfs/var/lib/jrg-ide/jrgrt/target/release/libjrgrt.a" && echo 1)" "pustaka Native di Linux ikut berganti walau ukurannya sama"
 sleep 1
 z=$(ps -o stat= --ppid "$p" 2>/dev/null | grep -c Z)
 cek "$([ "$z" = 0 ] && echo 1)" "sesi yang ditutup tidak meninggalkan zombie ($z)"

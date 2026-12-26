@@ -46,8 +46,8 @@ fn sidik_native(jalur, akar) {
         for _, f in semua { teks = teks + "\n\u0000" + f + "\n" + fs::read(f) }
     }
     let jrgc = lingkungan("JRG_JRGC", "jrgc")
-    let ukuran = fs::is_file(jrgc) $ str(fs::size(jrgc)) : jrgc
-    return crypto::sha256(VERSI + "|" + ukuran + "|" + jalur + "|" + teks)
+    let mesin = fs::is_file(jrgc) $ linux::sidik_isi(jrgc) : jrgc
+    return crypto::sha256(VERSI + "|" + mesin + "|" + jalur + "|" + teks)
 }
 
 /// Berkas yang bisa ikut dikompilasi atau disisipkan bersama sumber bahasa `id`.

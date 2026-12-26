@@ -109,6 +109,12 @@ fn ingat(k, f) {
     }
 }
 
+/// Sidik ISI sebuah berkas biner. Ukurannya saja tidak cukup: dua bangunan mesin bisa persis sama besar.
+pub fn sidik_isi(p) {
+    let besar = str(fs::size(p))
+    return ingat("sidik:" + p + "@" + besar, || besar + ":" + crypto::sha256(fs::read_base64(p).unwrap_or("")))
+}
+
 /// Nama arsitektur menurut Ubuntu; "" kalau tidak didukung.
 fn arsitektur() { return ingat("arsitektur", || arsitektur_baca()) }
 fn arsitektur_baca() {
@@ -392,13 +398,13 @@ fn siapkan_jrgrt(os) {
     let d = fs::join(rootfs_os(os), JRGRT_TAMU)
     let lib = fs::join(d, "target/release/libjrgrt.a")
     let tanda = fs::join(d, "dari-apk")
-    if fs::is_file(lib) && fs::try_read(tanda).unwrap_or("") == str(fs::size(asal)) { return }
+    if fs::is_file(lib) && fs::try_read(tanda).unwrap_or("") == sidik_isi(asal) { return }
     let _ = fs::mkdir(fs::join(d, "src"))
     let _ = fs::mkdir(fs::dirname(lib))
     fs::write(fs::join(d, "Cargo.toml"), "# Runtime jrgrt bawaan JRG IDE (dibangun sebelum dikemas); bukan sumber.\n[package]\nname = \"jrgrt\"\nversion = \"0.0.0\"\n")
     fs::write(fs::join(d, "Cargo.lock"), "")
     fs::write(fs::join(d, "src/lib.rs"), "")
-    if fs::copy(asal, lib) { fs::write(tanda, str(fs::size(asal))) }
+    if fs::copy(asal, lib) { fs::write(tanda, sidik_isi(asal)) }
 }
 
 fn simpan_meta(os, k, v) {
