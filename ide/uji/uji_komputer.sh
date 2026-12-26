@@ -98,6 +98,8 @@ if api info | grep -q '"pty":true'; then
   tulis 'stty size; echo a$((40+2))b\r'; tunggu a42b
   cek "$(case "$k" in (*"33 91"*a42b*) echo 1 ;; esac)" "terminal PTY: ukuran 33x91 dan perintah jalan"
   api pty/ukuran -X POST -d "{\"id\":$s,\"kolom\":70,\"baris\":20}" >/dev/null
+  # Git Bash menggambar ulang barisnya saat ukuran berganti, dan ketikan yang datang tepat saat itu kehilangan huruf pertamanya.
+  sleep 1
   tulis 'stty size; echo m$((1+4))m; sleep 60\r'; tunggu m5m; sleep 0.5; tulis '\u0003'; sleep 0.5
   tulis 'echo z$((1+1))z\r'; tunggu z2z
   cek "$(case "$k" in (*"20 70"*z2z*) echo 1 ;; esac)" "terminal PTY: ganti ukuran, dan Ctrl-C menghentikan sleep"
