@@ -453,6 +453,14 @@ body, .kepala { transition: background-color 1.2s ease, color .8s ease, border-c
 .mulai { margin: 20px 0 0; font-size: 16px; line-height: 1.7; color: var(--tinta-2); }
 .beranda .kaki { margin-top: 24px; padding-top: 28px; }
 
+/* pembuka: tombolnya selalu kelihatan di layar laptop yang pendek */
+@media (min-width: 861px) {
+  .panggung { height: min(55vw, 820px, max(560px, calc(100svh - 64px))); }
+  /* enam mesin: WebAssembly dan bare metal jadi baris kedua, di tengah */
+  .nama-mesin::before { content: ""; position: absolute; top: 82px; left: max(24px, calc(50% - 560px)); right: max(24px, calc(50% - 560px)); border-top: 1px solid var(--garis); }
+  .nama-mesin li:nth-child(5) { top: 110px; left: 40.4%; }
+  .nama-mesin li:nth-child(6) { top: 110px; left: 60.8%; }
+}
 @media (max-width: 860px) {
   .beranda { padding: 0 20px 24px; }
   .panggung { height: auto; overflow: visible; }
@@ -502,7 +510,7 @@ body, .kepala { transition: background-color 1.2s ease, color .8s ease, border-c
 <header class="kepala">
   <a class="merek" href="index.html" aria-label="JRG++ beranda"><svg class="logo-jrg" viewBox="12 6 406 116" width="84" height="24" aria-hidden="true"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg></a>
   <nav class="situs" aria-label="Situs"><a href="web_dokumentasi/index.html">Dokumentasi</a><a href="matematika_x_jrg/index.html">Matematika × JRG</a><a href="profil.html">Profil</a></nav>
-  <span class="versi">v0.6.5</span>
+  <span class="versi">v0.7.0</span>
   <div class="kepala-kanan">
     <button class="tombol-cari" type="button" data-aksi="cari" aria-label="Cari"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Cari</span><kbd>/</kbd></button>
     <a class="tombol-bahasa" href="../index.html" hreflang="en" lang="en" aria-label="English">EN</a>
@@ -577,15 +585,15 @@ urutan terakhir: Citra</span></code></pre><ol class="mesin" aria-label="Mesin"><
 <div class="ajak"><h2>Tulis&nbsp;program pertamamu.</h2><pre class="mulai"><code>jrgm new hello
 jrgm run</code></pre><div class="baris-tombol"><a class="tombol" href="web_dokumentasi/pasang.html">Pasang JRG</a></div><p><a href="https://github.com/Olsyren/jrg">GitHub</a> untuk kode sumber, laporan masalah, dan unduhan. <a href="https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U">Saluran WhatsApp</a> untuk kabar dan versi baru.</p></div></section>
 
-<footer class="kaki"><span class="kaki-merek"><svg class="logo-jrg" viewBox="12 6 406 116" width="98" height="28" role="img" aria-label="JRG++"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg><span>versi 0.6.5</span></span><span><a href="web_dokumentasi/pasang.html">Pasang</a> · <a href="web_dokumentasi/rilis.html">Catatan rilis</a> · <a href="profil.html">Profil</a> · <a href="https://github.com/Olsyren/jrg">Kode sumber</a> · <a href="https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U" rel="noopener">Saluran WhatsApp</a></span></footer>
+<footer class="kaki"><span class="kaki-merek"><svg class="logo-jrg" viewBox="12 6 406 116" width="98" height="28" role="img" aria-label="JRG++"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg><span>versi 0.7.0</span></span><span><a href="web_dokumentasi/pasang.html">Pasang</a> · <a href="web_dokumentasi/rilis.html">Catatan rilis</a> · <a href="profil.html">Profil</a> · <a href="https://github.com/Olsyren/jrg">Kode sumber</a> · <a href="https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U" rel="noopener">Saluran WhatsApp</a></span></footer>
 </main>
 <div class="dialog-cari" hidden><div class="kotak-cari" role="dialog" aria-label="Cari">
   <input type="search" placeholder="Cari di dokumentasi dan kelas…" aria-label="Kata yang dicari">
   <ol class="hasil-cari"></ol>
 </div></div>
-<script defer src="../aset/cari-id.js?v=e7ed5e0fbc"></script>
+<script defer src="../aset/cari-id.js?v=33cd5f98fe"></script>
 <script defer src="../aset/situs.js?v=f71f1341e6"></script>
 <script defer src="../aset/fungsi.js?v=653960c6b2"></script>
-<script defer src="../aset/beranda.js?v=2351f23507"></script>
+<script defer src="../aset/beranda.js?v=46a60e3b16"></script>
 </body>
 </html>

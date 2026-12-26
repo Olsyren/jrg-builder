@@ -56,14 +56,15 @@ di `src/interpreter/`, lalu dipanggil dari mesin lain.
 | Folder | Isi |
 |---|---|
 | `src/jrgm/` | `jrgm`: proyek, dependensi, tes, format, lint, rilis, APK |
+| `src/jrgi/` | `jrgi`: melihat isi biner dan program JRG tanpa mengubahnya; belum ikut paket rilis |
 | `src/lsp/` | server bahasa |
 | `src/repl.rs`, `src/term.rs` | REPL dan kendali terminal (mode mentah, pembaca tombol) |
 | `editor/` | penyunting `jrgc --sunting`, ditulis dalam JRG dan tertanam di biner |
 | `src/host.rs` | satu pintu ke lingkungan: keluaran, masukan, jam, acak, keluar |
-| `web/` | mesin JRG untuk peramban (WebAssembly), dipakai tombol Jalankan di situs |
-| `ide/` | JRG IDE: pelayan dalam JRG, halaman web, dan pembungkus APK Android |
 | `rilis/` | pemasang dan pembungkus rilis |
-| `perkakas/` | skrip pemeriksa: sapuan penuh, pembangun situs, uji pemasang |
+| `perkakas/` | skrip pembantu tes: panjang komentar, tabel Unicode, sesi terminal |
+
+JRG IDE++ punya repo sendiri: [Olsyren/jrg-ide](https://github.com/Olsyren/jrg-ide).
 
 ## Tes
 

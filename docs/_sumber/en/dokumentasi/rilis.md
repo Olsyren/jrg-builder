@@ -1,8 +1,71 @@
 ---
-judul: Release notes 0.6.5
+judul: Release notes 0.7.0
 menu: Release notes
-ringkas: JawaRustGo++ 0.6.5 — LLVM becomes the main engine, groundwork for selectable integer widths; what 0.6.4 brought.
+ringkas: What is new in JRG 0.7.0, then 0.6.5 and 0.6.4.
 ---
+## 0.7.0
+
+True `f32` and `f128`, SIMD vectors, `--release` and `-g` binaries, 21 new `std/` modules, and an `--emit-llvm` that no longer
+piles up memory.
+
+### Breaking
+
+- **`f32` is now a real 32-bit float** on every engine; it used to be another name for `float`. `let x: f32 = 0.1` is
+  rounded to 32 bits, `f32` with `float` gives `float`, and an integer that 32 bits cannot hold exactly is refused.
+- **`let PATTERN = e else { .. }` binds every name in its pattern.** Capitalised names and `|` patterns used to be skipped
+  without a message, so the old value was read.
+
+### Added
+
+- **`f128`**, a 128-bit float, on every engine except `--jit`.
+- **SIMD vectors** (`f32x4`, `f64x2`, `i32x8`, ..): lane-wise arithmetic, `load`/`store`, `shuffle`, and reductions. Overflow
+  in an integer lane is checked, as with `int`.
+- **`jrgc --release`**, also `jrgm build --release`: a fully optimised native binary. `jrgm run`, `build` and `test` accept
+  `--emit-llvm`.
+- **`-g`**: debug info, so `gdb` and `perf` name JRG functions, lines, and variable contents.
+- **21 new `std/` modules**: `acak`, `bitset`, `cek_digit`, `desimal`, `durasi`, `ejaan`, `geo`, `hari_kerja`, `matriks`, `nik`,
+  `pecahan`, `relatif`, `rentang`, `romawi`, `statistik`, `terbilang`, `trie`, `ukuran`, `urut_alami`, `validasi`, `yaml`.
+- **`jrgm lint` warns about `s[0] == "-"`**: indexing a string gives a `rune`, so that comparison is always `false`. Write
+  `'-'`.
+- **`jrgc --version` names its build date** in release binaries.
+- **File icons.** The installer also registers the JRG logo for `.jrg` files in the file manager on Linux, macOS, and
+  Windows, and for `jrgm.toml` on Linux. Remove them with `ikon/pasang.sh --copot` or `ikon\pasang.ps1 -Copot` from the
+  release archive.
+- **A Windows installer**: `irm https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.ps1 | iex` checks the
+  checksum, installs for one user without administrator rights, and adds the folder to `PATH`.
+
+### Fixed
+
+- **Memory in `--emit-llvm` programs no longer piles up** in long loops, closures that write their captures, goroutines,
+  channels, and `dok::serve`. Several uses of already freed memory were closed too.
+- **Wrong answers without a message in `--emit-llvm`**: reading a missing dict key no longer inserts it, `d["z"] += 2` on a
+  missing key is refused, and arguments are evaluated exactly once.
+- **`--emit-llvm` on macOS** failed for programs that use `jrgc`'s bundled library, because the package pointed at a folder
+  on the build machine.
+- **Writes through an index were lost on `--vm`, `--jit`, and `--emit-llvm`** when the index itself replaced the container
+  (`a[f()] = 42` where `f` reassigns `a`).
+- **Field defaults are evaluated in the struct's own file.** `struct K { a: int = N }` used to read the `N` of the place where
+  `K {}` was written, and a module whose defaults use private names could not be used from outside.
+- **`str(x)` uses the type's `to_string`**, like `wok(x)`.
+- **`--jit`**: reads and writes to freed array memory.
+- **`dok::serve`** no longer spins the CPU or drops clients when it runs out of file handles.
+- Every `--help` page is complete in English.
+
+### Security
+
+- `jrgm update` checks dependencies with the same rules as `build`: a git package cannot pull in a folder outside its copy.
+- A malicious `tar` archive no longer kills the program.
+
+### Platforms
+
+- Linux binaries run on glibc 2.35 and newer (Ubuntu 22.04, Debian 12), and the Windows binary needs no Visual C++
+  package. A release is stopped if either changes.
+
+### Known limits
+
+- On the interpreter and `--vm`, a `u128` from 2^127 up shows as a negative number. `--emit-llvm` is right.
+- `--emit-llvm` on Windows has not been tested.
+
 ## 0.6.5
 
 A maintenance release. Program behaviour does not change: the LLVM IR produced for 667 test programs is byte-for-byte

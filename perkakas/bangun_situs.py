@@ -28,7 +28,7 @@ AKAR = Path(__file__).resolve().parent.parent
 SUMBER = AKAR / "docs" / "_sumber"
 DOCS = AKAR / "docs"
 
-VERSI = "0.6.5"
+VERSI = "0.7.0"
 REPO = "https://github.com/Olsyren/jrg"
 SITUS = "https://jrg-lang.org"
 SALURAN_WA = "https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U"

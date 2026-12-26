@@ -12,7 +12,8 @@
   L.jrg = {
     kw: set('as break chan const continue defer do else enum extern fn for go if impl import in let loop match mod move mut package pub return select self spawn static struct trait type var where while'),
     val: set('true false nil Some None Ok Err Self'),
-    ty: set('int uint float f32 f64 bool string rune byte i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 isize usize unit array dict tuple'),
+    ty: set('int uint float f32 f64 f128 bool string rune byte i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 isize usize unit array dict tuple ' +
+      'f32x4 f32x8 f64x2 f64x4 i8x16 i16x8 i32x4 i32x8 i64x2 i64x4 u8x16 u16x8 u32x4 u32x8 u64x2 m8x16 m16x8 m32x4 m32x8 m64x2 m64x4'),
     line: ['//'], block: [['/*', '*/', true]], str: ['"', '\''], raw: ['`'], tmpl: [['«', '»'], ['"""', '"""']], ns: true
   };
   L.js = {

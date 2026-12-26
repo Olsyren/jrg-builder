@@ -4,7 +4,7 @@ menu: Pengantar
 ringkas: Bahasa pemrograman dengan pesan galat berbahasa Indonesia, enam mesin eksekusi, dan pustaka yang cukup untuk membuat aplikasi sungguhan.
 ---
 JawaRustGo++, disingkat JRG, adalah bahasa pemrograman yang ditulis dengan Rust. Bentuk kodenya mirip Rust dan Go,
-diketik dinamis, dan pesannya bisa berbahasa Indonesia (`jrgm language id`). Dokumentasi ini untuk versi **0.6.5**.
+diketik dinamis, dan pesannya bisa berbahasa Indonesia (`jrgm language id`). Dokumentasi ini untuk versi **0.7.0**.
 
 ```jrg halo.jrg
 pub fn main() {
@@ -27,7 +27,7 @@ sugeng rawuh, Nusantara!
 - **Nilai tidak pernah berbagi.** Menyalin, mengoper, dan mengembalikan nilai selalu menghasilkan salinan, jadi tidak
   ada pengumpul sampah dan tidak ada perubahan dari jauh yang mengejutkan.
 - **Galat yang bisa dibaca.** Tiap galat menyebut berkas, baris, kolom, potongan kodenya, dan biasanya jalan keluarnya.
-- **Pustaka yang lengkap.** {BUILTIN} fungsi bawaan dan 14 modul `std/`: teks, koleksi, berkas, JSON, HTTP, server web,
+- **Pustaka yang lengkap.** {BUILTIN} fungsi bawaan dan 58 modul `std/`: teks, koleksi, berkas, JSON, HTTP, server web,
   SQLite, kanvas, suara, numerik, dan mesin game 2D.
 - **Bahasa lain.** Panggil C, C++, Rust, Go, Python, JavaScript, PHP, Lua, Java, Kotlin, .NET, dan WebAssembly.
 - **Perkakas.** `jrgm` untuk proyek, dependensi, tes, format, dan lint; editor terminal; REPL; server bahasa (LSP);

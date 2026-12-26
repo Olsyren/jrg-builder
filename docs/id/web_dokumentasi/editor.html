@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Editor, REPL, dan IDE — Dokumentasi JRG</title>
-<meta name="description" content="Penyunting di terminal, server bahasa untuk editor favoritmu, dan JRG IDE yang jalan di peramban dan HP.">
+<meta name="description" content="Penyunting di terminal, server bahasa untuk editor favoritmu, dan JRG IDE++ untuk komputer dan HP.">
 <link rel="canonical" href="https://jrg-lang.org/id/web_dokumentasi/editor.html">
 <link rel="alternate" hreflang="en" href="https://jrg-lang.org/web_dokumentasi/editor.html">
 <link rel="alternate" hreflang="id" href="https://jrg-lang.org/id/web_dokumentasi/editor.html">
@@ -13,7 +13,7 @@
 <meta property="og:site_name" content="JawaRustGo++ (JRG)">
 <meta property="og:locale" content="id_ID">
 <meta property="og:title" content="Editor, REPL, dan IDE — Dokumentasi JRG">
-<meta property="og:description" content="Penyunting di terminal, server bahasa untuk editor favoritmu, dan JRG IDE yang jalan di peramban dan HP.">
+<meta property="og:description" content="Penyunting di terminal, server bahasa untuk editor favoritmu, dan JRG IDE++ untuk komputer dan HP.">
 <meta property="og:url" content="https://jrg-lang.org/id/web_dokumentasi/editor.html">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" type="image/svg+xml" href="../../aset/favicon.svg?v=71c6821a99">
@@ -315,7 +315,7 @@ td code { white-space: nowrap; }
 <header class="kepala">
   <a class="merek" href="../index.html" aria-label="JRG++ beranda"><svg class="logo-jrg" viewBox="12 6 406 116" width="84" height="24" aria-hidden="true"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg></a>
   <nav class="situs" aria-label="Situs"><a class="aktif" aria-current="page" href="../web_dokumentasi/index.html">Dokumentasi</a><a href="../matematika_x_jrg/index.html">Matematika × JRG</a><a href="../profil.html">Profil</a></nav>
-  <span class="versi">v0.6.5</span>
+  <span class="versi">v0.7.0</span>
   <div class="kepala-kanan">
     <button class="tombol-cari" type="button" data-aksi="cari" aria-label="Cari"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Cari</span><kbd>/</kbd></button>
     <a class="tombol-bahasa" href="../../web_dokumentasi/editor.html" hreflang="en" lang="en" aria-label="English">EN</a>
@@ -331,7 +331,7 @@ td code { white-space: nowrap; }
 <article class="artikel">
 <p class="rel">Perkakas</p>
 <h1>Editor, REPL, dan IDE</h1>
-<p class="ringkas">Penyunting di terminal, server bahasa untuk editor favoritmu, dan JRG IDE yang jalan di peramban dan HP.</p>
+<p class="ringkas">Penyunting di terminal, server bahasa untuk editor favoritmu, dan JRG IDE++ untuk komputer dan HP.</p>
 <h2 id="jrgedit"><a class="jangkar" href="#jrgedit">jrgedit</a></h2>
 <p><code>jrgc --sunting</code> membuka penyunting layar penuh bergaya nano. Penyunting ini ditulis dalam JRG dan ikut di dalam <code>jrgc</code>, jadi selalu tersedia.</p>
 <figure class="kode"><figcaption><span>terminal</span></figcaption><pre><code>jrgc --sunting program.jrg
@@ -347,22 +347,21 @@ jrgc --sunting proyek/            <span class="k-kom"> # jelajahi isi folder</sp
 <p>Contoh untuk Neovim:</p>
 <figure class="kode"><figcaption><span>teks</span></figcaption><pre><code>vim.lsp.start({ name = &quot;jrg&quot;, cmd = { &quot;jrgc&quot;, &quot;--lsp&quot; }, root_dir = vim.fn.getcwd() })</code></pre></figure>
 <p>Di VS Code, pakai ekstensi LSP generik dengan perintah <code>jrgc --lsp</code> untuk berkas <code>*.jrg</code>.</p>
-<h2 id="jrg-ide"><a class="jangkar" href="#jrg-ide">JRG IDE</a></h2>
-<p>JRG IDE adalah lingkungan pengembangan di peramban, dan dibuat dengan JRG sendiri. Isinya penyunting dengan penyorotan dan pelengkapan, panel Masalah (galat dan peringatan lint), terminal, pohon berkas, proyek <code>jrgm</code>, dan tombol Jalankan untuk JRG serta bahasa lain.</p>
-<figure class="kode"><figcaption><span>terminal</span></figcaption><pre><code>cd ide &amp;&amp; jrgm run      <span class="k-kom"> # buka http://127.0.0.1:8080</span></code></pre></figure>
-<p>Di HP ada dua versi APK:</p>
-<div class="tabel"><table><thead><tr><th></th><th>JRG IDE</th><th>JRG IDE Terminal</th></tr></thead><tbody><tr><td>untuk</td><td>Play Store</td><td>dipasang langsung</td></tr><tr><td>bahasa yang jalan</td><td>JRG, Lua, JavaScript, SQL, ditambah Python dan Ruby di halaman</td><td>semuanya, plus apa pun yang dipasang di Ubuntu</td></tr><tr><td>Linux</td><td>tidak ada</td><td>Ubuntu di dalam aplikasi (<code>pkg install gcc</code>, <code>rustc</code>, <code>python3</code>, …)</td></tr><tr><td>mesin Native (LLVM)</td><td>tidak ada</td><td>sesudah <code>pkg install clang</code> di Ubuntu</td></tr><tr><td>jalan di latar</td><td>tidak</td><td>ya, dengan notifikasi</td></tr></tbody></table></div>
+<h2 id="jrg-ide"><a class="jangkar" href="#jrg-ide">JRG IDE++</a></h2>
+<p><a href="https://github.com/Olsyren/jrg-ide">JRG IDE++</a> adalah penyunting kode untuk JRG, JavaScript, Python, C, dan bahasa lain, dan pelayannya ditulis dengan JRG sendiri. Isinya saran ketik, panel Masalah, terminal, panel Git, dan pembungkus proyek jadi APK.</p>
+<div class="tabel"><table><thead><tr><th>Sistem</th><th>Yang diunduh</th></tr></thead><tbody><tr><td>Android 8 ke atas (arm64)</td><td>APK, dipasang langsung</td></tr><tr><td>Linux x86_64 (Ubuntu 22.04, Debian 12, atau lebih baru)</td><td>arsip <code>.tar.gz</code></td></tr><tr><td>macOS 11 ke atas (Apple Silicon, Intel)</td><td>arsip <code>.tar.gz</code></td></tr><tr><td>Windows 10/11</td><td>arsip <code>.zip</code></td></tr></tbody></table></div>
+<p>Semuanya ada di halaman <a href="https://github.com/Olsyren/jrg-ide/releases/latest">Releases</a>. Di komputer, IDE-nya terbuka di peramban yang sudah terpasang; di Android ia bisa memasang Ubuntu atau Debian di dalam aplikasi, tanpa root.</p>
 </article>
 <nav class="langkah" aria-label="Halaman berurutan"><a class="ke-kiri" href="jrgm.html"><small>Sebelumnya</small><strong>jrgm</strong></a><a class="ke-kanan" href="android.html"><small>Berikutnya</small><strong>Aplikasi Android</strong></a></nav>
-<footer class="kaki"><span class="kaki-merek"><svg class="logo-jrg" viewBox="12 6 406 116" width="98" height="28" role="img" aria-label="JRG++"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg><span>versi 0.6.5</span></span><span><a href="../web_dokumentasi/pasang.html">Pasang</a> · <a href="../web_dokumentasi/rilis.html">Catatan rilis</a> · <a href="../profil.html">Profil</a> · <a href="https://github.com/Olsyren/jrg">Kode sumber</a> · <a href="https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U" rel="noopener">Saluran WhatsApp</a></span></footer>
+<footer class="kaki"><span class="kaki-merek"><svg class="logo-jrg" viewBox="12 6 406 116" width="98" height="28" role="img" aria-label="JRG++"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg><span>versi 0.7.0</span></span><span><a href="../web_dokumentasi/pasang.html">Pasang</a> · <a href="../web_dokumentasi/rilis.html">Catatan rilis</a> · <a href="../profil.html">Profil</a> · <a href="https://github.com/Olsyren/jrg">Kode sumber</a> · <a href="https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U" rel="noopener">Saluran WhatsApp</a></span></footer>
 </main>
-<nav class="di-halaman" aria-label="Di halaman ini"><p>Di halaman ini</p><ol><li><a href="#jrgedit">jrgedit</a></li><li><a href="#repl">REPL</a></li><li><a href="#server-bahasa-lsp">Server bahasa (LSP)</a></li><li><a href="#jrg-ide">JRG IDE</a></li></ol></nav>
+<nav class="di-halaman" aria-label="Di halaman ini"><p>Di halaman ini</p><ol><li><a href="#jrgedit">jrgedit</a></li><li><a href="#repl">REPL</a></li><li><a href="#server-bahasa-lsp">Server bahasa (LSP)</a></li><li><a href="#jrg-ide">JRG IDE++</a></li></ol></nav>
 </div>
 <div class="dialog-cari" hidden><div class="kotak-cari" role="dialog" aria-label="Cari">
   <input type="search" placeholder="Cari di dokumentasi dan kelas…" aria-label="Kata yang dicari">
   <ol class="hasil-cari"></ol>
 </div></div>
-<script defer src="../../aset/cari-id.js?v=e7ed5e0fbc"></script>
+<script defer src="../../aset/cari-id.js?v=33cd5f98fe"></script>
 <script defer src="../../aset/situs.js?v=f71f1341e6"></script>
 </body>
 </html>

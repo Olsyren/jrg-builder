@@ -1,7 +1,7 @@
 ---
 judul: Editor, REPL, and IDE
 menu: Editor and IDE
-ringkas: A terminal editor, a language server for your favourite editor, and JRG IDE, which runs in the browser and on phones.
+ringkas: A terminal editor, a language server for your favourite editor, and JRG IDE++ for computers and phones.
 ---
 ## jrgedit
 
@@ -53,22 +53,18 @@ vim.lsp.start({ name = "jrg", cmd = { "jrgc", "--lsp" }, root_dir = vim.fn.getcw
 
 In VS Code, use a generic LSP extension with the command `jrgc --lsp` for `*.jrg` files.
 
-## JRG IDE
+## JRG IDE++
 
-JRG IDE is a development environment in the browser, built with JRG itself. It has an editor with highlighting and
-completion, a Problems panel (errors and lint warnings), a terminal, a file tree, `jrgm` projects, and a Run button
-for JRG and other languages.
+[JRG IDE++](https://github.com/Olsyren/jrg-ide) is a code editor for JRG, JavaScript, Python, C, and other languages, and
+its server is written in JRG itself. It has typing suggestions, a Problems panel, a terminal, a Git panel, and packaging
+of projects into APKs.
 
-```sh
-cd ide && jrgm run       # open http://127.0.0.1:8080
-```
+| System | What to download |
+|---|---|
+| Android 8 and newer (arm64) | an APK, installed directly |
+| Linux x86_64 (Ubuntu 22.04, Debian 12, or newer) | a `.tar.gz` archive |
+| macOS 11 and newer (Apple Silicon, Intel) | a `.tar.gz` archive |
+| Windows 10/11 | a `.zip` archive |
 
-On phones there are two APK versions:
-
-| | JRG IDE | JRG IDE Terminal |
-|---|---|---|
-| for | the Play Store | installing directly |
-| languages that run | JRG, Lua, JavaScript, SQL, plus Python and Ruby in the page | all of them, plus anything installed in Ubuntu |
-| Linux | none | Ubuntu inside the app (`pkg install gcc`, `rustc`, `python3`, …) |
-| Native engine (LLVM) | none | after `pkg install clang` in Ubuntu |
-| runs in the background | no | yes, with a notification |
+They are all on the [Releases](https://github.com/Olsyren/jrg-ide/releases/latest) page. On a computer the IDE opens in the
+browser you already have; on Android it can install Ubuntu or Debian inside the app, without root.

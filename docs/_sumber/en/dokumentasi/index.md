@@ -4,7 +4,7 @@ menu: Introduction
 ringkas: A programming language with six execution engines, diagnostics that explain the way out, and a library big enough for real applications.
 ---
 JawaRustGo++, JRG for short, is a programming language written in Rust. Its code looks like Rust and Go, it is
-dynamically typed, and its messages explain what went wrong and where. These docs are for version **0.6.5**.
+dynamically typed, and its messages explain what went wrong and where. These docs are for version **0.7.0**.
 
 ```jrg hello.jrg
 pub fn main() {

@@ -482,7 +482,7 @@ fn find_llvm_opt(clang: &Path) -> Result<PathBuf, String> {
     Err("tidak menemukan LLVM `opt`; set JRGC_LLVM_OPT atau install paket tools LLVM yang versinya cocok dengan clang".to_string())
 }
 
-fn find_lld(clang: &Path) -> Option<PathBuf> {
+fn find_lld(clang: &Path, sasaran: TargetLinkerFlavor) -> Option<PathBuf> {
     if let Ok(p) = std::env::var("JRGC_LLD") {
         if !p.is_empty() {
             let path = PathBuf::from(p);
@@ -491,6 +491,8 @@ fn find_lld(clang: &Path) -> Option<PathBuf> {
             }
         }
     }
+    // `ld.lld` cuma menaut ELF: di macOS dan Windows penaut bawaan clang yang dipakai (#1610).
+    if sasaran != TargetLinkerFlavor::Elf { return None; }
     if let Some(parent) = clang.parent() {
         let sibling = parent.join("ld.lld");
         if sibling.is_file() {
@@ -792,8 +794,8 @@ pub fn compile_ir_to_native(
     let linker_flavor = target_linker_flavor(options.target.as_deref());
     let lld = match options.linker {
         LinkerMode::System => None,
-        LinkerMode::AutoLld => find_lld(&clang),
-        LinkerMode::RequireLld => Some(find_lld(&clang).ok_or_else(|| {
+        LinkerMode::AutoLld => find_lld(&clang, linker_flavor),
+        LinkerMode::RequireLld => Some(find_lld(&clang, linker_flavor).ok_or_else(|| {
             "linker lld diminta tetapi tidak ditemukan; install lld atau set JRGC_LLD ke path `ld.lld`".to_string()
         })?),
     };
@@ -901,6 +903,7 @@ pub fn compile_ir_to_native(
         }
         TargetLinkerFlavor::Darwin => {
             cmd.arg("-lm").arg("-pthread");
+            for s in SIMBOL_LEMAH { cmd.arg(format!("-Wl,-U,_{}", s)); }
         }
         TargetLinkerFlavor::Msvc => {}
     }
@@ -967,6 +970,12 @@ fn objek_c_runtime(clang: &Path, bendera: &Option<Vec<String>>, verbose: bool) -
     if verbose { eprintln!("[jrgc] C runtime ditembolok: {}", obj.display()); }
     Some(obj)
 }
+
+/// Simbol C runtime yang boleh tidak ada (`weak`): ELF mengisinya nol sendiri, penaut Apple menolaknya kecuali
+/// disebut lewat `-U` (#1611). Dicocokkan dengan sumbernya oleh `simbol_lemah_lengkap`.
+const SIMBOL_LEMAH: &[&str] = &["jrg_kata_i128", "jrg_buram_jembatan_isi", "jrg_jembatan_panggil", "jrg_jembatan_lepas_titipan",
+    "jrg_kanvas_saji_buka", "jrg_kanvas_saji", "jrg_kanvas_saji_judul", "jrg_kanvas_saji_tutup", "jrg_kanvas_saji_layar",
+    "jrg_modul_boyong"];
 
 const SUMBER_C_RUNTIME: &str = concat!(include_str!("primitif.c"), "\n", include_str!("lebar_tabel.h"), include_str!("lebar.c"), "\n",
     include_str!("korutin.c"), "\n", include_str!("jaga_stack.c"), "\n", include_str!("ryu.c"), "\n", include_str!("pecahan.c"), "\n", include_str!("pecahan128.c"));
@@ -1367,6 +1376,37 @@ mod tests {
         let ir = generate_ir(&file).unwrap();
         assert!(ir.contains("@jrg_panic_slice_oob(i64"), "IR aktual:\n{}", ir);
         assert!(ir.contains("icmp sgt i64"), "IR aktual:\n{}", ir);
+    }
+
+    /// Tiap deklarasi `weak` tanpa isi di C runtime ada di `SIMBOL_LEMAH` (yang `jrg_rek*`/`jrgrek` cuma dikompilasi di Linux).
+    #[test]
+    fn simbol_lemah_lengkap() {
+        const LEMAH: &str = "__attribute__((weak))";
+        let polos: String = SUMBER_C_RUNTIME.lines().filter(|b| !b.trim_start().starts_with('#'))
+            .map(|b| b.split("//").next().unwrap_or("").to_string() + "\n").collect();
+        let mut ada: Vec<String> = polos.split(';').map(|p| p.rsplit("*/").next().unwrap_or(p))
+            .filter(|p| p.contains(LEMAH) && !p.contains('=')).map(|p| {
+            let p = p.rsplit('}').next().unwrap_or(p).replace(LEMAH, " ");
+            let kepala = p.split(['(', '[']).next().unwrap_or("").trim().to_string();
+            kepala.rsplit([' ', '*', '\n']).next().unwrap_or("").to_string()
+        }).filter(|n| !n.contains("jrgrek") && !n.starts_with("jrg_rek_")).collect();
+        let mut daftar: Vec<String> = SIMBOL_LEMAH.iter().map(|s| s.to_string()).collect();
+        ada.sort();
+        daftar.sort();
+        assert_eq!(ada, daftar);
+    }
+
+    /// #1610: di macOS `rust-lld` dari toolchain Rust pernah terpilih sendiri, dan semua `--emit-llvm` gagal ditaut.
+    #[test]
+    fn lld_dipilih_sendiri_cuma_untuk_elf() {
+        if std::env::var_os("JRGC_LLD").is_some() { return; }
+        let dir = std::env::temp_dir().join(format!("jrg_lld_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ld.lld"), "").unwrap();
+        let cari = |s| find_lld(&dir.join("clang"), s);
+        let hasil = (cari(TargetLinkerFlavor::Elf), cari(TargetLinkerFlavor::Darwin), cari(TargetLinkerFlavor::Msvc));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(hasil, (Some(dir.join("ld.lld")), None, None));
     }
 
     #[test]

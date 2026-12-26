@@ -1,6 +1,6 @@
 ---
 judul: Yang belum jadi
-ringkas: Kekurangan JRG 0.6.5 yang sudah diketahui.
+ringkas: Kekurangan JRG 0.7.0 yang sudah diketahui.
 ---
 ## Bahasa
 
@@ -40,7 +40,7 @@ Program kanvas yang dibungkus jadi APK memakai backend ini, jadi batasan yang sa
 ## Pustaka
 
 - **Waktu selalu UTC.** `time::format` belum mengenal zona waktu.
-- **Jendela kanvas** butuh build dengan `--features canvas`; bawaannya menggambar ke berkas atau ke peramban.
+- **Jendela kanvas** cuma ada di desktop. Di Termux, kanvas digambar ke berkas atau ke peramban.
 - **Belum ada registri paket pusat.** Dependensi diambil dari folder lokal atau repositori git.
 - **FFI Java/Kotlin belum tersedia di dalam APK.**
 - **Callback dari C ke fungsi JRG** (fungsi sebagai argumen `extern "C"`) belum ada; interpreter, VM,
