@@ -1,6 +1,6 @@
-/* JRG IDE — js/penyunting.js (diturunkan dari penyunting aplikasi Mawar): <pre> berwarna di bawah,
+/* JRG IDE — js/penyunting.js: <pre> berwarna di bawah,
    <textarea> transparan di atas, dalam SATU wadah gulir. Kenapa begitu, dan syarat presisinya:
-   ide/README.md, "Penyunting". */
+   RANCANGAN.md, "Penyunting". */
 (function (M) {
   'use strict';
 

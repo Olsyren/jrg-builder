@@ -1,13 +1,13 @@
 package kunci
 
-// Kunci pelayan 127.0.0.1 (ide/README.md, "Kunci pelayan"): port itu terbuka untuk SEMUA aplikasi di HP. Kalau
+// Kunci pelayan 127.0.0.1 (RANCANGAN.md, "Kunci pelayan"): port itu terbuka untuk SEMUA aplikasi di HP. Kalau
 // HOME/jrg-ide-kunci ada (ditulis varian/kunci/Kunci.java), tiap permintaan wajib membawa kuncinya.
 
 let KUNCI = ptr::new("")
 // [kode, batas waktu ms, sisa percobaan] untuk memasangkan `jrg-ide` di Termux; [] = tidak ada kode aktif.
 let KODE = ptr::new([])
 
-// Windows: `crypto::random_hex` cuma mengenal /dev/urandom (laporan-jrg 37). Benih 32 byte dari pembangkit kripto sistem diambil
+// Windows: `crypto::random_hex` cuma mengenal /dev/urandom. Benih 32 byte dari pembangkit kripto sistem diambil
 // sekali; tiap permintaan menurunkan SHA-256(benih, nomor urut). [benih, nomor].
 let BENIH = ptr::new(["", 0])
 

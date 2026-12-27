@@ -1,6 +1,6 @@
-// JRG IDE — Linux (Ubuntu) di dalam proot, untuk versi Terminal. Mesinnya dari Woksole (pemilik proyek):
+// JRG IDE — Linux (Ubuntu) di dalam proot, untuk versi Terminal:
 // proot dan loader-nya ikut di APK (`ide/linux/proot/`), rootfs Ubuntu diunduh sekali lalu dibongkar
-// `libjrglinux_exe.so` (`ide/linux/jrglinux.c`). Rancangannya: ide/README.md, "Linux".
+// `libjrglinux_exe.so` (`ide/linux/jrglinux.c`). Rancangannya: RANCANGAN.md, "Linux".
 package linux
 
 // Rilis yang diterima, terbaru dulu. Sidiknya DIPATOK di sini: unduhannya lewat http polos.

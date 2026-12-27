@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uji penjaga pelayan (ide/README.md, "Pelayan di HP"): proses yang dibunuh aktivitas Android cuma penjaga,
+# Uji penjaga pelayan (RANCANGAN.md, "Pelayan di HP"): proses yang dibunuh aktivitas Android cuma penjaga,
 # pelayan dan sesi terminalnya tetap hidup; versi baru mengganti pelayan lama. Juga: Origin situs lain ditolak.
 set -u
 cd "$(dirname "$0")/../.."

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uji mesin Native lewat Ubuntu (versi Terminal, ide/README.md "Linux"): jrgc dijalankan di dalam rootfs dengan clang
+# Uji mesin Native lewat Ubuntu (versi Terminal, RANCANGAN.md "Linux"): jrgc dijalankan di dalam rootfs dengan clang
 # Ubuntu dan runtime glibc bawaan APK, tanpa cargo. Butuh rootfs ber-clang (JRG_UJI_ROOTFS, disalin dulu), runtime
 # glibc untuk rootfs itu (JRG_UJI_JRGRT) dan proot; di Termux: proot-distro ubuntu + `pkg install clang`. Dari akar repo.
 set -u

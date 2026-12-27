@@ -1,6 +1,6 @@
 /* JRG IDE — js/vt.js: emulator terminal (xterm/VT220 secukupnya) yang menggambar ke DOM.
    Model layar (sel per baris), pengurai urutan escape, dan penggambar baris yang kotor saja per
-   bingkai. Penjelasannya: ide/README.md, "Terminal". */
+   bingkai. Penjelasannya: RANCANGAN.md, "Terminal". */
 (function (IDE) {
   'use strict';
 

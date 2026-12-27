@@ -1,6 +1,6 @@
 #!/bin/sh
-# Uji fitur IDE sejak 0.6 (0.7: alat kode; 0.8: terminal, bahasa terkompilasi) di chromium headless (pelengkap perkakas/ide/uji_ide.sh, yang tetap
-# menguji 0.1 sampai 0.5). Pakai: sh ide/uji/uji.sh [peramban] dari akar repo; JRG_UJI_JRGC untuk jrgc lain.
+# Uji fitur IDE sejak 0.6 (0.7: alat kode; 0.8: terminal, bahasa terkompilasi) di chromium headless.
+# Pakai: sh ide/uji/uji.sh [peramban] dari akar repo; JRG_UJI_JRGC untuk jrgc lain.
 set -u
 cd "$(dirname "$0")/../.."
 J=${JRG_UJI_JRGC:-$PWD/target/release/jrgc}
@@ -18,7 +18,7 @@ aiport=$((port + 1000)); node ide/uji/ai_tiruan.js $aiport >/dev/null 2>&1 & pa=
 command -v git >/dev/null && mkdir -p "$d/jrg-ide" && git init -q --bare -b main "$d/jrg-ide/.remote.git" 2>/dev/null
 # Cetakan "Bungkus jadi APK" bohongan: uji ini cuma memeriksa pengenalan proyeknya, bukan membungkus.
 : > "$d/cetakan.apk"
-# Pelayannya terkunci seperti di IDE++ (cookie dipasang peramban.js); keadaan tanpa kunci diuji perkakas/ide/uji_ide.sh.
+# Pelayannya terkunci seperti di IDE++ (cookie dipasang peramban.js).
 kunci=$(printf 'a1%.0s' $(seq 1 32)); printf %s "$kunci" > "$d/jrg-ide-kunci"
 ( cd ide && exec env HOME="$d" JRG_IDE_CETAKAN="$d/cetakan.apk" PORT=$port JRG_JRGC="$J" JRG_SOPAN=1 "$J" src/main.jrg ) >"$d/pelayan.txt" 2>&1 &
 p=$!
@@ -32,7 +32,7 @@ periksa() {  # periksa <kunci> <nilai yang diharapkan> <penjelasan>
   esac
 }
 periksa logo "128|true|#0B1230 #B8CCFF" "logo JRG++ di kepala dan ikon tab; tema Air mengikuti logo"
-periksa logoJrg "jingga|abu|false" "logo .jrg dan jrgm.toml dari pemilik, tanpa metadata; .toml lain memakai ikon biasa"
+periksa logoJrg "jingga|abu|false" "logo resmi .jrg dan jrgm.toml, tanpa metadata; .toml lain memakai ikon biasa"
 periksa bilahSempit "true,true,true|true" "bilah bawah di layar 320, 360, 390: tab tidak bertumpuk, posisi kursor di kepala"
 periksa tabPolos "0nama1" "tab editor cuma berisi nama berkas dan tombol tutup, tanpa logo"
 periksa ikonBerkas "|true|" "tiap jenis berkas yang bisa dijalankan punya ikon sendiri"

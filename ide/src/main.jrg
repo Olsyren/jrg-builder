@@ -1,6 +1,6 @@
 // JRG IDE — pelayan lokalnya. Halaman di `web/` berbicara dengan program ini lewat `/api/...`;
 // berkas pemakai disimpan sebagai berkas sungguhan, dan kode dijalankan sebagai PROSES
-// terpisah yang keluarannya dibaca selagi jalan dan bisa dihentikan. Rancangannya: ide/README.md
+// terpisah yang keluarannya dibaca selagi jalan dan bisa dihentikan. Rancangannya: RANCANGAN.md
 package main
 
 import "terminal"
@@ -978,7 +978,7 @@ fn jendela_agen(x, dir) {
 }
 fn tanda_ai() { return fs::join(lingkungan("HOME", fs::temp_dir()), "jrg-ide-ai-tanda") }
 /// Berkas di folder berkas yang berubah sejak penanda (agen mulai): `find -newer`, karena JRG belum punya waktu ubah
-/// berkas (laporan #33). Folder tersembunyi dan folder hasil bangun dilewati.
+/// berkas. Folder tersembunyi dan folder hasil bangun dilewati.
 fn berubah_ai() {
     if !fs::is_file(tanda_ai()) { return [] }
     let akar = komputer::miring(akar_data())
@@ -1369,7 +1369,7 @@ fn tanya_jrgc(bendera, kata) {
 }
 
 // ---------- penjaga (HP): proses yang dibunuh aktivitas cuma penjaga; pelayan dan sesinya terlepas ----------
-// dan dipakai lagi aktivitas berikutnya selama versinya sama. Rancangannya: ide/README.md, "Pelayan di HP".
+// dan dipakai lagi aktivitas berikutnya selama versinya sama. Rancangannya: RANCANGAN.md, "Pelayan di HP".
 
 /// Penanda versi terpasang: VERSI plus stempel pembaruan APK yang ditulis aktivitas (proyek.versi).
 fn jejak() {

@@ -1,7 +1,7 @@
 /* JRG IDE — js/ai.js
    Asisten AI, bagian agen: Claude Code, Codex, Gemini CLI, OpenCode, dan 9router dipasang di Linux (linux/tamu/ai-agen) dan
    dijalankan di sesi terminal proyek; berkas yang mereka ubah dilacak (/api/ai/berubah) dan tab terbuka dimuat ulang.
-   Pelayannya `pasang_rute_ai` di src/main.jrg. Rancangan: ide/README.md, "Asisten AI". */
+   Pelayannya `pasang_rute_ai` di src/main.jrg. Rancangan: RANCANGAN.md, "Asisten AI". */
 (function (IDE) {
   'use strict';
   var U = IDE.util, esc = U.esc, $ = U.$, ikon = IDE.ikon;

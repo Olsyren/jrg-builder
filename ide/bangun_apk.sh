@@ -1,5 +1,5 @@
 #!/bin/sh
-# APK dua versi (ide/README.md, "Dua versi APK"): play -> target/jrg-ide.apk ("JRG IDE", targetSdk 34),
+# APK dua versi (RANCANGAN.md, "Dua versi APK"): play -> target/jrg-ide.apk ("JRG IDE", targetSdk 34),
 # terminal -> target/jrg-ide-terminal.apk ("JRG IDE++", id.jrg.ide.terminal, targetSdk 28, seperti Termux).
 # Pakai: sh ide/bangun_apk.sh [play|terminal|semua] (menjalankan cargo). Nama: `nama` di jrgm.toml, atau NAMA=... terminal.
 set -eu
@@ -12,7 +12,7 @@ if pgrep -x cargo >/dev/null; then
   exit 1
 fi
 # Termux: skrip clang NDK berbaris `#!/usr/bin/env bash`, dan `jrgm apk` sejak JRG 0.2.0 menolaknya sebelum menjalankan
-# karena /usr/bin/env tidak ada (termux-exec yang menjalankannya tidak dilihat; laporan-jrg #34). NDK bayangan di target/:
+# karena /usr/bin/env tidak ada (termux-exec yang menjalankannya tidak dilihat). NDK bayangan di target/:
 # tautan ke NDK asli, kecuali skrip ber-#!/usr/bin/env yang disalin dengan env Termux. NDK aslinya tidak disentuh.
 cermin_dir() { mkdir -p "$2"; for e in "$1"/* "$1"/.[!.]*; do [ -e "$e" ] || [ -L "$e" ] || continue; ln -s "$e" "$2/"; done; }
 ndk_termux() {
@@ -40,7 +40,7 @@ ndk_termux() {
 }
 ndk_termux
 # d8, apksigner, dan lld di SDK berbaris `#!/bin/bash`, yang juga tidak ada di Termux: SDK bayangan dengan bash Termux.
-# Versinya diberi `.1`: untuk versi yang sama, `jrgm apk` memilih ~/Android/Sdk di atas ANDROID_HOME (laporan-jrg #38).
+# Versinya diberi `.1`: untuk versi yang sama, `jrgm apk` memilih ~/Android/Sdk di atas ANDROID_HOME.
 sdk_termux() {
   [ -n "${PREFIX:-}" ] && [ -x "$PREFIX/bin/bash" ] && [ ! -e /bin/bash ] || return 0
   asli="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
@@ -142,7 +142,7 @@ if [ "$MAU" = terminal ] || [ "$MAU" = semua ]; then
     rm -rf "$V/linux/jrgrt"
     echo "peringatan: tanpa runtime Native bawaan; di HP dibangun cargo Ubuntu saat pertama dipakai" >&2
   fi
-  # Linux (ide/README.md, "Linux"): pemasang rootfs dikompilasi jrgm; proot jadi ikut di lib/<abi>/ lewat tambal_manifes.py.
+  # Linux (RANCANGAN.md, "Linux"): pemasang rootfs dikompilasi jrgm; proot jadi ikut di lib/<abi>/ lewat tambal_manifes.py.
   # Port sendiri: dua versi bisa dipasang berdampingan, dan pelayan yang sama-sama di 8080 saling mengunci.
   LATAR=""
   grep -a -q FOREGROUND_SERVICE_SPECIAL_USE "$JRGM" && LATAR='"latar", '

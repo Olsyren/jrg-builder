@@ -1,5 +1,5 @@
 // JRG IDE — git untuk panel Git (sisi Git di laci). Git di PATH dipakai langsung (laptop); di HP lewat Ubuntu
-// JRG IDE++ (`masuk git ...`, folder berkas terikat di jalur yang sama). Rancangannya: ide/README.md, "Git".
+// JRG IDE++ (`masuk git ...`, folder berkas terikat di jalur yang sama). Rancangannya: RANCANGAN.md, "Git".
 package git
 
 // Pesan galat git dibaca dalam bahasa Inggris (`LC_ALL=C`) untuk dikenali; prompt sandi dimatikan, jadi tarik/dorong
@@ -108,7 +108,7 @@ fn filter_proyek(cara, repo) {
 
 /// Keadaan repo: cabang, hulu dan selisihnya, berkas yang berubah. `repo` jalur penuh akar repo.
 /// Jalan sendiri tiap folder dibuka, jadi tidak boleh menjalankan titipan `.git` proyek: filter, hook, config submodul,
-/// dan perintah ssh untuk mengambil objek klon sebagian (ide/README.md, "Git").
+/// dan perintah ssh untuk mengambil objek klon sebagian (RANCANGAN.md, "Git").
 pub fn status(cara, repo) {
     let titipan = filter_proyek(cara, repo)
     if titipan != "" { return {"galat": "Config git proyek ini memasang program sendiri (" + titipan + "), jadi panel Git tidak membukanya. Kalau kamu percaya proyeknya, pakai git di Terminal."} }

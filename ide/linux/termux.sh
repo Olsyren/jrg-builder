@@ -1,5 +1,5 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# jrg-ide — perintah Termux untuk bertukar berkas dengan JRG IDE lewat pelayannya di 127.0.0.1 (ide/README.md,
+# jrg-ide — perintah Termux untuk bertukar berkas dengan JRG IDE lewat pelayannya di 127.0.0.1 (RANCANGAN.md,
 # "Termux"). Pasang: curl -s http://127.0.0.1:@PORT@/termux.sh > $PREFIX/bin/jrg-ide && chmod +x $PREFIX/bin/jrg-ide
 set -eu
 PORT=${JRG_IDE_PORT:-@PORT@}

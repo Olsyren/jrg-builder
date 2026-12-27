@@ -21,7 +21,7 @@ pudar = np.clip(y, 0, 1)[:, None] * np.clip(x, 0, 1)[None, :]
 pudar = pudar * pudar * (3 - 2 * pudar)
 a *= pudar[..., None]
 H = round(L * h / w)
-# PNG/JPEG, bukan WebP: dok::router_static menyajikan .webp sebagai octet-stream (laporan #31).
+# PNG/JPEG, bukan WebP: dok::router_static menyajikan .webp sebagai octet-stream.
 Image.fromarray(a.astype(np.uint8)).resize((L, H), Image.LANCZOS).save(f'{out}/pembuka-{nama}-latar.jpg', quality=82, optimize=True, progressive=True)
 t = teks.crop(KOTAK).resize((L, H), Image.LANCZOS)
 t.convert('LA').save(f'{out}/pembuka-{nama}-teks.png', optimize=True)

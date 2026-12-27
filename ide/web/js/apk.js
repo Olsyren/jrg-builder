@@ -1,6 +1,6 @@
 /* JRG IDE — js/apk.js
    Membungkus APK di HP, tanpa SDK Android: isi cetakan (APK IDE sendiri) dipakai ulang, manifes biner
-   ditulis di sini, lalu ditandatangani skema v2 lewat WebCrypto. Rancangan: ide/README.md, "Bungkus APK". */
+   ditulis di sini, lalu ditandatangani skema v2 lewat WebCrypto. Rancangan: RANCANGAN.md, "Bungkus APK". */
 (function (akar) {
   'use strict';
   var IDE = akar.IDE = akar.IDE || {};

@@ -2,7 +2,7 @@ package jrg.ide.latar;
 
 // JRG IDE Terminal — layanan latar seperti Termux: notifikasi "N sesi berjalan" dengan Keluar dan Wake lock,
 // supaya Android tidak mematikan aplikasinya (dan sesi terminalnya) saat ditinggal. Disisipkan bangun_apk.sh
-// sebagai classes2.dex; halaman memanggilnya lewat `JRGLatar` (ide/README.md, "Jalan di latar").
+// sebagai classes2.dex; halaman memanggilnya lewat `JRGLatar` (RANCANGAN.md, "Jalan di latar").
 
 import android.app.Activity;
 import android.app.Application;

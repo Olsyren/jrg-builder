@@ -1,6 +1,6 @@
 /* JRG IDE — js/terminal.js: terminal sungguhan di panel Konsol. Tiap sesi satu shell di PTY pelayan
    (`/api/pty/...`, src/terminal.jrg); layar digambar js/vt.js. Baris tombol bawah meniru Termux.
-   Rancangannya: ide/README.md, "Terminal". */
+   Rancangannya: RANCANGAN.md, "Terminal". */
 (function (IDE) {
   'use strict';
   var U = IDE.util, esc = U.esc, $ = U.$;

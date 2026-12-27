@@ -45,7 +45,7 @@ for b in jrgc jrgm; do cp "$BIN/$b$exe" "$isi/bin/"; chmod 755 "$isi/bin/$b$exe"
 for d in src web contoh linux; do cp -R "$IDE/$d" "$isi/ide/"; done
 cp "$IDE/jrgm.toml" "$isi/ide/"; printf terminal > "$isi/ide/varian.txt"
 cp "$IDE/varian/ikon/ikon.png" "$isi/ikon.png"
-cp "$(dirname "$IDE")/LICENSE" "$isi/" 2>/dev/null || true
+cp "$IDE/LICENSE" "$isi/"
 if [ $os = windows ]; then
   cp "$IDE/komputer/jrg-ide.cmd" "$isi/JRG IDE++.cmd"
   # Terminal penuh: jembatan ConPTY, dikompilasi kompilator .NET bawaan Windows.

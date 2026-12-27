@@ -1,6 +1,6 @@
 /* JRG IDE — js/git.js
    Sisi Git di laci: status, beda, tahap, commit, cabang, riwayat, tarik/dorong/klon. Pelayannya src/git.jrg
-   (git di PATH, atau git Ubuntu JRG IDE++). Rancangan: ide/README.md, "Git". */
+   (git di PATH, atau git Ubuntu JRG IDE++). Rancangan: RANCANGAN.md, "Git". */
 (function (IDE) {
   'use strict';
   var U = IDE.util, esc = U.esc, $ = U.$, ikon = IDE.ikon;

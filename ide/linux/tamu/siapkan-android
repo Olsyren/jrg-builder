@@ -1,7 +1,7 @@
 #!/bin/sh
 # siapkan-android: alat membangun proyek Android (Gradle; Kotlin/Java + XML) di Linux JRG IDE. Sekali saja.
 # JDK 17 dari Ubuntu, aapt2 arm64 statis (Gradle cuma mengunduh aapt2 x86_64), lisensi SDK, dan Gradle untuk HP.
-# Platform dan build-tools diunduh Gradle sendiri sesuai proyeknya. Rancangannya: ide/README.md, "Proyek Android".
+# Platform dan build-tools diunduh Gradle sendiri sesuai proyeknya. Rancangannya: RANCANGAN.md, "Proyek Android".
 set -eu
 SDK=${ANDROID_HOME:-/opt/android-sdk}
 ALAT=$SDK/jrg-alat

@@ -1,6 +1,6 @@
 /* JRG IDE — js/kode.js
    Alat atas kode: ke definisi, rujukan, ganti nama simbol di seluruh berkas, rapikan, riwayat berkas
-   (dengan beda baris), berkas terhapus, dan daftar TODO. Rancangan: ide/README.md, "Alat kode". */
+   (dengan beda baris), berkas terhapus, dan daftar TODO. Rancangan: RANCANGAN.md, "Alat kode". */
 (function (IDE) {
   'use strict';
   var U = IDE.util, esc = U.esc, $ = U.$, ikon = IDE.ikon;

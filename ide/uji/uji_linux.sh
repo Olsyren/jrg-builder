@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uji Linux versi Terminal (ide/README.md, "Linux"). A: pemasang C (ide/linux/jrglinux.c) dengan arsip buatan, selalu.
+# Uji Linux versi Terminal (RANCANGAN.md, "Linux"). A: pemasang C (ide/linux/jrglinux.c) dengan arsip buatan, selalu.
 # B-D: jrg-ide untuk Termux, lalu pasang Ubuntu lewat /api/linux, sesi PTY dan tombol Jalankan di dalamnya, kalau proot dan arsip Ubuntu amd64
 # ada di ~/.cache/jrgm/ide-linux/ (proot statis dari proot.gitlab.io; arsip dari cdimage.ubuntu.com). Dari akar repo.
 set -u

@@ -2,7 +2,7 @@ package jrg.ide.kunci;
 
 // JRG IDE++ — kunci pelayan 127.0.0.1: rahasia per pemasangan di folder privat aplikasi, dibaca pelayan dari
 // HOME/jrg-ide-kunci dan diberikan ke halaman sebagai cookie sebelum WebView memuatnya, jadi aplikasi lain ditolak.
-// Selalu ikut lewat bangun_apk.sh (ide/README.md, "Kunci pelayan"), jadi pintu papan klip `JRGKlip` juga di sini.
+// Selalu ikut lewat bangun_apk.sh (RANCANGAN.md, "Kunci pelayan"), jadi pintu papan klip `JRGKlip` juga di sini.
 
 import android.app.Activity;
 import android.app.Application;

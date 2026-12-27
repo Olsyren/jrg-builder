@@ -1,4 +1,4 @@
-/* JRG IDE — linux/jrglinux.c: pemasang rootfs Linux untuk versi Terminal (ide/README.md, "Linux").
+/* JRG IDE — linux/jrglinux.c: pemasang rootfs Linux untuk versi Terminal (RANCANGAN.md, "Linux").
    Klien HTTP JRG belum bisa HTTPS dan menyimpan badan di memori, jadi unduhan 30 MB, SHA-256 dan
    pembongkaran tar.gz dikerjakan di sini. zlib dimuat saat jalan (dlopen), tanpa bendera tautan. */
 #define _GNU_SOURCE
@@ -187,7 +187,7 @@ static void unduh(const char *url, const char *tujuan) {
   mati("terlalu banyak pengalihan: %s", url);
 }
 
-/* ---------- tarik: tar.gz (ustar, GNU L/K, PAX) ke direktori, aturannya sama dengan Woksole ---------- */
+/* ---------- tarik: tar.gz (ustar, GNU L/K, PAX) ke direktori ---------- */
 typedef int (*f_init)(z_streamp, int, const char *, int);
 typedef int (*f_inflate)(z_streamp, int);
 static f_init z_init; static f_inflate z_inflate, z_end;

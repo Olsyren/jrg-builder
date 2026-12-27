@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uji proyek jrgm (ide/README.md, "Proyek"): rangka jrgm new, Jalankan proyek C tanpa tests/, dan peringatan
+# Uji proyek jrgm (RANCANGAN.md, "Proyek"): rangka jrgm new, Jalankan proyek C tanpa tests/, dan peringatan
 # jrgm lint di pemeriksa (modul sendirian tidak dituduh fungsinya tak dipanggil).
 set -u
 cd "$(dirname "$0")/../.."

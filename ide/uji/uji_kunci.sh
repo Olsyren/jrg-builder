@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uji kunci pelayan (ide/README.md, "Kunci pelayan"): dengan HOME/jrg-ide-kunci, yang tidak membawa kunci ditolak,
+# Uji kunci pelayan (RANCANGAN.md, "Kunci pelayan"): dengan HOME/jrg-ide-kunci, yang tidak membawa kunci ditolak,
 # penjaga tetap mengenali pelayannya, dan `jrg-ide` di Termux cuma bisa bertukar berkas sesudah dipasangkan.
 set -u
 cd "$(dirname "$0")/../.."

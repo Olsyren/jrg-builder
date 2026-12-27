@@ -1,6 +1,6 @@
 /* JRG IDE — js/paket.js: bahasa yang DIPASANG dari dalam IDE. Berkasnya diunduh sekali, sidiknya
    diperiksa, lalu disimpan pelayan di perangkat (`/paket/...`). Kenapa di halaman dan bukan
-   sebagai proses: ide/README.md, "Bahasa yang dipasang". */
+   sebagai proses: RANCANGAN.md, "Bahasa yang dipasang". */
 (function (IDE) {
   'use strict';
   var PY = 'https://cdn.jsdelivr.net/pyodide/v0.28.3/full/';

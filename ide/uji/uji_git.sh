@@ -1,6 +1,6 @@
 #!/bin/sh
 # Uji panel Git lewat API pelayan, tanpa peramban: nama berkas bukan pola, dan membuka folder tidak menjalankan
-# program titipan .git proyek (ide/README.md, "Git"). Pakai: sh ide/uji/uji_git.sh; JRG_UJI_JRGC untuk jrgc lain.
+# program titipan .git proyek (RANCANGAN.md, "Git"). Pakai: sh ide/uji/uji_git.sh; JRG_UJI_JRGC untuk jrgc lain.
 set -u
 cd "$(dirname "$0")/../.."
 J=${JRG_UJI_JRGC:-$PWD/target/release/jrgc}

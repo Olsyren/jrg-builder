@@ -1,6 +1,6 @@
 /* JRG IDE — js/konsol.js: konsol di panel bawah. Satu shell di perangkat tetap hidup di pelayan;
    tiap baris dikirim ke stdin-nya, dan penanda sesudah tiap perintah membawa kode keluar dan
-   direktori kini. Rancangannya: ide/README.md, "Konsol". */
+   direktori kini. Rancangannya: RANCANGAN.md, "Konsol". */
 (function (IDE) {
   'use strict';
   var U = IDE.util, esc = U.esc, $ = U.$;

@@ -1323,7 +1323,7 @@
   }
 
   /* ---------- tentang dan apa yang baru ---------- */
-  /* Ringkasan perubahan per versi untuk pemakai (catatan teknisnya di dokumentasi/ide/kerja.md). */
+  /* Ringkasan perubahan per versi untuk pemakai. */
   var BARU = [
     ['1.0.0', ['Asisten AI: panel AI yang membaca berkas, menandai yang salah di penyunting, dan mengusulkan perbaikan yang kamu Terapkan; penyedia apa pun yang kompatibel OpenAI (9router, OpenAI, OpenRouter, Ollama)',
       'Agen AI di terminal: Claude Code, Codex, Gemini CLI, OpenCode, dan 9router dipasang dengan satu ketukan; berkas yang diubah agen langsung terlihat',

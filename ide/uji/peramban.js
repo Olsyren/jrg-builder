@@ -6,7 +6,7 @@ const fs = require('fs'), os = require('os'), path = require('path');
 const [krom, url] = process.argv.slice(2);
 const profil = fs.mkdtempSync(path.join(os.tmpdir(), 'jrg-ide-'));
 // Proses sesedikit mungkin (10 jadi 5): Android 12+ membunuh seluruh Termux kalau proses anaknya lewat batas
-// ("phantom process killer"), dan sesi Termux di HP pemilik dua kali mati di tengah uji ini.
+// ("phantom process killer"), dan itu pernah terjadi di tengah uji ini.
 const proses = spawn(krom, ['--headless', '--disable-gpu', '--no-sandbox', '--password-store=basic', '--remote-debugging-port=0',
   '--no-zygote', '--renderer-process-limit=1', '--in-process-gpu', '--enable-features=NetworkServiceInProcess2', '--disable-features=AudioServiceOutOfProcess',
   '--user-data-dir=' + profil, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });

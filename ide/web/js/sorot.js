@@ -1,4 +1,4 @@
-/* JRG IDE — js/sorot.js (diturunkan dari penyorot aplikasi Mawar). Keluarannya memuat TEPAT teks
+/* JRG IDE — js/sorot.js. Keluarannya memuat TEPAT teks
    masukan, hanya dibungkus <span>, tanpa tebal/miring: satu karakter hilang atau melebar membuat
    kursor penyunting meleset. */
 (function (M) {

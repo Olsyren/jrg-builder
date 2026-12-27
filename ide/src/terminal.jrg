@@ -1,6 +1,6 @@
 // JRG IDE — terminal: PTY sungguhan lewat libc (`extern "C"`), satu shell interaktif per sesi.
 // Keluaran disangga di pelayan, jadi sesi tetap hidup dan layarnya kembali saat halaman dimuat ulang.
-// Rancangannya: ide/README.md, "Terminal".
+// Rancangannya: RANCANGAN.md, "Terminal".
 package terminal
 
 import "komputer"

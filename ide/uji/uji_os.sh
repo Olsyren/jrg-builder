@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uji Linux banyak OS (ide/README.md, "Linux"): pasang Debian lewat jalur unduhan halaman, OS bawaan, OS per sesi, tanpa
+# Uji Linux banyak OS (RANCANGAN.md, "Linux"): pasang Debian lewat jalur unduhan halaman, OS bawaan, OS per sesi, tanpa
 # zombie, hapus per OS; mode Android (pustaka APK palsu ke proot Termux). Butuh proot + loader Termux, cc, node, dan
 # ~/.cache/jrgm/ide-linux/debian-trixie-slim-<arch>.tar.gz. Dari akar repo.
 set -u

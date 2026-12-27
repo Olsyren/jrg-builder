@@ -1,4 +1,4 @@
-/* JRG IDE — css/penyunting.css: gaya penyunting kode (diturunkan dari aplikasi Mawar). */
+/* JRG IDE — css/penyunting.css: gaya penyunting kode. */
 .ed {
   --ed-fs: 14px; --ed-lh: 22px; --ed-pad: 12px; --ed-gw: 3.6ch;
   position: relative;

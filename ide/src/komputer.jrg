@@ -1,6 +1,6 @@
 package komputer
 
-// JRG IDE++ di Linux, macOS, dan Windows (ide/README.md, "Di komputer"): rumah berkas, shell, dan jendela peramban.
+// JRG IDE++ di Linux, macOS, dan Windows (RANCANGAN.md, "Di komputer"): rumah berkas, shell, dan jendela peramban.
 import "kunci"
 
 pub fn windows() { return env::os() == "windows" }
