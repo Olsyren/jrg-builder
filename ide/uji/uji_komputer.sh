@@ -98,11 +98,14 @@ if api info | grep -q '"pty":true'; then
   tulis 'stty size; echo a$((40+2))b\r'; tunggu a42b
   cek "$(case "$k" in (*"33 91"*a42b*) echo 1 ;; esac)" "terminal PTY: ukuran 33x91 dan perintah jalan"
   api pty/ukuran -X POST -d "{\"id\":$s,\"kolom\":70,\"baris\":20}" >/dev/null
-  # Git Bash menggambar ulang barisnya saat ukuran berganti, dan ketikan yang datang tepat saat itu kehilangan huruf pertamanya.
-  sleep 1
   tulis 'stty size; echo m$((1+4))m; sleep 60\r'; tunggu m5m; sleep 0.5; tulis '\u0003'; sleep 0.5
   tulis 'echo z$((1+1))z\r'; tunggu z2z
   cek "$(case "$k" in (*"20 70"*z2z*) echo 1 ;; esac)" "terminal PTY: ganti ukuran, dan Ctrl-C menghentikan sleep"
+  # Git Bash menelan tombol pertama sesudah ganti ukuran kalau jembatannya tidak menjaga (jrg-pty.cs).
+  utuh=0; for i in 1 2 3 4 5 6; do
+    api pty/ukuran -X POST -d "{\"id\":$s,\"kolom\":$((70 + i)),\"baris\":20}" >/dev/null; tulis "echo h\$((i * 111))h\\r"; tunggu "h$((i * 111))h" && utuh=$((utuh + 1))
+  done
+  cek "$([ $utuh = 6 ] && echo 1)" "terminal PTY: huruf pertama sesudah ganti ukuran tidak hilang ($utuh dari 6)"
   [ $gagal = 0 ] || echo "$k" | tail -c 1500
   api pty/tutup -X POST -d "{\"id\":$s}" >/dev/null
 else echo "dilewati: terminal PTY (belum ada di OS ini; konsol berbaris yang dipakai)"; fi

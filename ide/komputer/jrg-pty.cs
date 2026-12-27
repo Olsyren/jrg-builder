@@ -25,6 +25,14 @@ static class JrgPty {
     [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
     [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr h, out int kode);
 
+    // Git Bash menelan tombol pertama sesudah ukuran berganti. Peristiwa "tombol 0 dilepas" ini jadi korbannya; program tidak melihatnya.
+    // Dikenal sejak build 20348 (Windows 11, Server 2022); di Windows 10 ia bisa terketik sebagai teks, jadi tidak dikirim di sana.
+    static readonly byte[] Lepas = Encoding.ASCII.GetBytes(Build() >= 20348 ? "\u001b[0;0;0;0;0;1_" : "");
+    static int Build() {
+        int n; var v = Microsoft.Win32.Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber", "0");
+        return int.TryParse(v as string, out n) ? n : 0;
+    }
+
     static Ukuran Jadi(string k, string b) { return new Ukuran { X = short.Parse(k), Y = short.Parse(b) }; }
 
     // Aturan kutip CommandLineToArgvW: `\` cuma berarti di depan tanda kutip.
@@ -68,12 +76,20 @@ static class JrgPty {
         object kunci = new object(); bool tutup = false;
         var masuk = new Thread(() => {
             using (var ke = new FileStream(masukTulis, FileAccess.Write, 1)) using (var dari = new StreamReader(Console.OpenStandardInput(), Encoding.ASCII)) {
-                string s;
+                string s; bool ubah = false; int kapan = 0;
                 while ((s = dari.ReadLine()) != null) {
                     var k = s.Split(' ');
                     try {
-                        if (k[0] == "t" && k.Length == 2) { var b = Convert.FromBase64String(k[1]); ke.Write(b, 0, b.Length); ke.Flush(); }
-                        else if (k[0] == "u" && k.Length == 3) lock (kunci) { if (!tutup) ResizePseudoConsole(pc, Jadi(k[1], k[2])); }
+                        if (k[0] == "t" && k.Length == 2) {
+                            var b = Convert.FromBase64String(k[1]);
+                            // Lepas harus tiba SESUDAH peristiwa ukurannya, yang datang lewat jalur lain; 50 ms cukup.
+                            if (ubah) { ubah = false; Thread.Sleep(Math.Max(0, Math.Min(50, 50 - (Environment.TickCount - kapan)))); ke.Write(Lepas, 0, Lepas.Length); ke.Flush(); }
+                            ke.Write(b, 0, b.Length); ke.Flush();
+                        }
+                        else if (k[0] == "u" && k.Length == 3) {
+                            lock (kunci) { if (!tutup) ResizePseudoConsole(pc, Jadi(k[1], k[2])); }
+                            ubah = Lepas.Length > 0; kapan = Environment.TickCount;
+                        }
                     } catch (FormatException) { } catch (IOException) { break; }
                 }
             }
