@@ -4909,3 +4909,30 @@ fn jalan_tanpa_o_tidak_berbagi_a_out() {
     assert_eq!(String::from_utf8_lossy(&Command::new(dir.join("a.out")).output().unwrap().stdout), "program 0\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #1614: sinyal yang datang tepat saat programnya lahir tetap sampai ke programnya. Celahnya sempit, jadi `signal()` di sini
+/// diperlambat lewat `LD_PRELOAD`; penangkap yang dipasang sesudah `spawn` selalu meninggalkan program yatim.
+#[cfg(target_os = "linux")]
+#[test]
+fn sinyal_saat_programnya_lahir_tetap_diteruskan() {
+    use std::os::unix::process::ExitStatusExt;
+    if lewati_tanpa_clang("sinyal_saat_programnya_lahir_tetap_diteruskan") { return; }
+    let dir = dir_uji("sinyal_lahir");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(dir.join("jeda.c"), "#define _GNU_SOURCE\n#include <signal.h>\n#include <unistd.h>\n#include <dlfcn.h>\n\
+        typedef void (*Tangan)(int);\nTangan signal(int s, Tangan h) {\n    static Tangan (*asli)(int, Tangan);\n\
+        if (!asli) asli = (Tangan (*)(int, Tangan))dlsym(RTLD_NEXT, \"signal\");\n\
+        if (s == SIGTERM && h != SIG_DFL) usleep(300000);\n    return asli(s, h);\n}\n").unwrap();
+    let clang = std::env::var("JRGC_CLANG").unwrap_or_else(|_| "clang".to_string());
+    let so = dir.join("jeda.so");
+    assert!(Command::new(clang).current_dir(&dir).args(["-shared", "-fPIC", "jeda.c", "-ldl", "-o"]).arg(&so).status().unwrap().success());
+    std::fs::write(dir.join("p.jrg"), "package main\nextern \"C\" {\n    fn getppid() -> i32\n    fn kill(p: i32, s: i32) -> i32\n}\n\
+        pub fn main() {\n    let _ = kill(getppid().unwrap(), 15 as i32)\n    time::sleep(2)\n    wok(\"yatim\")\n}\n").unwrap();
+    let o = Command::new(jrgc()).current_dir(&dir).env("TMPDIR", &tmp).env("LD_PRELOAD", &so).args(["p.jrg", "--emit-llvm"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.signal(), Some(libc::SIGTERM), "{}", String::from_utf8_lossy(&o.stderr));
+    let sisa: Vec<_> = std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with("jrgc-jalan")).collect();
+    assert!(sisa.is_empty(), "tertinggal: {:?}", sisa);
+    let _ = std::fs::remove_dir_all(&dir);
+}

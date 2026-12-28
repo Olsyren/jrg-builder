@@ -72,7 +72,7 @@ jobs:
           (cd jembatan && cargo build --release)
       - name: Tes yang baru
         if: matrix.apa == 'baru'
-        run: cargo test --release --test llvm_parity --no-fail-fast -- bingkai_besar bergiliran dipulihkan diboyong menahan menumpuk paritas_interpreter_dan_llvm biaya_di_llvm rapikan
+        run: cargo test --release --test llvm_parity --no-fail-fast -- jalan_tanpa_o sinyal_saat rekursi_di_korutin bingkai_besar bergiliran dipulihkan diboyong menahan menumpuk paritas_interpreter_dan_llvm biaya_di_llvm rapikan
       - name: Semua tes LLVM
         if: matrix.apa == 'semua'
         run: cargo test --release --no-fail-fast --test llvm_parity --test llvm_diagnostik --lib

@@ -722,25 +722,34 @@ static DITERUSKAN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::
 /// `status()` yang meneruskan Ctrl-C, `kill` dan terminal yang ditutup ke programnya, lalu menunggunya: tanpa itu `jrgc`
 /// mati lebih dulu dan folder sementaranya tertinggal.
 fn jalankan_sampai_selesai(perintah: &mut process::Command) -> std::io::Result<process::ExitStatus> {
-    let mut anak = perintah.spawn()?;
+    #[cfg(unix)]
+    use std::sync::atomic::Ordering::Relaxed;
+    // Dipasang SEBELUM programnya lahir: `kill` yang datang di antaranya dulu mematikan `jrgc` saja dan programnya yatim.
     #[cfg(unix)]
     {
-        use std::sync::atomic::Ordering::Relaxed;
         // Cuma atomik dan `kill`: aman dipanggil dari penangan sinyal.
         extern "C" fn teruskan(sinyal: libc::c_int) {
             DITERUSKAN.store(sinyal, Relaxed);
             let anak = ANAK.load(Relaxed);
             if anak > 0 { unsafe { libc::kill(anak, sinyal); } }
         }
-        ANAK.store(anak.id() as i32, Relaxed);
         for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             // SAFETY: penangan di atas aman; sinyal yang memang diabaikan (`nohup`) tetap diabaikan.
             unsafe { if libc::signal(s, teruskan as extern "C" fn(libc::c_int) as libc::sighandler_t) == libc::SIG_IGN { libc::signal(s, libc::SIG_IGN); } }
         }
     }
+    let mut anak = perintah.spawn()?;
+    #[cfg(unix)]
+    {
+        ANAK.store(anak.id() as i32, Relaxed);
+        // Sinyal yang datang selagi programnya belum tercatat.
+        let tertunda = DITERUSKAN.load(Relaxed);
+        // SAFETY: anaknya belum ditunggu, jadi nomornya masih miliknya.
+        if tertunda != 0 { unsafe { libc::kill(anak.id() as i32, tertunda); } }
+    }
     let status = anak.wait();
     #[cfg(unix)]
-    ANAK.store(0, std::sync::atomic::Ordering::Relaxed);
+    ANAK.store(0, Relaxed);
     status
 }
 
