@@ -66,12 +66,7 @@ impl Codegen {
             let bertag = matches!(&t, Some(JrgType::Slice(e) | JrgType::Dict(e)) if **e == JrgType::Any);
             if n == nama && (g == JrgType::Any || !bertag) { t = Some(g); }
         }
-        // Larik di dalam tuple tumbuh seperti di `var a = (0, [])` (`codegen_var`).
-        t.or_else(|| match self.tipe_ekspresi(awal, &lokal, &subst, "")? {
-            JrgType::Tuple(ts) if ts.iter().any(|t| matches!(t, JrgType::Array(..))) =>
-                Some(JrgType::Tuple(ts.iter().map(super::codegen_any::luruh).collect())),
-            _ => None,
-        })
+        t
     }
 
     fn hof(&mut self, obj: &Val, elem: &JrgType, method: &str, args: &[Expr], span: Span)
@@ -84,6 +79,12 @@ impl Codegen {
         let awal = if matches!(method, "reduce" | "fold") {
             let lebar = self.tipe_akumulator(&args[i_awal], &args[i_fungsi], elem, span);
             let a = self.codegen_expr(&args[i_awal], lebar.as_ref())?;
+            // Larik di dalam tuple tumbuh seperti di `var a = (0, [])` (`codegen_var`): dari tipe nilainya, `[]` tak tersimpul.
+            let lebar = lebar.or_else(|| match &a.ty {
+                JrgType::Tuple(ts) if ts.iter().any(|t| matches!(t, JrgType::Array(..))) =>
+                    Some(JrgType::Tuple(ts.iter().map(super::codegen_any::luruh).collect())),
+                _ => None,
+            });
             let a = match &lebar { Some(t) => self.coerce(&a, t), None => a };
             // Awal literal bulat atas elemen bulat lain (`reduce(xs, f, 0)` dengan `xs: []i128`): akumulator di tipe yang
             // memuat keduanya — dulu `int`, jadi jumlah di atas 64 bit ditolak walau acuan menjawabnya.
