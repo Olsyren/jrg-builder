@@ -660,7 +660,7 @@ fn sebagai(peran: &str, a: Vec<String>) -> Option<Vec<String>> {
 }
 
 /// `JRGC_BATAS_MEMORI=<MiB>`: ruang alamat paling besar untuk biner yang dijalankan `--emit-llvm` (`RLIMIT_AS`,
-/// cuma anaknya). Nilai yang bukan bilangan MiB positif DITOLAK, tidak diabaikan.
+/// di Android `RLIMIT_DATA`; cuma anaknya). Nilai yang bukan bilangan MiB positif DITOLAK, tidak diabaikan.
 fn batas_memori_anak(perintah: &mut process::Command) -> Result<Option<u64>, String> {
     let teks = std::env::var("JRGC_BATAS_MEMORI").unwrap_or_default();
     if teks.trim().is_empty() { return Ok(None); }
@@ -673,13 +673,15 @@ fn batas_memori_anak(perintah: &mut process::Command) -> Result<Option<u64>, Str
         #[cfg(not(target_os = "macos"))] type Rlim = std::ffi::c_ulong;
         #[repr(C)] struct Rlimit { cur: Rlim, max: Rlim }
         extern "C" { fn setrlimit(sumber: i32, batas: *const Rlimit) -> i32; }
-        const RLIMIT_AS: i32 = if cfg!(target_os = "macos") { 5 } else { 9 };
+        // Android: pengalokasinya memesan bergiga-giga ruang alamat kosong sebelum `main`, jadi `RLIMIT_AS` mematikan program
+        // apa pun; yang dibatasi di sana memori data yang bisa ditulis (`RLIMIT_DATA`, #1621).
+        const BATAS: i32 = if cfg!(target_os = "macos") { 5 } else if cfg!(target_os = "android") { 2 } else { 9 };
         let bait = (mib as u128 * 1024 * 1024).min(Rlim::MAX as u128) as Rlim;
         // Cuma `setrlimit` di antara fork dan exec: aman dipanggil di sana (async-signal-safe).
         unsafe {
             perintah.pre_exec(move || {
                 let b = Rlimit { cur: bait, max: bait };
-                if setrlimit(RLIMIT_AS, &b) != 0 { return Err(std::io::Error::last_os_error()); }
+                if setrlimit(BATAS, &b) != 0 { return Err(std::io::Error::last_os_error()); }
                 Ok(())
             });
         }

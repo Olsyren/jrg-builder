@@ -271,7 +271,7 @@ impl Codegen {
     /// `arr::contains(a, x)` — apakah `x` ada di dalamnya.
     fn arr_contains(&mut self, args: &[Expr], span: Span) -> Result<Val, String> {
         let (koleksi, elem) = self.arg_koleksi(&args[0], "contains", span)?;
-        let x = self.codegen_expr(&args[1], Some(&elem))?;
+        let x = self.codegen_expr(&args[1], Some(&super::codegen_expr::petunjuk_tanpa_panjang(&elem, &args[1])))?;
         // Jarum dari golongan lain (`arr::contains(["a"], 1)`) `false` seperti acuan, dulu ditolak saat kompilasi;
         // bulat lawan pecahan dibandingkan sebagai pecahan (dulu `arr::contains([1, 2], 1.5)` menjawab `true`).
         if let Some(v) = Self::banding_beda_golongan(&BinaryOp::Eq, &elem, &x.ty) { return Ok(v); }
@@ -282,7 +282,14 @@ impl Codegen {
         // Bulat beda tanda/lebar (`[]uint` lawan `-1`): dibandingkan nilainya di tipe yang memuat keduanya, bukan
         // jarumnya dipaksa ke tipe elemen (dulu gagal "tidak muat di `u64`").
         let bersama = Self::int_bersama(&x.ty, &elem).filter(|_| x.ty != elem);
-        let x = if campur { x } else if let Some(t) = &bersama { self.coerce_longgar(&x, t) } else { self.coerce(&x, &elem) };
+        // Beda panjang larik saja (`[[1, 2]].contains([1])`): dibandingkan apa adanya, `gabung_nilai` yang meratakannya.
+        let panjang = x.ty != elem && match (&x.ty, &elem) {
+            (JrgType::Array(..) | JrgType::Slice(_), JrgType::Array(..) | JrgType::Slice(_)) =>
+                super::codegen_any::luruh(&x.ty) == super::codegen_any::luruh(&elem),
+            (JrgType::Tuple(_), JrgType::Tuple(_)) => Self::lebar_bersama(&x.ty, &elem).is_some(),
+            _ => false,
+        };
+        let x = if campur || panjang { x } else if let Some(t) = &bersama { self.coerce_longgar(&x, t) } else { self.coerce(&x, &elem) };
         let (ptr, len) = self.bagian_koleksi_pub(&koleksi, &elem);
 
         let slot = self.alloca_raw("has.", "i8", Some(1));

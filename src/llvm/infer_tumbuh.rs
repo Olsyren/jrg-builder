@@ -45,9 +45,9 @@ impl Codegen {
     /// Satu jawaban untuk penurun badan dan penyimpul kembaliannya: dulu yang kedua membaca `var s = 1; s = "x"; s`
     /// sebagai `int`, jadi nilainya ditolak di `return` (#1583).
     pub(crate) fn lokal_berganti(&self, b: &Block, subst: &TypeSubst, awal: &Lokal) -> Vec<(String, JrgType)> {
-        let mut hasil: Vec<(String, JrgType)> =
-            lokal_skalar_bentrok(self, b, subst, awal).into_iter().map(|n| (n, JrgType::Any)).collect();
-        hasil.extend(dict_ditulis_jenis_lain(self, b, subst));
+        let (ganti, lokal) = lokal_skalar_bentrok(self, b, subst, awal);
+        let mut hasil: Vec<(String, JrgType)> = ganti.into_iter().map(|n| (n, JrgType::Any)).collect();
+        hasil.extend(dict_ditulis_jenis_lain(self, b, subst, lokal));
         hasil
     }
 
@@ -258,8 +258,12 @@ impl Codegen {
                 Stmt::While(w) => self.kumpul_calon(&w.body, lokal, subst, nama_diri, calon, ditugasi),
                 Stmt::Loop(l) => self.kumpul_calon(&l.body, lokal, subst, nama_diri, calon, ditugasi),
                 Stmt::For(f) => match f {
-                    ForStmt::Classic { body, .. } =>
-                        self.kumpul_calon(body, lokal, subst, nama_diri, calon, ditugasi),
+                    ForStmt::Classic { init, post, body, span, .. } => {
+                        use super::infer_bentrok::blok_satu;
+                        if let Some(i) = init { self.kumpul_calon(&blok_satu(i, *span), lokal, subst, nama_diri, calon, ditugasi); }
+                        self.kumpul_calon(body, lokal, subst, nama_diri, calon, ditugasi);
+                        if let Some(l) = post { self.kumpul_calon(&blok_satu(l, *span), lokal, subst, nama_diri, calon, ditugasi); }
+                    }
                     ForStmt::Range { vars, iter, body, .. } => {
                         self.ikat_var_loop(vars, iter, lokal, subst, nama_diri);
                         self.kumpul_calon(body, lokal, subst, nama_diri, calon, ditugasi)

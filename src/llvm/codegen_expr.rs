@@ -2731,13 +2731,30 @@ const TABEL_DIGIT: &str = "00010203040506070809101112131415161718192021222324252
 
 /// Petunjuk dari operand lawan tanpa memaksakan panjang lariknya: `[1, 2] < (b $ [3] : [4, 5, 6])` dan
 /// `(1, [2, 3]) != (1, [4])` membandingkan larik beda panjang. Literal larik telanjang mengurus panjangnya sendiri.
-fn petunjuk_tanpa_panjang(t: &JrgType, e: &Expr) -> JrgType {
+pub(crate) fn petunjuk_tanpa_panjang(t: &JrgType, e: &Expr) -> JrgType {
     match (e, t) {
         (Expr::Tuple { elems, .. }, JrgType::Tuple(ts)) if ts.len() == elems.len() =>
             JrgType::Tuple(ts.iter().zip(elems).map(|(t, e)| petunjuk_tanpa_panjang(t, e)).collect()),
-        (Expr::Array { elems, .. }, JrgType::Array(_, n)) if elems.len() as u128 == *n as u128 => t.clone(),
-        (_, JrgType::Array(..)) => super::codegen_any::luruh(t),
+        // Juga elemen di dalamnya: `[[1, 2]] == [[1]]` (#1624).
+        (Expr::Array { elems, .. }, JrgType::Array(el, _) | JrgType::Slice(el)) => {
+            let isi = if elems.iter().all(|x| petunjuk_tanpa_panjang(el, x) == **el) { (**el).clone() } else { luruh_tuple(el) };
+            match t {
+                JrgType::Array(_, n) if elems.len() as u128 == *n as u128 => JrgType::Array(Box::new(isi), *n),
+                JrgType::Slice(_) => JrgType::Slice(Box::new(isi)),
+                _ => JrgType::Slice(Box::new(super::codegen_any::luruh(&isi))),
+            }
+        }
+        (_, JrgType::Array(..) | JrgType::Tuple(_)) => luruh_tuple(t),
         _ => t.clone(),
+    }
+}
+
+/// `luruh` yang juga masuk ke tuple.
+fn luruh_tuple(t: &JrgType) -> JrgType {
+    match t {
+        JrgType::Tuple(ts) => JrgType::Tuple(ts.iter().map(luruh_tuple).collect()),
+        JrgType::Array(e, _) | JrgType::Slice(e) => JrgType::Slice(Box::new(luruh_tuple(e))),
+        _ => super::codegen_any::luruh(t),
     }
 }
 

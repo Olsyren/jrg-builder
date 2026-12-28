@@ -104,6 +104,19 @@ pub fn ekspr_menulis(e: &Expr, nama: &str) -> bool {
     out.contains(&format!("{}{}", PENANDA_TULIS, nama))
 }
 
+/// Semua nama yang ditulis (jadi akar sasaran penugasan) di blok atau ekspresi ini, closure ikut.
+pub fn nama_ditulis_blok(b: &Block) -> HashSet<String> {
+    let mut out = HashSet::new();
+    walk_block(b, &mut out);
+    out.iter().filter_map(|n| n.strip_prefix(PENANDA_TULIS).map(str::to_string)).collect()
+}
+
+pub fn nama_ditulis_ekspr(e: &Expr) -> HashSet<String> {
+    let mut out = HashSet::new();
+    walk_expr(e, &mut out);
+    out.iter().filter_map(|n| n.strip_prefix(PENANDA_TULIS).map(str::to_string)).collect()
+}
+
 /// Awalan penanda "nama ini diikat dari, atau ke, nama lain apa adanya" (`let b = a`, `b = a`).
 const PENANDA_BAGI: &str = "\u{0}bagi:";
 

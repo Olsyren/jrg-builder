@@ -3,8 +3,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::interpreter::capture::{nama_ditulis_blok, nama_ditulis_ekspr};
+use crate::lexer::Span;
 use crate::parser::*;
 use crate::ruang_tipe::PENANDA;
+
+/// Nama yang baru diikat: (nama tertulis, nama internalnya).
+type Ikatan = Vec<(String, String)>;
 
 /// Lokal yang namanya sudah dipakai di fungsi yang sama, atau membayangi nama tingkat atas dan bawaan, diberi nama
 /// `v` + `PENANDA` + nomor beserta semua sebutannya. Nomornya dibuang `ruang_tipe::bersih` sebelum sampai ke pembaca.
@@ -124,28 +129,76 @@ impl Penama {
         self.lingkup = luar;
     }
 
-    fn param(&mut self, ps: &mut [FnParam]) {
+    fn param(&mut self, ps: &mut [FnParam]) -> Ikatan {
+        let mut ikatan = Vec::new();
         for p in ps {
             self.tipe(&mut p.ty);
             if let Some(d) = &mut p.default { self.expr(d); }
-            self.pola(&mut p.pattern);
+            ikatan.extend(self.pola(&mut p.pattern));
         }
+        ikatan
     }
 
-    fn blok(&mut self, b: &mut Block) {
+    fn blok(&mut self, b: &mut Block) { self.blok_salin(b, Vec::new()); }
+
+    /// Nama loop, pola, dan parameter closure yang ditulis badannya disalin ke `var` di kepala badan (#1623): cuma `var` yang
+    /// boleh berganti panjang atau jenis (`infer_tumbuh`, `infer_bentrok`). `let mut` dan `:=` yang ditulis ikut jadi `var`.
+    fn blok_salin(&mut self, b: &mut Block, salin: Ikatan) {
         self.dalam(|p| {
+            let mut isi: Vec<Stmt> = salin.into_iter().map(|(n, i)| p.salin_ke_var(n, i, b.span)).collect();
             p.daftar_fn(b);
-            for s in &mut b.stmts { p.stmt(s); }
+            let ditulis = if b.stmts.iter().any(|s| matches!(s, Stmt::ShortDecl(_) | Stmt::Let(_))) { nama_ditulis_blok(b) }
+                else { HashSet::new() };
+            for mut s in std::mem::take(&mut b.stmts) {
+                let nama = jadikan_var(&mut s, &ditulis, &p.varian);
+                let span = s.span();
+                let ikatan = if let Stmt::Let(l) = &mut s {
+                    // `a, b := e` diurai jadi `let mut (a, b) = e`.
+                    let bisa = l.is_mut || format!("{:?}", l.pattern).contains("is_mut: true");
+                    let i = p.let_(l);
+                    if bisa { disaring(i, &ditulis) } else { Vec::new() }
+                } else {
+                    p.stmt(&mut s);
+                    nama.into_iter().filter_map(|n| { let i = p.lingkup.last()?.get(&n)?.clone(); Some((n, i)) }).collect()
+                };
+                isi.push(s);
+                for (n, i) in ikatan { isi.push(p.salin_ke_var(n, i, span)); }
+            }
+            b.stmts = isi;
             if let Some(e) = &mut b.tail { p.expr(e); }
         });
     }
 
-    fn pola(&mut self, p: &mut Pattern) { self.pola_setara(std::slice::from_mut(p)); }
+    fn salin_ke_var(&mut self, mut nama: String, ikatan: String, span: Span) -> Stmt {
+        self.ikat(&mut nama);
+        Stmt::Var(VarStmt { name: nama, ty: None, init: Some(Box::new(Expr::Ident(ikatan, span))), span })
+    }
+
+    /// Badan yang boleh berupa ekspresi (lengan `match`, closure): dijadikan blok cuma kalau ada yang perlu disalin.
+    fn badan_salin(&mut self, e: &mut Expr, ikatan: Ikatan) {
+        let salin = if ikatan.is_empty() { ikatan } else { disaring(ikatan, &nama_ditulis_ekspr(e)) };
+        match e {
+            Expr::Block(b) => self.blok_salin(b, salin),
+            _ if salin.is_empty() => self.expr(e),
+            _ => {
+                let span = e.span();
+                let isi = std::mem::replace(e, Expr::Error(span));
+                let mut b = Block { stmts: Vec::new(), tail: Some(Box::new(isi)), span };
+                self.blok_salin(&mut b, salin);
+                *e = Expr::Block(b);
+            }
+        }
+    }
+
+    fn pola(&mut self, p: &mut Pattern) -> Ikatan { self.pola_setara(std::slice::from_mut(p)) }
 
     /// Alternatif satu lengan (`a | b`) mengikat nama yang SAMA: nama barunya dibagi.
-    fn pola_setara(&mut self, ps: &mut [Pattern]) {
+    fn pola_setara(&mut self, ps: &mut [Pattern]) -> Ikatan {
         let mut baru = HashMap::new();
         for p in ps { self.pola_dalam(p, &mut baru); }
+        let mut ikatan: Ikatan = baru.into_iter().filter(|(n, _)| !Self::dilewati(n)).collect();
+        ikatan.sort();
+        ikatan
     }
 
     fn ikat_pola(&mut self, nama: &mut String, baru: &mut HashMap<String, String>) {
@@ -174,15 +227,15 @@ impl Penama {
         }
     }
 
-    fn let_(&mut self, l: &mut LetStmt) {
+    fn let_(&mut self, l: &mut LetStmt) -> Ikatan {
         if let Some(t) = &mut l.ty { self.tipe(t); }
         self.expr(&mut l.init);
-        self.pola(&mut l.pattern);
+        self.pola(&mut l.pattern)
     }
 
     fn stmt(&mut self, s: &mut Stmt) {
         match s {
-            Stmt::Let(l) => self.let_(l),
+            Stmt::Let(l) => { self.let_(l); }
             Stmt::Var(v) => {
                 if let Some(t) = &mut v.ty { self.tipe(t); }
                 if let Some(e) = &mut v.init { self.expr(e); }
@@ -204,14 +257,24 @@ impl Penama {
             }
             Stmt::If(i) => self.jika(i),
             Stmt::For(ForStmt::Classic { init, cond, post, body, .. }) => self.dalam(|p| {
-                if let Some(s) = init { p.stmt(s); }
+                if let Some(s) = init {
+                    let mut ditulis = nama_ditulis_blok(body);
+                    if let Some(l) = post { ditulis.extend(nama_ditulis_blok(&super::infer_bentrok::blok_satu(l, body.span))); }
+                    if kepala_berwadah(s) { jadikan_var(s, &ditulis, &p.varian); }
+                    p.stmt(s);
+                }
                 if let Some(e) = cond { p.expr(e); }
                 if let Some(s) = post { p.stmt(s); }
                 p.blok(body);
             }),
             Stmt::For(ForStmt::Range { vars, iter, body, .. }) => {
                 self.expr(iter);
-                self.dalam(|p| { for v in vars { p.ikat(v); } p.blok(body); });
+                self.dalam(|p| {
+                    let ikatan = vars.iter_mut().map(|v| { let asal = v.clone(); p.ikat(v); (asal, v.clone()) })
+                        .filter(|(n, _)| !Self::dilewati(n)).collect();
+                    let salin = disaring(ikatan, &nama_ditulis_blok(body));
+                    p.blok_salin(body, salin);
+                });
             }
             Stmt::While(w) => { self.expr(&mut w.cond); self.blok(&mut w.body); }
             Stmt::Loop(l) => self.blok(&mut l.body),
@@ -241,10 +304,21 @@ impl Penama {
             SelectCase::Send { chan, val, body, .. } => { self.expr(chan); self.expr(val); self.blok(body); }
             SelectCase::Recv { names, is_decl, chan, body, .. } => {
                 self.expr(chan);
-                for n in names { if *is_decl { self.ikat(n) } else { self.sebut(n) } }
-                self.blok(body);
+                let mut ikatan = Vec::new();
+                for n in names {
+                    if !*is_decl { self.sebut(n); continue; }
+                    let asal = n.clone();
+                    self.ikat(n);
+                    if !Self::dilewati(&asal) { ikatan.push((asal, n.clone())); }
+                }
+                let salin = disaring(ikatan, &nama_ditulis_blok(body));
+                self.blok_salin(body, salin);
             }
-            SelectCase::Let { stmt, body, .. } => { self.let_(stmt); self.blok(body); }
+            SelectCase::Let { stmt, body, .. } => {
+                let ikatan = self.let_(stmt);
+                let salin = disaring(ikatan, &nama_ditulis_blok(body));
+                self.blok_salin(body, salin);
+            }
         }
     }
 
@@ -267,11 +341,14 @@ impl Penama {
     fn lengan(&mut self, arms: &mut [MatchArm]) {
         for a in arms {
             self.dalam(|p| {
-                p.pola_setara(&mut a.patterns);
+                let ikatan = p.pola_setara(&mut a.patterns);
                 if let Some(g) = &mut a.guard { p.expr(g); }
                 match &mut a.body {
-                    MatchBody::Expr(e) => p.expr(e),
-                    MatchBody::Block(b) => p.blok(b),
+                    MatchBody::Expr(e) => p.badan_salin(e, ikatan),
+                    MatchBody::Block(b) => {
+                        let salin = if ikatan.is_empty() { ikatan } else { disaring(ikatan, &nama_ditulis_blok(b)) };
+                        p.blok_salin(b, salin);
+                    }
                 }
             });
         }
@@ -318,9 +395,9 @@ impl Penama {
             }
             Expr::Slice { obj, lo, hi, .. } => { self.expr(obj); self.opsi(lo); self.opsi(hi); }
             Expr::Closure { params, ret, body, .. } => self.dalam(|p| {
-                p.param(params);
+                let ikatan = p.param(params);
                 if let Some(t) = ret { p.tipe(t); }
-                p.expr(Arc::make_mut(body));
+                p.badan_salin(Arc::make_mut(body), ikatan);
             }),
             Expr::Block(b) => self.blok(b),
             Expr::Struct { fields, spread, .. } => {
@@ -337,6 +414,36 @@ impl Penama {
             },
         }
     }
+}
+
+fn disaring(ikatan: Ikatan, ditulis: &HashSet<String>) -> Ikatan { ikatan.into_iter().filter(|(n, _)| ditulis.contains(n)).collect() }
+
+/// `for s := []; ..` disalin ke `var`; kepala biasa (`i := 0`) tidak berubah bentuk, jadi tetap apa adanya.
+fn kepala_berwadah(s: &Stmt) -> bool {
+    matches!(s, Stmt::ShortDecl(d) if !matches!(d.values.as_slice(), [Expr::Literal(..) | Expr::Binary { .. } | Expr::Unary { .. }]))
+}
+
+/// `let mut x = e` dan `x := e` yang ditulis lagi sesudahnya jadi `var x = e`. Yang mengikat lebih dari satu nama (dan
+/// `x := <-c`, yang bentuknya dikenali `codegen_diam`) tetap; nama yang perlu disalin ke `var` sesudahnya dikembalikan.
+fn jadikan_var(s: &mut Stmt, ditulis: &HashSet<String>, varian: &HashSet<String>) -> Vec<String> {
+    let (nama, ty, isi, span) = match s {
+        Stmt::ShortDecl(d) => {
+            let kena: Vec<String> = d.names.iter().filter(|n| *n != "_" && ditulis.contains(*n)).cloned().collect();
+            if kena.is_empty() { return kena; }
+            match (d.names.as_slice(), d.values.as_slice()) {
+                ([n], [v]) if !matches!(v, Expr::Recv { .. }) => (n.clone(), None, v.clone(), d.span),
+                _ => return kena,
+            }
+        }
+        Stmt::Let(l) if l.is_mut && l.ownership.is_none() && l.lifetime.is_none() => match &l.pattern {
+            Pattern::Ident { name, .. } if ditulis.contains(name) && !varian.contains(name) && !matches!(*l.init, Expr::Recv { .. }) =>
+                (name.clone(), l.ty.clone(), (*l.init).clone(), l.span),
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    *s = Stmt::Var(VarStmt { name: nama, ty, init: Some(Box::new(isi)), span });
+    Vec::new()
 }
 
 #[cfg(test)]

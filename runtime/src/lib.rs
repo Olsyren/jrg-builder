@@ -523,14 +523,20 @@ pub unsafe extern "C" fn jrg_evak_perlu_modul(titik: *mut usize, ambang: *const 
     jrg_evak_perlu(titik, &batas)
 }
 
+/// Ambang evakuasi terkecil. Sesudah ada nilai yang menetap (closure lewat channel, #1617) sampah di bawahnya ikut menetap
+/// tiap kali itu terjadi lagi, jadi yang ditunda dibuat sedikit.
+unsafe fn ambang_dasar() -> i64 { if (*core::ptr::addr_of!(LANTAI_TETAP)).chunk != 0 { 1 << 16 } else { 1 << 20 } }
+
 /// `jrg_evak_perlu` untuk loop yang badannya membuat goroutine/channel (mode sepi, #1543); `titik[2]` = goroutine hidup saat
 /// titik diambil. Cuma di ujung putaran tanpa goroutine hidup, dari titik yang juga diambil tanpa goroutine hidup: semua
 /// yang lahir di antaranya milik korutin ini atau goroutine yang sudah tamat. Selain itu ditunda ke putaran berikutnya.
 #[no_mangle]
-pub unsafe extern "C" fn jrg_evak_perlu_sepi(titik: *mut usize, ambang: *const i64) -> bool {
+pub unsafe extern "C" fn jrg_evak_perlu_sepi(titik: *mut usize, ambang: *mut i64) -> bool {
     if jrg_ko_ramai != 0 || WIL.aktif != 0 { return false; }
     let a = &*core::ptr::addr_of!(ARENA);
-    if *titik.add(2) != 0 || byte_sejak(a, *titik, *titik.add(1)) == usize::MAX || di_bawah_lantai_tetap(a, *titik, *titik.add(1)) {
+    let menetap = di_bawah_lantai_tetap(a, *titik, *titik.add(1));
+    if menetap { *ambang = ambang_dasar(); }
+    if menetap || *titik.add(2) != 0 || byte_sejak(a, *titik, *titik.add(1)) == usize::MAX {
         jrg_arena_titik(titik);
         *titik.add(2) = 0;
         return false;
@@ -784,7 +790,7 @@ pub unsafe extern "C" fn jrg_evak_tengah() -> bool {
     true
 }
 
-/// Lepas arena samping; ambang berikutnya `max(1 MiB, 4 × yang tersisa sesudah titik)`. Empat, bukan dua: kapasitas
+/// Lepas arena samping; ambang berikutnya `max(ambang_dasar, 4 × yang tersisa sesudah titik)`. Empat, bukan dua: kapasitas
 /// penyangga hilang saat disalin, jadi pertumbuhan pertama sesudahnya (salin + gandakan = 3×) tidak boleh langsung memicu
 /// evakuasi lagi — dengan 2× pengumpul `acc = acc + [i]` jadi kuadratik (terukur 400 ribu putaran: 161 s lawan 0,3 s).
 #[no_mangle]
@@ -796,7 +802,7 @@ pub unsafe extern "C" fn jrg_evak_selesai(titik: *mut usize, ambang: *mut i64) {
         e.gagal = false;
         e.fase = 0;
         jrg_arena_titik(titik);
-        *ambang = 1 << 20;
+        *ambang = ambang_dasar();
         return;
     }
     // Yang terbaru (terbesar untuk keadaan yang tumbuh) disimpan untuk evakuasi berikutnya; sisanya dilepas.
@@ -815,7 +821,7 @@ pub unsafe extern "C" fn jrg_evak_selesai(titik: *mut usize, ambang: *mut i64) {
     let sisa = byte_sejak(&*core::ptr::addr_of!(ARENA), *titik, *titik.add(1));
     // Titipan yang dibawa pembawa (`jrg_titipan_bita` sesudah pemulihan) ikut, supaya tidak memicu evakuasi tiap putaran.
     let empat = if sisa == usize::MAX { 0 } else { (sisa as i64).saturating_add(jrg_titipan_bita).saturating_mul(4) };
-    *ambang = empat.max(1 << 20).max(e.jelajah as i64);
+    *ambang = empat.max(ambang_dasar()).max(e.jelajah as i64);
     e.fase = 0;
 }
 
