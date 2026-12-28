@@ -10355,7 +10355,7 @@ pub fn main() {
     b = "b"
     z := nil
     z = 3
-    d := {}
+    d := dict::new()
     d["a"] = 1
     e := {"a": 1}
     e["b"] = "x"
