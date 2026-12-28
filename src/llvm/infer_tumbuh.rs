@@ -190,6 +190,7 @@ impl Codegen {
                             lokal.insert(nama, t);
                         }
                     }
+                    lokal.extend(self.ikatan_let(l, lokal, subst, nama_diri));
                 }
                 Stmt::ShortDecl(d) => lokal.extend(self.ikatan_pendek(d, lokal, subst, nama_diri)),
                 _ => {}

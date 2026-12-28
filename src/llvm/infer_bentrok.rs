@@ -197,6 +197,7 @@ pub fn lokal_skalar_bentrok(
                             lokal.insert(n, t);
                         }
                     }
+                    lokal.extend(cg.ikatan_let(l, lokal, subst, ""));
                 }
                 Stmt::ShortDecl(d) => lokal.extend(cg.ikatan_pendek(d, lokal, subst, "")),
                 Stmt::Assign(a) => {
@@ -621,6 +622,7 @@ pub fn dict_kosong_yang_diisi(
                         } }
                     }
                     if let (Some(n), Some(t)) = (n, cg.tipe_ekspresi(&l.init, lokal, subst, "")) { lokal.insert(n, t); }
+                    lokal.extend(cg.ikatan_let(l, lokal, subst, ""));
                 }
                 Stmt::ShortDecl(d) => lokal.extend(cg.ikatan_pendek(d, lokal, subst, "")),
                 Stmt::Var(v) => {
@@ -769,6 +771,16 @@ pub fn tipe_argumen_pemanggilan(
 /// Separuh tipe `Result`/`Option` yang terbaca dari sebuah argumen.
 pub type PetaParuh = HashMap<(String, usize), (Option<JrgType>, Option<JrgType>)>;
 
+fn larik_kosong(e: &Expr) -> bool { matches!(e, Expr::Array { elems, .. } if elems.is_empty()) }
+
+/// Penanda argumen `[]`: isinya ditentukan situs lain.
+fn belum_berisi() -> JrgType { JrgType::Array(Box::new(JrgType::Never), 0) }
+
+/// Tipe parameter yang juga menerima `[]`.
+fn berpanjang_bebas(t: &JrgType) -> JrgType {
+    match t { JrgType::Array(..) | JrgType::Slice(_) => super::codegen_any::luruh(t), _ => JrgType::Any }
+}
+
 /// Sama dengan [`tipe_argumen_pemanggilan`], plus paruh `Result`/`Option`.
 pub fn tipe_argumen_dan_paruh(
     cg: &Codegen, b: &crate::parser::Block, lokal: &Lokal, subst: &TypeSubst,
@@ -793,6 +805,7 @@ pub fn tipe_argumen_dan_paruh(
                     let mut lengkap = true;
                     for a in args {
                         match cg.tipe_ekspresi(a, lokal, subst, "") {
+                            _ if larik_kosong(a) => ts.push(belum_berisi()),
                             Some(t) => ts.push(t),
                             None => { lengkap = false; break; }
                         }
@@ -803,6 +816,11 @@ pub fn tipe_argumen_dan_paruh(
                         // jenis argumen closure — dulu situs pertama mengikat dan yang kedua ditolak (golongan H).
                         Some(lama) if lengkap && lama.len() == ts.len() => {
                             for (l, t) in lama.iter_mut().zip(ts) {
+                                // `f([1, 2])` lalu `f([])`: panjangnya tidak ikut jadi tipe parameternya (#1623).
+                                if *l == belum_berisi() || t == belum_berisi() {
+                                    if *l != t { *l = berpanjang_bebas(if *l == belum_berisi() { &t } else { &*l }); }
+                                    continue;
+                                }
                                 if *l != t && super::codegen_any::tag_untuk(l).is_some() && super::codegen_any::tag_untuk(&t).is_some() {
                                     *l = JrgType::Any;
                                 }
@@ -821,8 +839,7 @@ pub fn tipe_argumen_dan_paruh(
                                 if slot.0.is_none() { slot.0 = t; }
                                 if slot.1.is_none() { slot.1 = e; }
                             }
-                            let kosong = matches!(a, Expr::Array { elems, .. } if elems.is_empty());
-                            if !kosong && !out.koleksi.contains_key(&(n.to_string(), i)) {
+                            if !larik_kosong(a) && !out.koleksi.contains_key(&(n.to_string(), i)) {
                                 if let Some(JrgType::Array(el, _) | JrgType::Slice(el)) = cg.tipe_ekspresi(a, lokal, subst, "") {
                                     out.koleksi.insert((n.to_string(), i), *el);
                                 }
@@ -895,6 +912,7 @@ pub fn tipe_argumen_dan_paruh(
                         (&l.pattern, cg.tipe_ekspresi(&l.init, lokal, subst, "")) {
                         milik.insert(name.clone(), t);
                     }
+                    milik.extend(cg.ikatan_let(l, lokal, subst, ""));
                 }
                 Stmt::ShortDecl(d) => milik.extend(cg.ikatan_pendek(d, lokal, subst, "")),
                 Stmt::Var(v) => {
@@ -955,6 +973,8 @@ pub fn tipe_argumen_dan_paruh(
     }
 
     di_blok(cg, b, lokal, subst, &mut out);
+    // Yang cuma pernah menerima `[]` tetap tak terbaca.
+    out.arg.retain(|_, ts| !ts.contains(&belum_berisi()));
     (out.arg, out.paruh, out.koleksi)
 }
 

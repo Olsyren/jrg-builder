@@ -1078,6 +1078,12 @@ impl Codegen {
         d.names.iter().zip(tipe).filter(|(n, _)| *n != "_").filter_map(|(n, t)| Some((n.clone(), t?))).collect()
     }
 
+    /// Nama yang diikat `let (a, b) = e` (juga hasil urai `a, b := e`) beserta tipenya; yang bernama satu diurus pemanggilnya.
+    pub(crate) fn ikatan_let(&self, l: &crate::parser::LetStmt, lokal: &Lokal, subst: &TypeSubst, nama_diri: &str) -> Vec<(String, JrgType)> {
+        if pola_nama(&l.pattern).is_some() { return Vec::new(); }
+        self.tipe_ekspresi(&l.init, lokal, subst, nama_diri).and_then(|t| self.ikatan_pola(&l.pattern, &t)).unwrap_or_default()
+    }
+
     /// Nama yang diikat pola `p` atas nilai bertipe `t`, beserta tipenya. `None` kalau bentuk
     /// polanya tidak dipahami di sini — pemanggilnya menyerah, tidak menebak.
     pub(crate) fn ikatan_pola(&self, p: &crate::parser::Pattern, t: &JrgType) -> Option<Vec<(String, JrgType)>> {

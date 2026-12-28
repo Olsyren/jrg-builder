@@ -862,6 +862,12 @@ impl Codegen {
         //
         // Diputuskan di sini, SESUDAH kedua sisi punya tipe nyata, jadi tidak
         // ada bentuk yang bisa lolos hanya karena `peek` tidak mengenalinya.
+        if *op == BinaryOp::Mul && matches!((&lv.ty, &rv.ty), (JrgType::Str, JrgType::Any) | (JrgType::Any, JrgType::Str)) {
+            // `"ab" * k` dengan `k` bertag: jenisnya diperiksa saat jalan, dan hasil yang sah selalu teks.
+            let (l, r) = (self.coerce_pinjam(&lv), self.coerce_pinjam(&rv));
+            let h = self.gabung_nilai(op, l, r, span)?;
+            return Ok(self.coerce(&h, &JrgType::Str));
+        }
         if lv.ty == JrgType::Str || rv.ty == JrgType::Str {
             match op {
                 // `s + rune`: rune ditulis ke penyangga stack, bukan teks arena baru — kalau tidak, `s` bukan

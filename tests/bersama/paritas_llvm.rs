@@ -10498,6 +10498,36 @@ pub fn main() {
     let xs = [1, 2, 3]
     wok(xs.contains(t(1)), xs.index_of(t(1)), arr::contains(xs, t(0)))
 }"#),
+    ("reduce berakumulator larik, dict, dan tuple; closure yang juga menerima []; teks kali bertag (#1630)", r#"package main
+fn t(k: int) { if k == 0 { return "ab" }
+    return 3 }
+fn dorong(a, x) { return a.push(x) }
+pub fn main() {
+    let xs = [1, 2, 3]
+    wok(xs.reduce(|a, x| a.push(x * 2), []), xs.reduce(|a, x| a + [x], [0]), xs.reduce(|a, x| [x, ...a], []))
+    wok(["a", "b"].reduce(|a, x| a.push(x), []), ["a"].reduce(|a, x| a.push(x), [1]), arr::fold(xs, [], |a, x| arr::push(a, str(x))))
+    wok(["a", "b", "a"].reduce(|a, x| dict::set(a, x, a.get_or(x, 0) + 1), dict::new()))
+    wok(["a", "b"].reduce(|a, x| { a[x] = x.len()
+        a }, dict::new()))
+    wok(xs.reduce(|a, x| { a = a.push(x * x)
+        a }, []))
+    wok(xs.reduce(|a, x| { let b = a.push(x)
+        b.reverse() }, []))
+    wok(xs.reduce(|a, x| (a.0 + x, a.1.push(x)), (0, [])))
+    wok(xs.reduce(|a, x| if x > 2 { "besar" } else { a }, 0), xs.reduce(|a, x| [a[0] + x, a[1] * x], [0, 1]))
+    wok([[1, 2], [3]].reduce(|a, x| a + x, []), [(1, "a"), (2, "b")].reduce(|a, p| a.push(p.1), []))
+    let k = 10
+    wok(xs.reduce(|a, x| a.push(x + k), []), xs.reduce(|a, x| a + x, 0), xs.reduce(|a, x| a + str(x), ""), xs.reduce(dorong, []))
+    wok([].reduce(|a, x| a.push(x), []), xs.fold([], |a, x| a.push([x])))
+    let f = |x| x.push(5)
+    let g = |x| x
+    let h = |x, y| (x, y)
+    wok(f([1, 2]), f([]), g([]), g(["a"]), g([]), h([], 1), h([2], "x"), h(3, []))
+    wok("ab" * t(1), t(1) * "xy", t(0) * t(1), t(0) * 2)
+    var s = "z"
+    s *= t(1)
+    wok(s, tangkap(|| "ab" * t(0)).is_err())
+}"#),
     // `x == y` atas struct bertag dulu mengabaikan `fn eq` (jawaban salah tanpa suara), `<`/`+`/`-x` ditolak.
     ("operator milik pemakai atas nilai bertag (#1629)", r#"package main
 struct T { pub n: int }
