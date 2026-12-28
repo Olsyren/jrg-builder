@@ -719,6 +719,29 @@ fn stack_korutin_selesai_dilepas() {
     assert!(banyak < sedikit + 20, "pemetaan memori naik {} -> {} untuk 50 -> 600 goroutine", sedikit, banyak);
 }
 
+/// #1625: rekursi tak berujung berbingkai besar (heap) atau sedang (stack, melompati halaman penjaga) DILAPORKAN, di
+/// `main` maupun goroutine; bingkai heap milik badan `tangkap` yang gagal dilepas, jadi memorinya tidak menumpuk.
+#[test]
+fn bingkai_besar_dilaporkan_dan_dilepas() {
+    if !ada_clang() { eprintln!("lewati: clang tidak ada"); return; }
+    for n in [1500, 40000] {
+        let f = format!("package main\nfn dalam(n: int) -> int {{ var a: [{n}]int\n a[n % {n}] = n\n return dalam(n + 1) + a[0] }}\n");
+        let l = jalankan_llvm(&format!("{f}pub fn main() {{ wok(\"mulai\")\n wok(dalam(1)) }}"));
+        assert!(l.kode == Some(1) && l.keluaran == "mulai" && l.galat.contains("rekursi terlalu dalam di fungsi `dalam`"),
+            "main {}: {:?} {:?}\n{}", n, l.kode, l.keluaran, l.galat);
+        let l = jalankan_llvm(&format!("{f}pub fn main() {{ spawn {{ wok(dalam(1)) }}\n time::sleep_ms(1)\n wok(\"lanjut\") }}"));
+        assert!(l.keluaran == "lanjut" && l.galat.contains("rekursi terlalu dalam di fungsi `dalam`"),
+            "goroutine {}: {:?} {:?}\n{}", n, l.kode, l.keluaran, l.galat);
+    }
+    let dir = dir_uji("bingkai");
+    let bin = bangun_llvm(&dir, "bingkai", "package main\nfn gagal(n: int) -> int { var a: [40000]int\n a[n % 40000] = n\n \
+        if a[n % 40000] >= 0 { panik(\"x\") }\n return a[1] }\npub fn main() { var g = 0\n \
+        for i in 0..3000 { match tangkap(|| gagal(i)) { Ok(v) => { g += v }, Err(_) => { g += 1 } } }\n wok(g) }").expect("bangun");
+    let out = Command::new("sh").arg("-c").arg("ulimit -v 400000; exec \"$0\"").arg(&bin).output().expect("jalankan biner");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3000", "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Kebuntuan yang terlihat dari goroutine `spawn` atau badan Future mengakhiri programnya SEKALI.
 /// Dulu goroutine itu saja yang tamat, lalu kebuntuan yang sama ditemukan lagi sampai stack habis.
 #[test]

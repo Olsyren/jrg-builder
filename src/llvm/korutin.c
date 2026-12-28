@@ -87,6 +87,7 @@ typedef struct JrgKo {
     int tunggu;              // badan `tangkap` yang sedang menunggu channel/kunci/hasil (ada di `jrg_ko_penunggu`)
     int buntu;               // kebuntuan ditemukan selagi ia menunggu: tunggunya jadi galat
     struct JrgKo *tunggu_next;
+    struct JrgBingkai *bingkai;   // rantai bingkai besarnya selagi ia tidak jalan
     uintptr_t tipis;         // `jrg_stack_tipis` miliknya: di bawah alamat ini stack-nya dianggap menipis
     const void *asan_bawah;  // wilayah stack-nya untuk ASan (cuma dipakai biner ber-`-fsanitize=address`)
     size_t asan_ukuran;
@@ -119,6 +120,52 @@ void __sanitizer_start_switch_fiber(void **simpan, const void *bawah, size_t uku
 void __sanitizer_finish_switch_fiber(void *simpan, const void **bawah, size_t *ukuran);
 static JrgKo *jrg_ko_asal;                      // yang baru saja menyerahkan stack-nya
 #endif
+
+// ── Bingkai besar (#1625) ── lokal di atas 16 KiB (`[150000]int`) tidak muat di stack goroutine, jadi tempatnya di heap
+// selama fungsinya jalan. Rantainya per korutin: yang berhenti di tengah (`panik`, badan `tangkap`) dilepas `jrg_ko_tamat`.
+typedef struct JrgBingkai { struct JrgBingkai *bawah; void *asli; size_t ruang, jumlah; } JrgBingkai;
+static JrgBingkai *jrg_bingkai_kini;
+static JrgBingkai *jrg_bingkai_bekas;            // satu blok disimpan: fungsi yang dipanggil berulang tidak memesan ulang
+#define JRG_BINGKAI_BATAS ((size_t)256 << 20)    // jumlah bingkai yang masih hidup di bawahnya; di atas ini = rekursi tak berujung
+#define JRG_BINGKAI_SIMPAN ((size_t)4 << 20)
+void jrg_panic_stack_habis(void);
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(JRG_BEBAS)
+void jrg_rek_catat(uintptr_t alamat);
+#define JRG_REK_CATAT() jrg_rek_catat((uintptr_t)__builtin_return_address(0))
+#else
+#define JRG_REK_CATAT() ((void)0)
+#endif
+
+void *jrg_bingkai_masuk(int64_t n) {
+    size_t dalam = jrg_bingkai_kini ? jrg_bingkai_kini->jumlah : 0;
+    if (dalam > JRG_BINGKAI_BATAS) { JRG_REK_CATAT(); jrg_panic_stack_habis(); }
+    // Isinya rata 64 bita (lajur SIMD), kepalanya tepat di depannya.
+    size_t ruang = (size_t)n + sizeof(JrgBingkai) + 64;
+    JrgBingkai *b = jrg_bingkai_bekas;
+    if (b && b->ruang >= ruang) jrg_bingkai_bekas = 0;
+    else {
+        char *asli = malloc(ruang);
+        if (asli == 0) jrg_panic((const unsigned char *)"memori habis", 12);
+        b = (JrgBingkai *)(((uintptr_t)asli + sizeof(JrgBingkai) + 63) & ~(uintptr_t)63) - 1;
+        b->asli = asli;
+        b->ruang = ruang;
+    }
+    b->bawah = jrg_bingkai_kini;
+    b->jumlah = dalam + b->ruang;
+    jrg_bingkai_kini = b;
+    return b + 1;
+}
+
+void jrg_bingkai_keluar(void *isi) {
+    JrgBingkai *b = (JrgBingkai *)isi - 1;
+    jrg_bingkai_kini = b->bawah;
+    JrgBingkai *lama = jrg_bingkai_bekas;
+    if (!JRG_ASAN && b->ruang <= JRG_BINGKAI_SIMPAN && (lama == 0 || lama->ruang < b->ruang)) {
+        jrg_bingkai_bekas = b;
+        b = lama;
+    }
+    if (b) free(b->asli);
+}
 
 static int64_t jrg_ko_jam(void) {
     struct timespec ts;
@@ -172,6 +219,8 @@ static void jrg_ko_pindah(JrgKo *ke) {
     jrg_situs = ke->situs;
     dari->rekursi = jrg_rekursi;
     jrg_rekursi = ke->rekursi;
+    dari->bingkai = jrg_bingkai_kini;
+    jrg_bingkai_kini = ke->bingkai;
     dari->tipis = jrg_stack_tipis;
     jrg_stack_tipis = ke->tipis;
     jrg_ko_kini = ke;
@@ -330,6 +379,7 @@ static void jrg_ko_tamat(JrgKo *k) {
     jrg_panik_lepas_ko((uintptr_t)k);
     if (k->wil_induk) { jrg_wil_serah(&k->wil_induk->wil); k->wil_induk->wil_kembali = 1; } else jrg_wil_mati();
     jrg_kunci_tinggal(k);
+    while (jrg_bingkai_kini) jrg_bingkai_keluar(jrg_bingkai_kini + 1);
     if (k->jinak) jrg_ko_giat(k, 0);
     jrg_ko_hidup--;
     jrg_ko_ramai = jrg_ko_hidup;

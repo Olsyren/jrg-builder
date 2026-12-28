@@ -10384,4 +10384,45 @@ pub fn main() {
     wok(pilih(true) == [[1, 2]], pilih(false) == [[1, 2]], [a[0]] == [[1, 2, 3]], [[1, 2, 3]] == [a[0]])
     wok((k $ (a != [[3]]) : ([[6, 84, 97, 5]] != [[33, 63]])), [[31, 85]].sort() == (k $ [[11, 2, 84], [93, 51]] : [[66, 43, 89, 33]]))
 }"#),
+    // Stack goroutine 1 MiB: dulu SIGSEGV tanpa laporan; struct berisi `[30000]int` dulu tak selesai dikompilasi (#1627).
+    ("larik lokal besar: di goroutine, tangkap, struct, dan main (#1625)", r#"package main
+struct K { pub isi: [30000]int, pub n: int }
+fn isi(n: int, s, c) -> int {
+    var a: [140000]int
+    for i in 0..280 { a[i * 500] = n + i }
+    s <- 1
+    let _ = <-c
+    var salah = 0
+    for i in 0..280 { if a[i * 500] != n + i { salah += 1 } }
+    return salah + a[139999]
+}
+fn gagal(n: int) -> int {
+    var a: [40000]int
+    a[n] = n
+    if a[n] % 2 == 1 { panik("ganjil " + str(a[n])) }
+    return a[n] + a[39999]
+}
+fn kotak(n: int) -> int {
+    var x: [30000]int
+    x[7] = n
+    var k = K { isi: x, n: n }
+    k.isi[7] += 1
+    let l = k
+    k.isi[7] = 0
+    return l.isi[7] + x[7] + k.n
+}
+pub fn main() {
+    let s = make_chan(int, 0)
+    let c = make_chan(int, 0)
+    let h = make_chan(int, 0)
+    for k in 0..4 { spawn { h <- isi(k * 1000, s, c) } }
+    for _ in 0..4 { let _ = <-s }
+    for _ in 0..4 { c <- 1 }
+    for _ in 0..4 { wok(<-h) }
+    for i in 0..4 { match tangkap(|| gagal(i)) { Ok(v) => wok(v), Err(g) => wok(g.pesan) } }
+    wok(kotak(3))
+    var besar: [1200000]int
+    besar[1199999] = 5
+    wok(besar[1199999] + besar[0])
+}"#),
 ];
