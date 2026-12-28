@@ -1074,7 +1074,7 @@ impl Codegen {
     pub fn alloca_typed(&mut self, prefix: &str, ty: &JrgType) -> String {
         let (rata, ukuran) = (self.align_of_hint(ty), self.types.sizeof(ty));
         let reg = self.alloca_raw(prefix, &ty.llvm_ty(), Some(rata));
-        // Stack goroutine 1 MiB: `[150000]int` lokal di sana dulu mati tanpa laporan (#1625).
+        // Stack goroutine bisa cuma 1 MiB: `[150000]int` lokal di sana dulu mati tanpa laporan (#1625).
         if ukuran > LOKAL_BESAR {
             if let Some(l) = self.entry_allocas.last_mut() { l.push_str(&format!("{}{} {}", TANDA_BESAR, ukuran, rata)); }
         }

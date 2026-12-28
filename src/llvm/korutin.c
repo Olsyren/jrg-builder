@@ -8,6 +8,9 @@ typedef struct { void *sp, *data[2]; char *simpan; int mulai, tidur; } JrgKontek
 #else
 #include <sys/mman.h>
 #include <signal.h>
+#if !defined(JRG_BEBAS)
+#include <sys/resource.h>
+#endif
 #endif
 #if defined(__wasi__)
 #elif defined(__ANDROID__) || defined(JRG_BEBAS)
@@ -51,6 +54,8 @@ extern uintptr_t jrg_stack_tipis;
 #define JRG_LEGA_SISA_KO ((uintptr_t)192 << 10)
 
 #define JRG_KO_STACK ((size_t)1 << 20)
+// Seluas stack `main` (#1632). Cuma alamatnya yang dipesan; yang tidak kebagian jatah (`jrg_ko_besar_jatah`) dapat 1 MiB.
+#define JRG_KO_STACK_BESAR ((size_t)8 << 20)
 #define JRG_KO_SELAMAT ((size_t)8 << 20)
 
 // Sama dengan `DaftarTunda` di runtime: tiap korutin punya tumpukan `defer` sendiri.
@@ -62,6 +67,7 @@ typedef struct JrgKo {
     void (*fn)(void *);
     void *arg;
     char *stack;
+    size_t luas;             // luas stack-nya: `JRG_KO_STACK_BESAR` atau `JRG_KO_STACK`
     int64_t bangun;          // tenggat tidur (mikrodetik sejak epoch), 0 = tidak tidur
     JrgTunda tunda;          // tumpukan `defer` miliknya selagi ia tidak jalan
     int masa;                // badan sebuah Future/Task: gagalnya milik yang menunggu hasilnya
@@ -338,19 +344,47 @@ static void jrg_kunci_tinggal(JrgKo *ko);
 // Stack korutin yang selesai disimpan (halaman penjaganya tetap) untuk korutin berikutnya: `mmap` + `mprotect` + `munmap`
 // + galat halaman adalah tiga perempat biaya sebuah `tangkap`. Di bawah ASan tidak: racun bingkai lamanya tertinggal.
 #define JRG_KO_SIMPAN 4
-static char *jrg_ko_simpanan[JRG_KO_SIMPAN];
-static int jrg_ko_simpanan_n;
+static char *jrg_ko_simpanan[2][JRG_KO_SIMPAN];    // [0] kecil, [1] besar
+static int jrg_ko_simpanan_n[2];
+static int64_t jrg_ko_besar_n, jrg_ko_besar_maks = -1;
 
-static char *jrg_ko_stack_baru(void) {
-    if (jrg_ko_simpanan_n) return jrg_ko_simpanan[--jrg_ko_simpanan_n];
-    char *s = mmap(0, JRG_KO_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (s != MAP_FAILED) mprotect(s, 4096, PROT_NONE);
-    return s;
+// Stack besar paling banyak yang boleh terpetakan: 1/64 jatah alamat proses (`ulimit -v`/`-d`), tidak lewat 1024.
+static int64_t jrg_ko_besar_jatah(void) {
+#if defined(JRG_BEBAS)
+    return 0;
+#else
+    uint64_t jatah = (uint64_t)JRG_KO_STACK_BESAR * 1024 * 64;
+    struct rlimit r;
+    if (getrlimit(RLIMIT_AS, &r) == 0 && r.rlim_cur != RLIM_INFINITY && r.rlim_cur < jatah) jatah = r.rlim_cur;
+    if (getrlimit(RLIMIT_DATA, &r) == 0 && r.rlim_cur != RLIM_INFINITY && r.rlim_cur < jatah) jatah = r.rlim_cur;
+    return (int64_t)(jatah / 64 / JRG_KO_STACK_BESAR);
+#endif
 }
 
-static void jrg_ko_stack_lepas(char *s) {
-    if (!JRG_ASAN && jrg_ko_simpanan_n < JRG_KO_SIMPAN) jrg_ko_simpanan[jrg_ko_simpanan_n++] = s;
-    else munmap(s, JRG_KO_STACK);
+static char *jrg_ko_stack_baru(size_t *luas) {
+    if (jrg_ko_besar_maks < 0) jrg_ko_besar_maks = jrg_ko_besar_jatah();
+    for (int b = 1; b >= 0; b--) {
+        *luas = b ? JRG_KO_STACK_BESAR : JRG_KO_STACK;
+        if (jrg_ko_simpanan_n[b]) return jrg_ko_simpanan[b][--jrg_ko_simpanan_n[b]];
+        if (b && jrg_ko_besar_n >= jrg_ko_besar_maks) continue;
+        char *s = mmap(0, *luas, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (s == MAP_FAILED) continue;
+#if defined(MADV_NOHUGEPAGE)
+        // Halaman raksasa akan memakan 2 MiB begitu puncak stack-nya disentuh.
+        if (b) madvise(s, *luas, MADV_NOHUGEPAGE);
+#endif
+        mprotect(s, 4096, PROT_NONE);
+        jrg_ko_besar_n += b;
+        return s;
+    }
+    return MAP_FAILED;
+}
+
+static void jrg_ko_stack_lepas(char *s, size_t luas) {
+    int b = luas == JRG_KO_STACK_BESAR;
+    if (!JRG_ASAN && jrg_ko_simpanan_n[b] < JRG_KO_SIMPAN) { jrg_ko_simpanan[b][jrg_ko_simpanan_n[b]++] = s; return; }
+    munmap(s, luas);
+    jrg_ko_besar_n -= b;
 }
 #endif
 
@@ -359,7 +393,7 @@ static void jrg_ko_lepas_mayat(void) {
 #if defined(__wasi__)
         jrg_ko_wasm_lepas(jrg_ko_mayat);
 #else
-        jrg_ko_stack_lepas(jrg_ko_mayat->stack);
+        jrg_ko_stack_lepas(jrg_ko_mayat->stack, jrg_ko_mayat->luas);
         if (jrg_ko_mayat->selamat) munmap(jrg_ko_mayat->selamat, JRG_KO_SELAMAT);
 #endif
         // Catatannya ikut dilepas: dulu di arena, ±1 KB (konteks CPU) per goroutine/Task/Future yang tak pernah kembali.
@@ -373,7 +407,7 @@ void jrg_panik_lepas_ko(uintptr_t id);
 static JrgKo *jrg_ko_lanjut;                    // giliran berikutnya sesudah `jrg_ko_tamat` (0 = penjadwal yang memilih)
 static void jrg_ko_tamat(JrgKo *k) {
     // Mayat sebelumnya dilepas dulu: dulu cuma satu yang diingat, jadi korutin yang selesai beruntun sebelum `spawn`
-    // berikutnya membocorkan stack 1 MiB masing-masing (AGI-20261119-12).
+    // berikutnya membocorkan stack masing-masing (AGI-20261119-12).
     jrg_ko_lepas_mayat();
     // Status panik miliknya dibuang: alamat catatannya bisa dipakai ulang korutin berikutnya.
     jrg_panik_lepas_ko((uintptr_t)k);
@@ -432,10 +466,11 @@ void jrg_ko_spawn(void (*fn)(void *), void *arg) {
     jrg_ko_baru_wakil = 0;
     jrg_ko_terbaru = k;
 #if defined(__wasi__)
+    k->luas = JRG_KO_STACK;
     k->stack = jrg_ko_wasm_stack(k);
     if (k->stack == 0) {
 #else
-    k->stack = jrg_ko_stack_baru();
+    k->stack = jrg_ko_stack_baru(&k->luas);
     if (k->stack == MAP_FAILED) {
 #endif
         static const char pesan[] = "spawn: tidak bisa memesan stack untuk goroutine baru (memori habis)";
@@ -447,7 +482,7 @@ void jrg_ko_spawn(void (*fn)(void *), void *arg) {
 #if defined(__wasi__)
 #elif defined(__ANDROID__) || defined(JRG_BEBAS)
     // Bingkai awal: register nol, alamat kembali `jrg_ko_masuk`, puncaknya rata 16 byte.
-    uintptr_t puncak = ((uintptr_t)k->stack + JRG_KO_STACK) & ~(uintptr_t)15;
+    uintptr_t puncak = ((uintptr_t)k->stack + k->luas) & ~(uintptr_t)15;
     void **bingkai = (void **)(puncak - JRG_KO_BINGKAI);
     memset(bingkai, 0, JRG_KO_BINGKAI);
     bingkai[JRG_KO_KEMBALI] = (void *)jrg_ko_masuk;
@@ -455,12 +490,12 @@ void jrg_ko_spawn(void (*fn)(void *), void *arg) {
 #else
     getcontext(&k->ctx);
     k->ctx.uc_stack.ss_sp = k->stack;
-    k->ctx.uc_stack.ss_size = JRG_KO_STACK;
+    k->ctx.uc_stack.ss_size = k->luas;
     k->ctx.uc_link = 0;
     makecontext(&k->ctx, jrg_ko_masuk, 0);
 #endif
     k->asan_bawah = k->stack;
-    k->asan_ukuran = JRG_KO_STACK;
+    k->asan_ukuran = k->luas;
     jrg_ko_hidup++;
     jrg_ko_ramai = jrg_ko_hidup;
     jrg_ko_antre(k);
@@ -525,7 +560,7 @@ void jrg_ko_tunggu_semua(void) {
 int jrg_ko_di_stack(uintptr_t alamat) {
     JrgKo *k = jrg_ko_kini;
     if (k->selamat && alamat >= (uintptr_t)k->selamat && alamat < (uintptr_t)k->selamat + JRG_KO_SELAMAT) return 1;
-    return k->stack != 0 && alamat >= (uintptr_t)k->stack && alamat < (uintptr_t)k->stack + JRG_KO_STACK;
+    return k->stack != 0 && alamat >= (uintptr_t)k->stack && alamat < (uintptr_t)k->stack + k->luas;
 }
 
 // ── Stack lega (#1396) — padanan `interpreter::di_stack_lega`: penjelajah nilai berulang (`@tampil.tipe.T`,

@@ -515,6 +515,19 @@ fn rekursi_dalam_yang_berhenti_tetap_dijawab_llvm() {
     assert_eq!(l.keluaran.trim(), "300000 true 10000000 0");
 }
 
+/// #1632: `tangkap`, goroutine, dan `Future` boleh serekursif `main`. Dulu stack-nya 1 MiB, jadi rekursi yang jalan di `main`
+/// dan di dua mesin lain dijawab "stack habis" di sana.
+#[test]
+fn rekursi_di_korutin_sedalam_di_main() {
+    if !ada_clang() { eprintln!("lewati: clang tidak ada"); return; }
+    let src = "package main\nfn d(n: int) -> int { if n == 0 { return 0 }\n return d(n - 1) + 1 }\npub fn main() {\n\
+        wok(d(100000), tangkap(|| d(100000)))\n let c = make_chan(int, 0)\n spawn { c <- d(100000) }\n wok(<-c)\n\
+        wok(future::await(Future::new(d, 100000)))\n}";
+    let (v, l) = (jalankan_vm(src), jalankan_llvm(src));
+    assert!(v.sukses && l.sukses, "--vm: {}\nLLVM: {}", v.galat, l.galat);
+    assert_eq!(l.keluaran, v.keluaran);
+}
+
 /// `jvm::` lewat jembatan menjawab seperti acuan (#1372). Tanpa batas memori: JVM memesan ruang kelas 1 GiB dan di bawah
 /// `JRGC_BATAS_MEMORI=2048` mematikan prosesnya sendiri ("Could not allocate compressed class space").
 #[test]
