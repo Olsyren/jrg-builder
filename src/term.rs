@@ -364,6 +364,7 @@ pub fn pasang_pengait_panik() { pasang_pengait_panik_dengan(|| {}) }
 pub fn pasang_pengait_panik_dengan(juga: fn()) {
     let lama = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        crate::host::siram_panik();
         pulihkan();
         juga();
         if crate::host::panik_pipa_putus(info.payload()) { crate::host::akhiri_pipa_putus() }
@@ -434,14 +435,14 @@ pub enum Bacaan {
 }
 
 /// Baca satu tombol, menunggu paling lama `ms` milidetik.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn baca_tombol_tunggu(_: u64) -> Bacaan {
     // Di peramban tidak ada terminal, dan `Instant::now()` di sana panik.
     Bacaan::Habis
 }
 
 /// Baca satu tombol, menunggu paling lama `ms` milidetik.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn baca_tombol_tunggu(ms: u64) -> Bacaan {
     let batas = std::time::Instant::now() + std::time::Duration::from_millis(ms);
     let terminal = interaktif();
@@ -733,6 +734,7 @@ fn baca_csi(masuk: &mut impl Read) -> Tombol {
 /// Tulis lalu paksa keluar. Tanpa flush, keluaran editor tertahan di buffer
 /// dan layar terlihat membeku.
 pub fn tulis(s: &str) {
+    crate::host::siram();
     let mut o = std::io::stdout();
     let _ = o.write_all(s.as_bytes());
     let _ = o.flush();

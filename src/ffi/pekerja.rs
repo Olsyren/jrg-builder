@@ -95,9 +95,10 @@ impl Runtime {
 // Skrip runner
 // ---------------------------------------------------------------------------
 
-/// Tulis runner yang ditanam ke temp dir dan kembalikan path-nya, **atomik**.
+/// Tulis runner yang ditanam ke folder pribadi pemakai dan kembalikan path-nya, **atomik**. Dulu di `/tmp` dengan
+/// nama tebakan: pemakai lain bisa menyiapkan berkas `.tmp`-nya (tulis-semua) lalu mengganti isinya sebelum dijalankan.
 fn path_skrip(rt: &Runtime) -> std::io::Result<std::path::PathBuf> {
-    let dir = std::env::temp_dir();
+    let dir = crate::host::dir_pribadi("runner")?;
     let path = dir.join(rt.skrip_nama);
 
     static URUT: AtomicU64 = AtomicU64::new(0);
@@ -108,11 +109,27 @@ fn path_skrip(rt: &Runtime) -> std::io::Result<std::path::PathBuf> {
     std::fs::write(&tmp, rt.skrip_src)?;
     match std::fs::rename(&tmp, &path) {
         Ok(()) => Ok(path),
-        // `rename` gagal (mis. temp dir lintas filesystem). Berkas sementaranya
-        // lengkap dan bernama unik, jadi memakainya apa adanya tetap benar.
+        // `rename` gagal di folder milik sendiri: berkas sementaranya lengkap dan bernama unik.
         Err(_) => Ok(tmp),
     }
 }
+
+/// Kunci acak per proses `jrgc`, diserahkan ke worker lewat `JRG_FFI_KUNCI`. Penanda handle/fungsi dan baris jawaban
+/// cuma sah kalau membawanya: data JSON biasa berkunci `__pyref__`/`__jrgfn__` dulu membajak handle dan callback, dan
+/// tulisan liar ke fd 1 menggeser jawaban (AGI-20261119-24).
+pub(crate) fn kunci_sesi() -> &'static str {
+    static K: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    K.get_or_init(|| {
+        let b = crate::host::acak(16).unwrap_or_else(|| {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            (t ^ std::process::id() as u128).to_le_bytes().to_vec()
+        });
+        b.iter().map(|x| format!("{:02x}", x)).collect()
+    })
+}
+
+/// `{"__pyref__":id,"__kunci__":..}` — penanda handle yang dikenali worker.
+pub(crate) fn penanda_ref(id: u64) -> String { format!("{{\"__pyref__\":{},\"__kunci__\":\"{}\"}}", id, kunci_sesi()) }
 
 fn mulai_worker(rt: &Runtime) -> Result<Worker, String> {
     let script = path_skrip(rt).map_err(|e| format!(
@@ -122,6 +139,7 @@ fn mulai_worker(rt: &Runtime) -> Result<Worker, String> {
     for a in rt.bin_args { cmd.arg(a); }
     let mut child = cmd
         .arg(&script)
+        .env("JRG_FFI_KUNCI", kunci_sesi())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         // stderr diwariskan: `print`/`console.log`/traceback milik pemakai
@@ -225,6 +243,8 @@ pub fn permintaan_callback(rt: &'static Runtime, baris: &str)
 /// Kirim satu permintaan, layani panggilan balik selama menunggu, kembalikan
 /// jawabannya sebagai `Result` JRG.
 pub fn kirim(rt: &'static Runtime, req_json: &str, mut panggil: Option<Panggil<'_>>) -> Value {
+    // Worker mewarisi stderr dan bisa menulisinya di tengah panggilan: penampung stdout dikuras dulu.
+    crate::host::siram();
     if (rt.dalam_cb_get)() {
         return err_value(format!(
             "panggilan `{}::` dari dalam callback {} tidak bisa dilayani — worker {} \
@@ -282,13 +302,11 @@ pub fn kirim(rt: &'static Runtime, req_json: &str, mut panggil: Option<Panggil<'
             }
             Ok(_) => {}
         }
-        // Baris protokol selalu diawali `{"`. Yang lain adalah tulisan MENTAH kode
-        // pemakai ke fd 1 (`os.write(1, ..)`): diteruskan ke stderr, dan jawaban
-        // sungguhannya tetap ditunggu — dulu tiap jawaban sesudahnya bergeser satu.
+        // Baris protokol diawali kunci sesi; yang lain (juga yang berbentuk JSON) tulisan mentah kode pemakai ke fd 1,
+        // diteruskan ke stderr — jawaban sungguhannya tetap ditunggu, tidak bergeser.
         let baris = line.trim_end();
-        let baris = match baris.find("{\"") {
-            Some(0) => baris,
-            Some(i) => { crate::host::galat_baris(&baris[..i]); &baris[i..] }
+        let baris = match baris.find(kunci_sesi()) {
+            Some(i) => { if i > 0 { crate::host::galat_baris(&baris[..i]); } &baris[i + kunci_sesi().len()..] }
             None => { crate::host::galat_baris(baris); continue; }
         };
         let Some((n, seq, args)) = permintaan_callback(rt, baris) else {
@@ -324,7 +342,13 @@ pub fn kirim(rt: &'static Runtime, req_json: &str, mut panggil: Option<Panggil<'
         match jawab {
             Ok(v) => {
                 balas.push_str("\"ok\":true,\"value\":");
-                if let Err(e) = value_to_json(rt, &v, &mut balas) {
+                // Permintaan ini memang bisa menjawab panggilan balik, jadi fungsi di hasil callback boleh
+                // dikirim juga (AGI-20261120-25 butir 4: dulu ditolak dengan kalimat `eval`/`exec`).
+                let lama = (rt.fungsi_boleh_get)();
+                (rt.fungsi_boleh_set)(true);
+                let tulis = value_to_json(rt, &v, &mut balas);
+                (rt.fungsi_boleh_set)(lama);
+                if let Err(e) = tulis {
                     balas = format!("{{\"seq\":{},\"ok\":false,\"error\":", seq);
                     escape_json_string(&format!("hasil callback {}", e), &mut balas);
                     balas.push('}');
@@ -377,6 +401,8 @@ pub fn value_to_json(rt: &'static Runtime, v: &Value, out: &mut String) -> Resul
 
     match v {
         Value::Int(n) => out.push_str(&n.to_string()),
+        // `f32` menyeberang dengan nilai TEPATNYA (pelebaran ke `float`, Prinsip 4), bukan digit terpendeknya.
+        Value::F32(f) => return value_to_json(rt, &Value::Float(*f as f64), out),
         // `{:?}`, BUKAN `to_string()`.
         Value::Float(f) => {
             if f.is_finite() {
@@ -438,7 +464,7 @@ pub fn value_to_json(rt: &'static Runtime, v: &Value, out: &mut String) -> Resul
         // aslinya.
         v if v.bisa_dipanggil() => {
             match rt.daftar_fungsi(v.clone()) {
-                Some(n) => out.push_str(&format!("{{\"__jrgfn__\":{}}}", n)),
+                Some(n) => out.push_str(&format!("{{\"__jrgfn__\":{},\"__kunci__\":\"{}\"}}", n, kunci_sesi())),
                 None => return Err(format!(
                     "berupa fungsi, dan fungsi cuma bisa dikirim lewat `{ns}::call` atau \
                      `{ns}::method` — bukan lewat `{ns}::eval`/`{ns}::exec`, yang tidak \
@@ -730,13 +756,15 @@ pub fn json_to_value(rt: &'static Runtime, j: Json) -> Value {
         Json::Str(s) => Value::Str(std::sync::Arc::new(s)),
         Json::Arr(items) => Value::Array(items.into_iter().map(|v| json_to_value(rt, v)).collect()),
         Json::Obj(pairs) => {
-            if pairs.len() == 1 && pairs[0].0 == "__pyrepr__" {
-                if let Json::Str(s) = &pairs[0].1 {
+            // Penanda cuma sah kalau membawa kunci sesi; dict data biasa berkunci sama tetap dict.
+            let bertanda = pairs.iter().any(|(k, v)| k == "__kunci__" && matches!(v, Json::Str(s) if s == kunci_sesi()));
+            if bertanda && pairs.len() == 2 && pairs.iter().any(|(k, _)| k == "__pyrepr__") {
+                if let Some((_, Json::Str(s))) = pairs.iter().find(|(k, _)| k == "__pyrepr__") {
                     return Value::Str(std::sync::Arc::new(s.clone()));
                 }
             }
             // Handle yang dikirim INLINE, bukan di tingkat teratas respons.
-            if pairs.iter().any(|(k, _)| k == "__pyref__") {
+            if bertanda && pairs.iter().any(|(k, _)| k == "__pyref__") {
                 let mut id = None;
                 let mut tipe = String::from("object");
                 for (k, v) in &pairs {

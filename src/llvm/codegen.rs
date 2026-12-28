@@ -33,6 +33,8 @@ pub struct LoopCtx {
     pub label: Option<String>,
     pub continue_bb: String,
     pub break_bb: String,
+    /// Langkah `for` yang dipindah ke ujung badan (`badan_berlangkah`): `continue` menjalankannya dulu sebelum melompat.
+    pub langkah: Option<Stmt>,
 }
 
 /// Result accumulator threaded through an `if`/`else if`/`else` chain that is
@@ -46,6 +48,18 @@ pub(crate) struct IfExprValue {
 pub struct CodegenOptions {
     pub fast_math: bool,
     pub full_buffered_stdout: bool,
+    /// Sasaran berpenunjuk 32 bit (`--emit-wasm`, wasm32): ukuran tipe yang isinya penunjuk mengikutinya.
+    pub ptr32: bool,
+    /// Kernel tanpa sistem operasi (`--bebas`): `asli::` boleh dipakai.
+    pub bebas: bool,
+    /// `+ - * /` dan bandingan `f128` lewat `fadd fp128` dkk. (`__addtf3` compiler-rt/libgcc) — cuma sasaran yang pasti
+    /// punya builtins TF (Linux/Android x86_64/aarch64, wasm32, `--bebas`); lainnya `pecahan128.c`.
+    pub fp128_bawaan: bool,
+    /// `-g`: instruksi dan kepala fungsi ditandai tempatnya untuk `debug::isi_debug`.
+    pub debug: bool,
+    /// N3 (rencana-rilis-nol-overhead): Linux/Android native — panggilan rekursif tidak menulis `jrg_rekursi`; fungsinya
+    /// di seksi `jrgrek` + tabel `jrg_rek_fungsi`, dan penjaga sinyal mencari fungsinya dari alamat di stack yang meluap.
+    pub rekursi_tabel: bool,
 }
 
 /// Keadaan `defer` satu fungsi.
@@ -79,6 +93,8 @@ pub enum KerjaFn {
     TampilKotak,
     /// `@jrg_sama_daun`: `==` dua kotak yang bukan array/dict, untuk penjelajah `jrg_sama_lukis`.
     SamaDaun,
+    /// `@jrg_any_f128_<op>(ptr, ptr)`: `op` atas dua kotak bilangan yang dinaikkan ke `f128`, sekali per modul.
+    AnyF128 { op: crate::parser::BinaryOp },
     /// Adaptor nilai fungsi `dari` -> `ke`: argumen dan hasilnya dikoersi (masuk/keluar kotak).
     Adaptor { nama: String, dari: JrgType, ke: JrgType },
     /// Pembanding tiga-arah untuk mengurutkan elemen bertipe `ty`.
@@ -118,6 +134,8 @@ pub(crate) struct MonoFn {
     pub(crate) decl: FnDecl,
     /// Berapa parameter yang benar-benar DATANG sebagai parameter LLVM.
     pub(crate) arity: usize,
+    /// Instans lapis: situs panggil di kode pemakai (span, berkas) — galat saat kompilasinya menunjuk ke sana.
+    pub(crate) situs: Option<(Span, u32)>,
 }
 
 #[derive(Clone)]
@@ -149,9 +167,66 @@ pub struct Codegen {
 
     // ---- per-function state (reset in `begin_function`) ----
     pub(crate) locals: Vec<HashMap<String, (String, JrgType)>>, // stack of scopes: name -> (ptr register, type)
+    /// Lokal yang boleh berbagi penyangga lewat `let b = a` (`capture::calon_bagi`), dan bendera
+    /// "milik sendiri" tiap slot lokal itu (`codegen_bagi.rs`).
+    pub(crate) calon_bagi: std::collections::HashSet<String>,
+    pub(crate) milik_lokal: HashMap<String, String>,
+    /// `codegen_arena::fungsi_bersih`, per nama fungsi.
+    pub(crate) fungsi_bersih_memo: HashMap<String, bool>,
+    /// Baris yang dipancarkan begitu blok berlabel itu dimulai (reset titik loop pembawa di pintu keluarnya).
+    pub(crate) saat_mulai_blok: HashMap<String, Vec<String>>,
+    /// Kedalaman `loop_stack` → slot "titik sah" loop pembawa; `break`/`continue` berlabel me-reset yang dilompati.
+    pub(crate) pembawa_aktif: HashMap<usize, String>,
+    /// Titik loop pembawa yang sedang diturunkan: (titik, sah, sumber kata ketiganya).
+    pub(crate) titik_pembawa: HashMap<usize, (String, String, Option<&'static str>)>,
+    pub(crate) diam: super::codegen_diam::Diam,
+    /// Kedalaman `loop_stack` → slot "membuka wilayah" putaran yang dipulihkan (arena-rancangan E5a).
+    pub(crate) wilayah_aktif: HashMap<usize, String>,
+    /// Analisis `codegen_arena`: nama luar bukan-skalar yang ditulis badan (pembawa), kalau sedang dikumpulkan.
+    pub(crate) kumpul_pembawa: Option<Vec<String>>,
+    /// Penjaga pemulihan: badan yang sedang diperiksa menulis `var` modul berpenyangga, langsung atau lewat fungsi.
+    pub(crate) tulis_modul: bool,
+    /// Badan fungsi jembatan sedang diperiksa: tulisan ke kotak tangkapan bukan skalar diboyong seperti `var` modul (#1607).
+    pub(crate) tulis_kotak: bool,
+    pub(crate) fungsi_tulis_modul: std::collections::HashSet<String>,
+    /// Penjaga pemulihan: badannya membuat goroutine atau channel — cuma dipulihkan di putaran yang ujungnya sepi.
+    pub(crate) pakai_ko: bool,
+    pub(crate) fungsi_pakai_ko: std::collections::HashSet<String>,
+    /// `var` modul yang diboyong `@jrgr.modul`, dan jumlahnya saat terakhir dipancarkan.
+    pub(crate) modul_dibawa: std::collections::BTreeSet<String>,
+    /// `@jrgr.modul` dipanggil: tanpa `var` modul yang diboyong ia tetap butuh badan (kosong).
+    pub(crate) pakai_modul: bool,
+    /// Tipe isi kotak tangkapan yang diboyong `@evak.sel.N` (#1601), dan jumlah yang sudah dipancarkan.
+    pub(crate) evak_sel: Vec<JrgType>,
+    pub(crate) evak_sel_terpancar: usize,
+    pub(crate) modul_terpancar: usize,
     pub(crate) cur_label: String,
     pub(crate) cur_lines: Vec<String>,
     pub(crate) entry_allocas: Vec<String>,
+    /// `-g`: baris variabel untuk kepala fungsi yang sedang diturunkan, dan nomor parameter pengikatan berikutnya.
+    pub(crate) debug_kepala: String,
+    /// `-g`: jenis tiap variabel, urut nomornya di penanda, dan kebalikannya.
+    debug_jenis: Vec<JrgType>,
+    debug_nomor: HashMap<JrgType, usize>,
+    /// `-g`: rentang sumber tiap blok (berkas, awal, akhir), dan lengan yang namanya sedang diikat.
+    debug_blok: std::collections::BTreeSet<(u32, u32, u32)>,
+    pub(crate) debug_lengan: Option<Span>,
+    pub(crate) debug_arg: Option<usize>,
+    /// Memo jumlah karakter per fungsi (`jumlah_karakter`): tempat ptr, panjang, jumlah di blok masuk.
+    pub(crate) memo_teks_lokal: Option<(String, String, String)>,
+    pub(crate) kursor_teks_lokal: Option<String>,
+    /// `a` di `let r = arr::pop(a)` yang ditimpa pernyataan berikutnya (`capture::pindah_sebelum_ditimpa`).
+    pub(crate) pop_pindah: Option<String>,
+    /// Parameter yang isinya diwarisi `var t = n` di span ini (`capture::alias_param`).
+    pub(crate) alias_pindah: Vec<(String, crate::lexer::Span)>,
+    /// `(a, r)`: `a = r[0]` sesudah pop berbagi itu boleh memindah `r.0`, karena sisa blok cuma membaca `r[1]`.
+    pub(crate) pop_tugas_pindah: Option<(String, String)>,
+    /// `var x: T` tanpa nilai nol di pernyataan ini terbukti diisi sebelum disebut (`isi_pasti`).
+    pub(crate) var_isi_terbukti: bool,
+    /// `var x: T` tanpa nilai nol yang tidak terbukti diisi: tempat → (bendera i1, nama, nama tipe).
+    pub(crate) bendera_isi: HashMap<String, (String, String, String)>,
+    /// Alamat ekspresi sasaran penugasan utuh yang sedang dihitung (tidak diperiksa benderanya).
+    pub(crate) tulis_utuh: Vec<usize>,
     pub(crate) finished_blocks: Vec<(String, Vec<String>)>,
     pub(crate) terminated: bool,
     pub(crate) loop_stack: Vec<LoopCtx>,
@@ -160,8 +235,22 @@ pub struct Codegen {
     pub(crate) ret_ditebak: bool,
     pub(crate) cur_fn_generics: TypeSubst,
     pub(crate) is_main_fn: bool,
+    /// Fungsi yang sedang diturunkan (simbol, nama tampil): panggilan ke dirinya sendiri dicatat di `jrg_rekursi`.
+    pub(crate) rekursi_kini: Option<(String, String)>,
+    /// Rekaman `@jrg.rek.N` per situs panggilan rekursif: (situs, global nama, panjang nama).
+    pub(crate) rekursi_rekaman: Vec<(usize, String, usize)>,
+    pub(crate) rekursi_nomor: HashMap<usize, usize>,
+    /// N3: rekaman rekursi fungsi yang sedang diturunkan, lalu (simbol fungsi, rekaman) untuk `jrg_rek_fungsi`.
+    pub(crate) rekursi_di_fn: Vec<usize>,
+    pub(crate) rekursi_fungsi: Vec<(String, Vec<usize>)>,
+    /// Span panggilan yang sedang diturunkan di posisi kembali (`return f(..)`, ekor badan).
+    pub(crate) span_ekor: Option<Span>,
+    /// Anotasi kembalian closure yang sedang diturunkan (`|x| -> f32 { .. }`), diambil `closure_dgn`.
+    pub(crate) ret_closure_tertulis: Option<JrgType>,
     /// Closure badan `spawn` (hasilnya dibuang): `?` yang gagal di dalamnya mengakhiri goroutine-nya.
     pub(crate) spawn_berikut: bool,
+    /// Badan `spawn` yang sedang dipancarkan: letak `c <- v` di ujungnya, kalau ada.
+    pub(crate) kirim_akhir: Option<Span>,
     pub(crate) closure_spawn: std::collections::HashSet<String>,
     pub(crate) badan_spawn: bool,
 
@@ -187,12 +276,26 @@ pub struct Codegen {
     /// Paruh `Result`/`Option` per (nama fungsi, posisi argumen), dikumpulkan
     /// dari SEMUA situs panggilan di badan yang sedang diturunkan.
     pub paruh_result: super::infer::PetaParuh,
+    pub koleksi_arg: super::infer::PetaKoleksi,
     /// Nama yang sedang diikat oleh `let`/`var` yang nilainya sedang
     /// diturunkan — supaya closure di sisi kanannya tahu ia akan dipanggil
     /// dengan nama apa.
     pub nama_diikat: Option<String>,
+    /// Situs pemakai instans lapis yang sedang diturunkan (lihat `MonoFn::situs`).
+    pub(crate) situs_lapis: Option<(Span, u32)>,
+    /// Parameter closure literal yang diikat `let` (bukan `var`, yang bisa ditugasi closure lain), menurut penunjuk
+    /// alloca lokalnya — `f(...v)`/`f(a: 1)` atas lokal itu disusun saat kompilasi seperti fungsi bernama.
+    pub param_closure: HashMap<String, Vec<crate::parser::FnParam>>,
+    /// `let t = typeof(x)` dengan jawaban pasti: tempat `t` → tipe `x`, supaya `t == "int"` ikut dilipat.
+    pub(crate) typeof_lokal: HashMap<String, JrgType>,
+    /// Span panggilan utuh `ns::f(..)` (bukan cuma jalurnya), untuk galat saat jalan yang ditunjuk seperti acuan.
+    pub(crate) span_panggil: Option<Span>,
     /// Lihat `get_place`: langkah antara jalur tulis tidak boleh menumbuhkan dict.
     pub tulis_antara: bool,
+    /// Tempat berikutnya milik `op=`: dibaca dulu, jadi kunci dict yang belum ada gagal (#1580).
+    pub(crate) tulis_gabungan: bool,
+    /// Tempat berikutnya sasaran `=`: kunci dict yang belum ada disisipkan (#1581).
+    pub(crate) tulis_sisip: bool,
     /// Rantai tipe argumen untuk closure yang dikembalikan dari badan yang
     /// sedang diturunkan. Diisi `pancarkan_closure` dari titipan antrean,
     /// dibaca `closure_dgn` sebagai sumber KEEMPAT tipe parameter.
@@ -201,8 +304,13 @@ pub struct Codegen {
     /// Tambahan yang ditempelkan ke pesan `coerce` yang gagal, dipasang oleh
     /// situs yang tahu konteksnya.
     pub(crate) catatan_koersi: Option<String>,
+    /// Catatan fungsi yang sedang diturunkan: penerimanya membayangi field induk dengan tipe lain.
+    pub(crate) catatan_bayang: Option<String>,
     /// Menyala selama `coerce_longgar`: jenis boleh berganti.
     pub(crate) koersi_longgar: bool,
+    /// Indeks lebar (`u64`/`i128`) yang dijenuhkan `indeks_bulat`: (register jenuh, nilai asli `i128`) untuk kalimat
+    /// luar batasnya — dulu kalimatnya menyebut `i64::MAX`, bukan angka yang ditulis.
+    pub(crate) indeks_lebar: Option<(String, String)>,
     /// `var` tingkat modul yang dideklarasikan `[]` dan tipe elemennya TIDAK bisa
     /// disimpulkan dari program.
     pub(crate) var_kosong_tak_tersimpulkan: Vec<String>,
@@ -223,7 +331,7 @@ pub struct Codegen {
     /// nama tingkat atas dan alias mana yang terlihat (Fase MODUL-LLVM).
     pub(crate) unit_kini: usize,
     /// Fungsi dan method yang bisa menulis `var` modul (`tulis_modul`), dihitung sekali.
-    pub(crate) penulis_modul: Option<std::rc::Rc<HashSet<String>>>,
+    pub(crate) penulis_modul: Option<std::rc::Rc<HashMap<String, super::tulis_modul::Tulisan>>>,
     pub(crate) unit_simbol: HashMap<String, usize>,
     pub(crate) unit_berkas: Vec<u32>,
     /// Nomor unit lapis ketiga (`lapis.jrg`), tempat `ns::nama` tanpa penurun asli dicari.
@@ -249,24 +357,59 @@ pub struct Codegen {
     pub(crate) pakai_buram: bool,
     /// Pembanding `==` tipe buram: dipancarkan terpisah, cuma kalau dua kotak pernah dibandingkan.
     pub(crate) sama_terpancar: usize,
+    /// Penjelajah evakuasi per nomor tipe buram (`@evak.buram.N`, arena-rancangan E4).
+    pub(crate) evak_terpancar: usize,
+    pub(crate) pakai_evak_buram: bool,
+    /// Tipe isi `Kotak` yang dievakuasi (`@evak.kotak.N`), dan berapa yang sudah dipancarkan.
+    pub(crate) evak_kotak: Vec<JrgType>,
+    pub(crate) evak_kotak_terpancar: usize,
     /// Penyeberang tipe buram ke jembatan (struct jadi dict bertanda), dipancarkan kalau dipakai.
     pub(crate) jemb_terpancar: usize,
+    /// `json::` atas nilai buram: `@json.buram.N` yang sudah dipancarkan, dan apakah kaitnya dipakai.
+    pub(crate) json_terpancar: usize,
+    /// `==` atas tuple bertag beda tipe: tuple ke larik bertag (`@tup.larik.N`), dipancarkan sebanyak ini.
+    pub(crate) pakai_tup_larik: bool,
+    pub(crate) tup_terpancar: usize,
+    pub(crate) pakai_json_buram: bool,
+    /// Fungsi buatan kompilator (`@json.buram.N`, `@jemb.buram.N`) membaca seluruh field, privat juga, seperti acuan.
+    pub(crate) baca_semua_field: bool,
     /// Adaptor nilai fungsi yang sudah dibuat, per pasangan tipe.
     pub(crate) adaptor_ada: HashMap<String, String>,
+    pub(crate) desk_fn: Vec<super::codegen_desk::DeskFn>,
+    pub(crate) situs_bernama: Vec<super::codegen_desk::SitusBernama>,
+    pub(crate) situs_sebar: Vec<super::codegen_desk::SitusSebar>,
+    pub(crate) pakai_desk: bool,
+    pub(crate) desk_metode: Option<Vec<crate::parser::FnParam>>,
     /// Fungsi bantu per tipe berulang (`tampil.tipe.T`, …) yang sudah diantre.
     pub(crate) bantu_tipe_ada: std::collections::HashSet<String>,
     /// Tipe yang badan fungsi bantunya sedang dibangun: tingkat pertamanya diturunkan sebaris.
     pub(crate) sebaris_sekali: Option<String>,
+    /// Sedang menurunkan badan `@salin.tipe.T`: kotak di dalamnya ditunda ke `jrg_salin_tunda`, bukan disalin rekursif.
+    pub(crate) salin_di_bantu: bool,
+    /// Sedang menurunkan badan `@tampil.tipe.T`: anak berulang dicatat lewat `jrg_tampil_tunda` (#1396).
+    pub(crate) tampil_di_bantu: bool,
+    /// Pengikat pola yang PINDAH tanpa salinan di lengan ini (`match c { L::Isi(x, r) => { .. c = r } }`, #1390).
+    pub(crate) pola_pindah: Option<String>,
     pub(crate) pakai_jemb_buram: bool,
+    /// Panggilan jembatan berikutnya cuma cadangan saat jalan (`JEMBATAN_CADANGAN`, bukan `PAKAI_JEMBATAN`).
+    pub(crate) jembatan_cadangan: bool,
     pub(crate) pakai_sama_buram: bool,
+    pub(crate) pakai_aritas_buram: bool,
 
     /// Slot kapasitas tiap variabel yang pernah ditumbuhkan di tempat: slot variabel -> slot
     /// `{ pemilik, kap }`. Lihat `codegen_tumbuh.rs`.
-    pub(crate) kap_tumbuh: HashMap<String, String>,
+    /// Slot `let f = |..| ..` yang menulis tangkapannya (`codegen_arena_penjaga`).
+    pub(crate) closure_penulis: HashMap<String, std::rc::Rc<super::codegen_arena_penjaga::ClosurePenulis>>,
+    pub(crate) kap_tumbuh: std::collections::BTreeMap<String, String>,
+    /// Penjaga pemulihan arena: tipe lokal badan loop dari anotasinya (`var a: []int`) — lokal itu belum ada saat
+    /// badannya diperiksa. `None` = nama itu dideklarasikan dengan tipe berbeda (tidak diketahui).
+    pub(crate) tipe_lokal_badan: HashMap<String, Option<JrgType>>,
 
     /// `Option<T>` yang NAMANYA sudah dipakai penyimpul statis tapi tata letaknya belum
     /// didaftarkan; diwujudkan `wujudkan_opsi` sebelum tipe itu dipakai penurunan.
     pub(crate) opsi_tertunda: std::cell::RefCell<HashMap<String, JrgType>>,
+    /// Anotasi yang dibaca penyimpul dan menyebut enum yang tata letaknya belum ada; ikut diwujudkan `wujudkan_opsi`.
+    pub(crate) anotasi_tertunda: std::cell::RefCell<HashMap<String, (TypeExpr, TypeSubst)>>,
 
     /// Penduga tipe kembalian (`duga_tipe_return`): menyala hanya di SALINAN yang
     /// menurunkan satu badan fungsi untuk membaca tipe nilai yang dikembalikannya.
@@ -289,6 +432,8 @@ pub struct Codegen {
     pub(crate) milik_berikutnya: bool,
     /// Nama lokal yang sebagai argumen PERTAMA panggilan berikutnya dipindahkan, bukan disalin.
     pub(crate) arg_pindah: Option<String>,
+    /// Lokal sementara pengumpul `f(...v)` yang SUDAH berupa array (tidak dikemas lagi).
+    pub(crate) sudah_dikemas: std::collections::HashSet<String>,
     /// Mode `--uji`: tabel baris situs ikut dipancarkan, dan nomor badan tes berikutnya.
     pub(crate) pakai_uji: bool,
     /// Fungsi yang diturunkan kini pernah memancarkan `ret`; instans yang tidak pernah (selalu panik)
@@ -304,6 +449,12 @@ pub struct Codegen {
     /// Nama yang disebut di dalam closure fungsi ini (bagian `tangkapan` yang bisa ditulis lewat panggilan).
     pub(crate) ditangkap_closure: std::collections::HashSet<String>,
     pub(crate) lit_milik: bool,
+    /// Kotak berikutnya cuma dibaca (`kotak_pinjam`): isi buramnya tidak disalin.
+    pub(crate) kotak_dibaca: bool,
+    /// `x = E::V(.., x, ..)` (juga lewat `Some(..)`, literal struct, varian ber-field): nama yang dipindahkan dan span
+    /// konstruktor yang boleh memakainya (ekspresi dan fungsinya: jalur `E::V(..)` diturunkan dengan span JALURNYA); `ktor_terpakai` dinyalakan konstruktor yang memakainya (#1386).
+    pub(crate) ktor_pindah: Option<(String, [Span; 2])>,
+    pub(crate) ktor_terpakai: bool,
     /// `banding_ke` sedang menurunkan pembanding pengurutan (kalimat galat `arr::sort`), bukan operator `<`.
     pub(crate) urut_untuk_sort: Option<String>,
     /// Penduga tipe lengan `match`: kedalaman match yang sedang diturunkan, kedalaman yang
@@ -329,6 +480,10 @@ pub struct Codegen {
     pub(crate) hasil_duga: Option<JrgType>,
     /// Separuh `Result` yang sudah terlihat penduga: (`T` dari `Ok(..)`, `E` dari `Err(..)`).
     pub(crate) separuh_duga: (Option<JrgType>, Option<JrgType>),
+    /// Penduga: sebuah `?` meneruskan `Err` yang tidak bisa disamakan dengan sisi `Err` anotasi kembalian.
+    pub(crate) err_campur_duga: bool,
+    /// Sedang menurunkan nilai yang DIKEMBALIKAN (`return e`, ekor badan): cuma `Ok`/`Err` di sini separuh hasil.
+    pub(crate) di_kembali: bool,
     /// Galat PERTAMA yang menghentikan penduga per simbol fungsi: sebab sebenarnya ketika
     /// `None`/`Ok`/`Err` di fungsi itu lalu terlihat "butuh anotasi".
     pub(crate) galat_duga: HashMap<String, String>,
@@ -345,7 +500,7 @@ impl Codegen {
     pub fn new_with_options(tables: GlobalTables, options: CodegenOptions) -> Self {
         Codegen {
             tables,
-            types: TypeTable::new(),
+            types: TypeTable { lebar_ptr: if options.ptr32 { 4 } else { 8 }, ..TypeTable::new() },
             options,
             option_args: HashMap::new(),
             result_args: HashMap::new(),
@@ -359,16 +514,44 @@ impl Codegen {
             antrian_fn: VecDeque::new(),
             next_id: 0,
             locals: Vec::new(),
+            calon_bagi: std::collections::HashSet::new(),
+            milik_lokal: HashMap::new(),
+            fungsi_bersih_memo: HashMap::new(),
+            saat_mulai_blok: HashMap::new(),
+            pembawa_aktif: HashMap::new(),
+            titik_pembawa: HashMap::new(),
+            diam: Default::default(),
+            wilayah_aktif: HashMap::new(),
+            kumpul_pembawa: None,
+            tulis_modul: false,
+            tulis_kotak: false,
+            fungsi_tulis_modul: std::collections::HashSet::new(),
+            pakai_ko: false,
+            fungsi_pakai_ko: std::collections::HashSet::new(),
+            modul_dibawa: std::collections::BTreeSet::new(),
+            pakai_modul: false,
+            evak_sel: Vec::new(),
+            evak_sel_terpancar: 0,
+            modul_terpancar: 0,
             cur_label: String::new(),
             tunda: None,
             tangkapan: std::collections::HashSet::new(),
             tipe_argumen: HashMap::new(),
             paruh_result: HashMap::new(),
+            koleksi_arg: HashMap::new(),
             nama_diikat: None,
+            situs_lapis: None,
+            param_closure: HashMap::new(),
+            typeof_lokal: HashMap::new(),
+            span_panggil: None,
             tulis_antara: false,
+            tulis_gabungan: false,
+            tulis_sisip: false,
             rantai_hasil: Vec::new(),
             catatan_koersi: None,
+            catatan_bayang: None,
             koersi_longgar: false,
+            indeks_lebar: None,
             var_kosong_tak_tersimpulkan: Vec::new(),
             fn_bersarang: Vec::new(),
             fn_bersarang_ke: 0,
@@ -378,6 +561,20 @@ impl Codegen {
             var_global_baris: Vec::new(),
             cur_lines: Vec::new(),
             entry_allocas: Vec::new(),
+            debug_kepala: String::new(),
+            debug_jenis: Vec::new(),
+            debug_nomor: HashMap::new(),
+            debug_blok: Default::default(),
+            debug_lengan: None,
+            debug_arg: None,
+            memo_teks_lokal: None,
+            kursor_teks_lokal: None,
+            pop_pindah: None,
+            alias_pindah: Vec::new(),
+            pop_tugas_pindah: None,
+            var_isi_terbukti: false,
+            bendera_isi: HashMap::new(),
+            tulis_utuh: Vec::new(),
             finished_blocks: Vec::new(),
             terminated: false,
             loop_stack: Vec::new(),
@@ -385,7 +582,15 @@ impl Codegen {
             ret_ditebak: false,
             cur_fn_generics: TypeSubst::new(),
             is_main_fn: false,
+            rekursi_kini: None,
+            rekursi_rekaman: Vec::new(),
+            rekursi_nomor: HashMap::new(),
+            rekursi_di_fn: Vec::new(),
+            rekursi_fungsi: Vec::new(),
+            span_ekor: None,
+            ret_closure_tertulis: None,
             spawn_berikut: false,
+            kirim_akhir: None,
             closure_spawn: std::collections::HashSet::new(),
             badan_spawn: false,
             cur_self_ty: None,
@@ -411,14 +616,36 @@ impl Codegen {
             buram_terpancar: 0,
             pakai_buram: false,
             sama_terpancar: 0,
+            evak_terpancar: 0,
+            pakai_evak_buram: false,
+            evak_kotak: Vec::new(),
+            evak_kotak_terpancar: 0,
             jemb_terpancar: 0,
+            json_terpancar: 0,
+            pakai_tup_larik: false,
+            tup_terpancar: 0,
+            pakai_json_buram: false,
+            baca_semua_field: false,
             adaptor_ada: HashMap::new(),
+            desk_fn: Vec::new(),
+            situs_bernama: Vec::new(),
+            situs_sebar: Vec::new(),
+            pakai_desk: false,
+            desk_metode: None,
             bantu_tipe_ada: std::collections::HashSet::new(),
             sebaris_sekali: None,
+            salin_di_bantu: false,
+            tampil_di_bantu: false,
+            pola_pindah: None,
             pakai_jemb_buram: false,
+            jembatan_cadangan: false,
             pakai_sama_buram: false,
-            kap_tumbuh: HashMap::new(),
+            pakai_aritas_buram: false,
+            closure_penulis: HashMap::new(),
+            kap_tumbuh: std::collections::BTreeMap::new(),
+            tipe_lokal_badan: HashMap::new(),
             opsi_tertunda: Default::default(),
+            anotasi_tertunda: Default::default(),
             struct_instans: HashMap::new(),
             enum_instans: HashMap::new(),
             harapan_ktor: None,
@@ -428,6 +655,7 @@ impl Codegen {
             tangkap_masuk: std::collections::HashSet::new(),
             milik_berikutnya: false,
             arg_pindah: None,
+            sudah_dikemas: Default::default(),
             pakai_uji: false,
             pernah_kembali: false,
             fn_tak_kembali: Default::default(),
@@ -436,6 +664,9 @@ impl Codegen {
             elemen_pindah: None,
             ditangkap_closure: std::collections::HashSet::new(),
             lit_milik: false,
+            kotak_dibaca: false,
+            ktor_pindah: None,
+            ktor_terpakai: false,
             urut_untuk_sort: None,
             kedalaman_match: 0,
             rekam_lengan: None,
@@ -450,6 +681,8 @@ impl Codegen {
             mode_duga: false,
             hasil_duga: None,
             separuh_duga: (None, None),
+            err_campur_duga: false,
+            di_kembali: false,
             galat_duga: HashMap::new(),
             galat_duga_kini: None,
             sedang_duga: HashSet::new(),
@@ -465,6 +698,11 @@ impl Codegen {
 
     /// Daftarkan tata letak tiap `Option<T>` yang baru disebut penyimpul statis.
     pub(crate) fn wujudkan_opsi(&mut self) {
+        if !self.anotasi_tertunda.borrow().is_empty() {
+            let mut daftar: Vec<_> = self.anotasi_tertunda.borrow_mut().drain().collect();
+            daftar.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+            for (_, (te, subst)) in daftar { let _ = self.resolve_type_with_subst(&te, &subst); }
+        }
         if self.opsi_tertunda.borrow().is_empty() { return; }
         // Yang di DALAM dulu: `Option<Option<int>>` butuh ukuran `Option<int>` yang sudah
         // terdaftar. Urutan `HashMap` acak — dulu, sesekali, isinya terbaca berukuran salah
@@ -483,6 +721,10 @@ impl Codegen {
 
     /// Galat dari badan milik modul menunjuk BERKAS modul itu, bukan berkas utama.
     pub(crate) fn di_berkas_unit(&self, e: String) -> String {
+        // Galat dari dalam instans lapis menunjuk situs panggil pemakai — `<lapis>:baris` tidak pernah ia tulis.
+        if let (true, Some((sp, b))) = (Some(self.unit_kini) == self.unit_lapis, self.situs_lapis) {
+            return super::galat::beri_berkas(super::galat::tandai(sp, super::galat::GalatLlvm::dari_pesan(&e).msg), b);
+        }
         let berkas = self.unit_berkas.get(self.unit_kini).copied().unwrap_or(0);
         super::galat::beri_berkas(e, berkas)
     }
@@ -513,6 +755,10 @@ impl Codegen {
             msg.push('\n');
             msg.push_str(&c);
         }
+        if let Some(c) = self.catatan_bayang.clone() {
+            msg.push('\n');
+            msg.push_str(&c);
+        }
         self.lapor(msg);
     }
 
@@ -538,9 +784,66 @@ impl Codegen {
 
     // ── instruction emission / block management ────────────────────────
 
+    /// `-g`: tempelkan tempat ekspresi yang sedang diturunkan sebagai komentar IR; tanpa `-g` tidak dipanggil.
+    fn tandai(&self, baris: &mut String) {
+        let Some(sp) = self.span_kini else { return };
+        if Some(self.unit_kini) == self.unit_lapis || (sp.lo.0 == 0 && sp.hi.0 == 0) || sp.hi.0 < sp.lo.0 { return; }
+        baris.push_str(&super::debug::tanda(sp.lo.0, self.unit_berkas.get(self.unit_kini).copied().unwrap_or(0)));
+    }
+
+    /// `-g`: komentar kepala fungsi untuk `debug::isi_debug`; kosong tanpa `-g`.
+    pub(crate) fn kepala_debug(&mut self, nama: &str, sp: Option<Span>) -> String {
+        if !self.options.debug { return String::new(); }
+        let var = std::mem::take(&mut self.debug_kepala);
+        let sp = sp.filter(|s| Some(self.unit_kini) != self.unit_lapis && s.hi.0 > s.lo.0);
+        super::debug::kepala(&crate::ruang_tipe::bersih(nama),
+            self.unit_berkas.get(self.unit_kini).copied().unwrap_or(0), sp.map(|s| s.lo.0)) + &var
+    }
+
+    /// `-g`: penanda variabel `nama` untuk ditempel di baris yang melahirkan tempatnya. Kosong tanpa `-g`, di lapis,
+    /// dan untuk nama buatan kompilator. `arg`: `Some(n)` parameter ke-n, `Some(0)` tangkapan closure, `None` lokal.
+    pub(crate) fn tanda_var(&mut self, nama: &str, ty: &JrgType, arg: Option<usize>) -> String {
+        self.isi_var(nama, ty, arg).map_or(String::new(), |v| super::debug::var(&v))
+    }
+
+    /// `-g`: nama yang lahir di `sp` cuma terlihat di sana. Benar kalau dicatat; blok buatan parser yang mulai di awal
+    /// pernyataannya sendiri dilewati, supaya nama yang diikat pernyataan itu tidak ikut terkurung.
+    pub(crate) fn catat_blok(&mut self, sp: Span) -> bool {
+        if !self.options.debug || Some(self.unit_kini) == self.unit_lapis || sp.hi.0 <= sp.lo.0 { return false; }
+        self.debug_blok.insert((self.unit_berkas.get(self.unit_kini).copied().unwrap_or(0), sp.lo.0, sp.hi.0));
+        true
+    }
+
+    /// `-g`: seperti `catat_blok` untuk lengan `match`/`select`; hasilnya tempat nama-nama yang diikat polanya.
+    pub(crate) fn catat_lengan(&mut self, sp: Span) -> Option<Span> {
+        let dalam = self.span_kini.is_some_and(|s| s.lo.0 < sp.lo.0 && sp.hi.0 <= s.hi.0);
+        (dalam && self.catat_blok(sp)).then_some(sp)
+    }
+
+    fn isi_var<'a>(&mut self, nama: &'a str, ty: &JrgType, arg: Option<usize>) -> Option<super::debug::Var<'a>> {
+        if !self.options.debug || Some(self.unit_kini) == self.unit_lapis || nama == "_"
+            || nama.starts_with('$') || nama.starts_with("__") || nama.starts_with("_arg") { return None; }
+        if self.types.sizeof(ty) == 0 { return None; }
+        // Parameter dan tangkapan diikat sebelum badannya diturunkan: tempatnya kepala fungsi, bukan `span_kini`.
+        let tempat = self.debug_lengan.or(self.span_kini).filter(|s| arg.is_none() && s.hi.0 > s.lo.0)
+            .map(|s| (s.lo.0, self.unit_berkas.get(self.unit_kini).copied().unwrap_or(0)));
+        let jenis = match self.debug_nomor.get(ty) {
+            Some(n) => *n,
+            None => { self.debug_jenis.push(ty.clone()); self.debug_nomor.insert(ty.clone(), self.debug_jenis.len() - 1); self.debug_jenis.len() - 1 }
+        };
+        Some(super::debug::Var { nama, jenis, tempat, arg: arg.unwrap_or(0) })
+    }
+
+    /// `-g`: variabel yang tempatnya register masuk fungsi (`self` yang cuma dibaca), ditulis di kepala fungsinya.
+    pub(crate) fn var_di_kepala(&mut self, reg: &str, nama: &str, ty: &JrgType, arg: usize) {
+        let baris = self.isi_var(nama, ty, Some(arg)).map(|v| super::debug::var_kepala(reg, &v));
+        if let Some(b) = baris { self.debug_kepala.push_str(&b); }
+    }
+
     pub fn emit(&mut self, line: impl Into<String>) {
         if self.terminated { return; }
-        let line = line.into();
+        let mut line = line.into();
+        if self.options.debug { self.tandai(&mut line); }
         // Panggilan panik (selalu di blok dingin) didahului nomor situsnya, supaya galatnya berlokasi.
         // Panik tanpa situs (lapis, `defer`, `?` di `main`) menolkan situsnya: tidak mewarisi panggilan lama.
         if self.warisi_situs { self.cur_lines.push(format!("  {}", line)); return; }
@@ -571,8 +874,16 @@ impl Codegen {
         nama.starts_with("jrg_") || nama.starts_with("md.") || (self.unit_lapis.is_some() && Some(self.unit_simbol_dari(nama)) == self.unit_lapis)
     }
 
+    /// Situs yang dipasang `emit` sebelum panggilan runtime, sebagai nilai: -1 = tidak memasang (lapis mewarisi situs
+    /// pemanggilnya). Untuk pembantu IR yang memanggil runtime cuma di jalur gagalnya.
+    pub(crate) fn situs_untuk_runtime(&mut self) -> i64 {
+        if self.warisi_situs || Some(self.unit_kini) == self.unit_lapis { return -1; }
+        let n = self.nomor_situs().unwrap_or(0);
+        if n > 0 || !self.tanpa_situs { n as i64 } else { -1 }
+    }
+
     /// Nomor situs untuk `span_kini`; `None` di lapis (lokasinya bukan milik pemakai) dan tanpa span.
-    fn nomor_situs(&mut self) -> Option<usize> {
+    pub(crate) fn nomor_situs(&mut self) -> Option<usize> {
         let sp = self.span_kini?;
         if self.tanpa_situs || Some(self.unit_kini) == self.unit_lapis || (sp.lo.0 == 0 && sp.hi.0 == 0) || sp.hi.0 < sp.lo.0 { return None; }
         let kunci = (sp.lo.0, sp.hi.0, self.unit_berkas.get(self.unit_kini).copied().unwrap_or(0));
@@ -584,7 +895,9 @@ impl Codegen {
 
     pub fn terminate(&mut self, line: impl Into<String>) {
         if self.terminated { return; }
-        self.cur_lines.push(format!("  {}", line.into()));
+        let mut line = line.into();
+        if self.options.debug { self.tandai(&mut line); }
+        self.cur_lines.push(format!("  {}", line));
         self.terminated = true;
     }
 
@@ -613,6 +926,7 @@ impl Codegen {
         self.finished_blocks.push((lbl, lines));
         self.cur_label = label.into();
         self.terminated = false;
+        if let Some(v) = self.saat_mulai_blok.remove(&self.cur_label) { self.cur_lines.extend(v); }
     }
 
     pub fn is_terminated(&self) -> bool { self.terminated }
@@ -644,7 +958,47 @@ impl Codegen {
                 out.push('\n');
             }
         }
-        out
+        self.salin_larik_lewat_memcpy(out)
+    }
+
+    /// `%x = load [N x T], ptr %s` LANGSUNG diikuti `store [N x T] %x, ptr %d`, `%x` tak dipakai lagi, larik ≥ 256 B →
+    /// `llvm.memcpy`: larik besar sebagai satu nilai SSA membuat clang memecahnya jadi N operasi (`[0; 50000]` dibunuh).
+    fn salin_larik_lewat_memcpy(&mut self, body: String) -> String {
+        if !body.contains("store [") { return body; }
+        let lebar = |t: &str| -> Option<u64> { Some(match t { "i8" | "i1" => 1, "i16" => 2, "i32" | "float" => 4,
+            "i64" | "double" | "ptr" => 8, "i128" | "fp128" => 16, _ => return None }) };
+        let baris: Vec<&str> = body.lines().collect();
+        // Penanda posisi `-g` (` ;@lo:berkas`) bukan bagian operan; yang ikut memcpy penanda milik `store`-nya.
+        let pisah = |l: &str| l.split_once(" ;@").map_or((l.to_string(), String::new()), |(k, t)| (k.to_string(), format!(" ;@{}", t)));
+        let mut keluar = String::with_capacity(body.len());
+        let mut ganti = false;
+        let mut i = 0;
+        while i < baris.len() {
+            let parsed = (|| {
+                if !baris[i].contains(" = load [") { return None; }
+                let (muat, simpan) = (pisah(baris[i].trim_start()).0, pisah(baris.get(i + 1)?.trim_start()));
+                let (x, kanan) = muat.split_once(" = load [")?;
+                let (ty, src) = kanan.split_once("], ptr ")?;
+                let (n, el) = ty.split_once(" x ")?;
+                let byte = n.parse::<u64>().ok()? * lebar(el)?;
+                let dst = simpan.0.strip_prefix(&format!("store [{}] {}, ptr ", ty, x))?;
+                let dipakai = body.match_indices(x).filter(|(k, _)| {
+                    !body[k + x.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '.' || c == '_')
+                }).count();
+                (byte >= 256 && dipakai == 2 && !src.contains(',') && !dst.contains(',')).then(|| (byte, src.to_string(), dst.to_string(), simpan.1.clone()))
+            })();
+            if let Some((byte, src, dst, tanda)) = parsed {
+                keluar.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false){}\n", dst, src, byte, tanda));
+                ganti = true;
+                i += 2;
+                continue;
+            }
+            keluar.push_str(baris[i]);
+            keluar.push('\n');
+            i += 1;
+        }
+        if ganti { self.ensure_extern("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)", "llvm.memcpy.p0.p0.i64"); }
+        keluar
     }
 
     // ── scopes / locals ─────────────────────────────────────────────────
@@ -673,7 +1027,11 @@ impl Codegen {
         if self.tangkapan.contains(name) {
             return self.kotak_lokal(name, &ty);
         }
+        let arg = std::mem::take(&mut self.debug_arg);
         let reg = self.alloca_typed("local.", &ty);
+        let tanda = self.tanda_var(name, &ty, arg);
+        if let Some(l) = self.entry_allocas.last_mut() { l.push_str(&tanda); }
+        self.pasang_bendera_milik(name, &reg, &ty);
         self.define_local(name, reg.clone(), ty);
         reg
     }
@@ -700,12 +1058,15 @@ impl Codegen {
         // Only needs to be *a* correct alignment, not byte-perfect vs LLVM's own
         // struct layout (LLVM computes the real one from the type itself); this just …
         match ty {
-            JrgType::I128 | JrgType::U128 => 16,
+            // `f128` juga 16, sama dengan `TypeRegistry::alignof`: slot `align 8` membuat `movaps` mati (AGI-20261217-03).
+            JrgType::I128 | JrgType::U128 | JrgType::F128 => 16,
             JrgType::I64 | JrgType::U64 | JrgType::F64 | JrgType::Str | JrgType::Slice(_) => 8,
             JrgType::I32 | JrgType::U32 | JrgType::F32 => 4,
             JrgType::I16 | JrgType::U16 => 2,
             JrgType::Struct(n) => self.types.structs.get(n).map(|_| self.types.alignof(ty)).unwrap_or(8),
             JrgType::Enum(n) => self.types.enums.get(n).map(|_| self.types.alignof(ty)).unwrap_or(8),
+            // Vektor SIMD (juga di dalam larik/tuple) butuh perataan selebar dirinya: `movaps` atas slot `align 8` mati.
+            JrgType::Vektor(_) | JrgType::Array(..) | JrgType::Tuple(_) => self.types.alignof(ty).max(8),
             _ => 8,
         }
     }
@@ -761,6 +1122,7 @@ impl Codegen {
 
     pub fn instantiate_option(&mut self, t: &JrgType) -> String {
         let name = mangle_option(t);
+        let t = &super::codegen_any::luruh(t);
         if !self.types.enums.contains_key(&name) {
             let payload_bytes = self.types.sizeof(t);
             let payload_align = self.types.alignof(t).max(1);
@@ -775,12 +1137,16 @@ impl Codegen {
             };
             self.types.register_enum(layout);
             self.option_args.insert(name.clone(), t.clone());
+            // Instans yang isinya menyebut instans INI (`Option$Option$i64` dari penyimpul sebelum `Option$i64`
+            // terdaftar) dulu terukur dengan isi 4 byte: diperbesar sekarang, isinya sudah dikenal.
+            self.perbesar_enum_layouts();
         }
         name
     }
 
     pub fn instantiate_result(&mut self, t: &JrgType, e: &JrgType) -> String {
         let name = mangle_result(t, e);
+        let (t, e) = (&super::codegen_any::luruh(t), &super::codegen_any::luruh(e));
         if !self.types.enums.contains_key(&name) {
             let payload_bytes = self.types.sizeof(t).max(self.types.sizeof(e));
             let payload_align = self.types.alignof(t).max(self.types.alignof(e)).max(1);
@@ -795,6 +1161,7 @@ impl Codegen {
             };
             self.types.register_enum(layout);
             self.result_args.insert(name.clone(), (t.clone(), e.clone()));
+            self.perbesar_enum_layouts();
         }
         name
     }
@@ -804,6 +1171,8 @@ impl Codegen {
     pub fn register_all_struct_enum_layouts(&mut self) {
         let mut structs: Vec<StructDecl> = self.tables.structs.values().cloned().collect();
         structs.sort_by(|a, b| a.name.cmp(&b.name));
+        // Field beranotasi yang ditulis golongan lain jadi bertag (acuan tidak menegakkan anotasi).
+        let ditulis = self.field_ditulis();
         for s in &structs {
             if !s.generics.params.is_empty() { continue; } // rejected lazily at first use
             // Leluhur generik (dulu ditolak di sini): parameternya tidak disebut, jadi field
@@ -823,7 +1192,11 @@ impl Codegen {
                     continue;
                 }
                 match self.resolve_type_with_subst(&f.ty, &subst) {
-                    Ok(t) => fields.push((f.name.clone(), t)),
+                    Ok(t) => {
+                        let buka = ditulis.get(&f.name).into_iter().flatten()
+                            .find_map(|w| Self::tempat_dibuka(w, &t));
+                        fields.push((f.name.clone(), buka.unwrap_or(t)))
+                    }
                     Err(e) => {
                         // Konteksnya ditambahkan sebagai `catatan:`, bukan ditempelkan di DEPAN
                         // pesan: `e` bisa sudah membawa penanda `[lo:hi]`, dan menempel di depan …
@@ -838,6 +1211,9 @@ impl Codegen {
                 self.types.register_struct(StructLayout { name: s.name.clone(), fields });
             }
         }
+        // Pegangan `ptr::` dikenal sejak awal: penyimpul tipe kembalian membacanya.
+        let _ = self.tipe_ptr_sel();
+        let _ = self.tipe_kanvas();
 
         let mut enums: Vec<EnumDecl> = self.tables.enums.values().cloned().collect();
         enums.sort_by(|a, b| a.name.cmp(&b.name));
@@ -908,6 +1284,28 @@ impl Codegen {
         if berubah { self.recompute_enum_layouts(); }
     }
 
+    /// Seperti `recompute_enum_layouts`, tapi tidak pernah mengecilkan (`Option$nil` sengaja bermuatan).
+    pub(crate) fn perbesar_enum_layouts(&mut self) {
+        for _ in 0..self.types.enums.len().saturating_add(1) {
+            let mut berubah = false;
+            let names: Vec<String> = self.types.enums.keys().cloned().collect();
+            for name in names {
+                let Some(layout) = self.types.enums.get(&name).cloned() else { continue };
+                let tys: Vec<JrgType> = layout.variants.iter().map(|v| payload_as_jrgtype(&v.payload)).collect();
+                let b = tys.iter().map(|t| self.types.sizeof(t)).max().unwrap_or(0);
+                let a = tys.iter().map(|t| self.types.alignof(t)).max().unwrap_or(1).max(1);
+                if let Some(e) = self.types.enums.get_mut(&name) {
+                    if b > e.payload_bytes || a > e.payload_align {
+                        e.payload_bytes = e.payload_bytes.max(b);
+                        e.payload_align = e.payload_align.max(a);
+                        berubah = true;
+                    }
+                }
+            }
+            if !berubah { break; }
+        }
+    }
+
     pub(crate) fn recompute_enum_layouts(&mut self) {
         let max_rounds = self.types.enums.len().saturating_add(1);
         for _ in 0..max_rounds {
@@ -956,8 +1354,13 @@ impl Codegen {
         let u = if u > 0 { u } else { self.unit_kini };
         self.unit_simbol.entry(mangled.clone()).or_insert(u);
         self.fn_cache.insert(mangled.clone(), ());
+        // Diantre dari kode pemakai: situs panggil kini; dari lapis lain: situs pemakai yang membawanya ke sana.
+        let situs = if Some(u) != self.unit_lapis { None }
+            else if Some(self.unit_kini) != self.unit_lapis {
+                self.span_kini.map(|s| (s, self.unit_berkas.get(self.unit_kini).copied().unwrap_or(0)))
+            } else { self.situs_lapis };
         self.worklist.push_back(MonoFn {
-            base_name: base_name.to_string(), mangled, subst, self_ty, decl: decl.clone(), arity });
+            base_name: base_name.to_string(), mangled, subst, self_ty, decl: decl.clone(), arity, situs });
     }
 
     /// Catat sebuah nama sebagai sudah-diantre, supaya ia tidak dipancarkan dua
@@ -968,11 +1371,15 @@ impl Codegen {
         self.finished_blocks.clear();
         self.cur_lines.clear();
         self.entry_allocas.clear();
+        self.debug_kepala.clear();
+        self.memo_teks_lokal = None;
+        self.kursor_teks_lokal = None;
         self.cur_label = "entry".to_string();
         self.terminated = false;
         self.loop_stack.clear();
         self.cur_fn_generics = TypeSubst::new();
         self.is_main_fn = false;
+        self.rekursi_kini = None;
         self.cur_self_ty = None;
         self.cur_ret_ty = ret;
         self.tunda = None;
@@ -1040,11 +1447,37 @@ impl Codegen {
                     self.jemb_terpancar += 1;
                     if let Err(e) = self.pancarkan_buram_jembatan(no) { self.errors.push(e); }
                 }
+                None if self.pakai_json_buram && self.json_terpancar < self.tipe_buram.len() => {
+                    let no = self.json_terpancar;
+                    self.json_terpancar += 1;
+                    if let Err(e) = self.pancarkan_buram_json(no) { self.errors.push(e); }
+                }
+                None if self.pakai_tup_larik && self.tup_terpancar < self.tipe_buram.len() => {
+                    let no = self.tup_terpancar;
+                    self.tup_terpancar += 1;
+                    if let Err(e) = self.pancarkan_tup_larik(no) { self.errors.push(e); }
+                }
                 None if self.ada_keluarga_tertunda() => {
                     if let Err(e) = self.pancarkan_keluarga() { self.errors.push(e); }
                 }
                 None if self.ada_metode_dinamis_tertunda() => {
                     if let Err(e) = self.pancarkan_metode_dinamis() { self.errors.push(e); }
+                }
+                None if self.modul_terpancar < self.modul_dibawa.len() => self.pancarkan_modul_dibawa(),
+                None if self.evak_sel_terpancar < self.evak_sel.len() => {
+                    let no = self.evak_sel_terpancar;
+                    self.evak_sel_terpancar += 1;
+                    self.pancarkan_evak_sel(no);
+                }
+                None if self.pakai_evak_buram && self.evak_terpancar < self.tipe_buram.len() => {
+                    let no = self.evak_terpancar;
+                    self.evak_terpancar += 1;
+                    self.pancarkan_evak_buram(no);
+                }
+                None if self.evak_kotak_terpancar < self.evak_kotak.len() => {
+                    let no = self.evak_kotak_terpancar;
+                    self.evak_kotak_terpancar += 1;
+                    self.pancarkan_evak_kotak(no);
                 }
                 None if self.pakai_sama_buram && self.sama_terpancar < self.tipe_buram.len() => {
                     let no = self.sama_terpancar;
@@ -1068,10 +1501,12 @@ impl Codegen {
 
     pub(crate) fn kuras_mono(&mut self) {
         while let Some(job) = self.worklist.pop_front() {
+            let lama = std::mem::replace(&mut self.situs_lapis, job.situs);
             if let Err(e) = self.codegen_function(&job.base_name, &job.decl, &job.subst, &job.mangled, job.self_ty.clone(), job.arity) {
                 let e = self.di_berkas_unit(e);
                 self.errors.push(e);
             }
+            self.situs_lapis = lama;
             if self.errors.len() > 200 { break; } // don't runaway on a fundamentally broken program
         }
     }
@@ -1102,6 +1537,8 @@ impl Codegen {
                 out.push('\n');
             }
         }
+        if !self.debug_jenis.is_empty() { out.push_str(&super::debug_jenis::tabel(&self.types, &self.debug_jenis)); }
+        for (berkas, lo, hi) in &self.debug_blok { out.push_str(&super::debug::blok(*berkas, *lo, *hi)); }
         // `var` tingkat modul SESUDAH definisi tipe: `@gv.G = global %"V" …` butuh `%"V"` sudah dikenal.
         for b in &self.var_global_baris {
             out.push_str(b);
@@ -1117,27 +1554,53 @@ impl Codegen {
             out.push_str(d);
             out.push('\n');
         }
+        if self.alok_sebaris() {
+            if !self.declared_externs.contains("jrg_arena") { out.push_str("@jrg_arena = external global [4 x i64]\n"); }
+            out.push_str("@jrg_blok_malloc = external global i32\n");
+        }
         out.push('\n');
         let lapis = self.unit_lapis.map(|n| format!("m{}$", n));
+        let alok = self.alok_sebaris();
         for def in &self.fn_defs {
-            out.push_str(&super::situs::nolkan_panik_tanpa_situs(def, lapis.as_deref()));
+            let d = super::situs::nolkan_panik_tanpa_situs(def, lapis.as_deref());
+            out.push_str(&if alok { d.replace("call ptr @jrg_alloc(", "call ptr @jrg.alok(") } else { d.into_owned() });
             out.push('\n');
         }
-        if self.pakai_nama_fn {
+        if alok { out.push_str(super::codegen_arena::DEFINISI_ALOK); }
+        // `@jrg_typeof_buram` memanggil `@jrg_jenis_fn` untuk kotak berisi fungsi.
+        if self.pakai_nama_fn || self.pakai_buram && self.tipe_buram.iter().any(|t| matches!(t, JrgType::Fn(..))) {
             out.push_str(&self.definisi_nama_fn());
         }
         if self.pakai_buram {
             out.push_str(&self.definisi_buram());
         }
+        if self.pakai_evak_buram {
+            out.push_str(&self.definisi_evak_buram());
+        }
+        if self.modul_terpancar > 0 { out.push_str(&self.definisi_modul_dibawa()); }
+        else if self.pakai_modul { out.push_str("define internal void @jrgr.modul(i1 %masuk) nounwind {\n  ret void\n}\n"); }
         if self.pakai_sama_buram {
             out.push_str(&self.definisi_sama_buram());
+        }
+        if self.pakai_sama_buram || self.pakai_aritas_buram {
+            out.push_str(&self.definisi_aritas_buram());
         }
         if self.pakai_jemb_buram {
             out.push_str(&self.definisi_buram_jembatan());
         }
+        if self.pakai_json_buram {
+            out.push_str(&self.definisi_buram_json());
+        }
+        if self.pakai_tup_larik {
+            out.push_str(&self.definisi_tup_larik());
+        }
         out.push_str(&self.definisi_metode_dinamis());
         out.push_str(&self.definisi_keluarga());
         out.push_str(&super::situs::definisi(&self.situs));
+        out.push_str(&self.definisi_rekursi());
+        let jb = if self.options.bebas { super::terjemah::Jembatan::Mini } else if super::jembatan_ditautkan() {
+            super::terjemah::Jembatan::Pustaka } else { super::terjemah::Jembatan::Tidak };
+        out.push_str(&super::terjemah::definisi(&self.string_globals, &self.declared_externs, jb));
         if self.pakai_uji { out.push_str(&super::situs::definisi_baris(self.situs.len())); }
         out.push_str("!0 = !{!\"branch_weights\", i32 1, i32 2000}\n");
         out.push_str("!1 = !{!\"branch_weights\", i32 2000, i32 1}\n");

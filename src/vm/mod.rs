@@ -7,6 +7,7 @@ pub mod chunk;
 pub mod ffi_jembatan;
 pub mod ffi_asing;
 pub mod value;
+pub mod peta;
 pub mod channel;
 pub mod visibilitas;
 pub mod compiler;
@@ -20,10 +21,14 @@ pub mod vm;
 // impl inheren dipecah lintas modul dalam satu crate, dan itu yang
 // membuat `vm.rs` bisa tinggal jadi rangkanya saja.
 mod jalankan;
+#[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+pub(crate) use jalankan::{cocok_enum, cocok_enum_bagian, larik_milik_tunggal, sebar_lintas_keluarga};
 mod panggil;
 pub(crate) mod info_native;
 mod akses;
-mod hof;
+pub(crate) mod hof;
+mod op;
+mod opsi;
 pub(crate) mod bawaan;
 
 pub use compiler::{compile, CompileError};
@@ -93,6 +98,8 @@ fn jalankan_berkas(
     emit_bc: bool,
     profiling: bool,
 ) -> Result<(), VmError> {
+    // Thread ini yang menjalankan `main`: kebuntuan dilaporkan dari sini (`antrean::buntu`).
+    crate::antrean::buntu::aktifkan();
     let mut vm = Vm::new();
     if profiling { vm.enable_profiling(); }
     let (impor, file) = &Pemuat::new(emit_bc).muat_utama(&mut vm, file, &search_paths)?;
@@ -101,8 +108,10 @@ fn jalankan_berkas(
     let hasil = vm.run(chunk);
     // Goroutine ditunggu hanya kalau program utama berhasil, sama dengan
     // `Interpreter::run_file`: yang gagal langsung melapor dan berhenti.
-    if hasil.is_ok() { crate::vm::channel::join_all_goroutines(); }
-    hasil
+    match hasil {
+        Ok(()) => crate::vm::channel::join_all_goroutines().map_err(VmError::new),
+        e => e,
+    }
 }
 
 /// Jalankan berkas ini lewat VM dalam **mode uji**.
@@ -265,6 +274,7 @@ pub fn periksa_dengan_paths(file: &ParsedFile, search_paths: Vec<PathBuf>) -> Re
     pemuat.periksa_saja = true;
     // Jumlah argumen ikut dilaporkan walau modulnya gagal dimuat (cuma untuk berkas utama).
     let aritas_utama = || crate::parser::aritas_fungsi_pemakai(file).into_iter()
+        .chain(crate::parser::anggota_tak_ada(file))
         .map(|(pesan, span)| VmError::at(pesan, Some(span)));
     let (impor, salinan) = match pemuat.muat_utama(&mut vm, file, &search_paths) {
         Ok(h) => h,
@@ -277,6 +287,7 @@ pub fn periksa_dengan_paths(file: &ParsedFile, search_paths: Vec<PathBuf>) -> Re
     pemuat.unit_periksa.push(utama);
     let mut galat = nama_tak_dideklarasikan(&vm, &pemuat.unit_periksa);
     galat.extend(pemuat.aritas.drain(..).map(|(pesan, span)| VmError::at(pesan, Some(span))));
+    galat.extend(crate::parser::anggota_tak_ada(file).into_iter().map(|(pesan, span)| VmError::at(pesan, Some(span))));
     if galat.is_empty() { Ok(()) } else { Err(galat) }
 }
 

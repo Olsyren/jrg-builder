@@ -40,7 +40,7 @@ Argumen keempat `Canvas::new` memilih tempat tampilnya:
 | Mode | Hasil |
 |---|---|
 | `"polos"` (bawaan) | tanpa jendela; gambar disimpan ke berkas |
-| `"tab"` | jendela desktop (butuh build `--features canvas`) |
+| `"tab"` | jendela desktop |
 | `"web"` | tampil di peramban lewat server lokal |
 | `"png"` | tiap bingkai ditulis jadi berkas PNG |
 

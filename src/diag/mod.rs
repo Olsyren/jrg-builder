@@ -21,9 +21,9 @@ impl Severity {
     fn label(self) -> &'static str {
         match self {
             Severity::Error => "error",
-            Severity::Warning => "peringatan",
-            Severity::Note => "catatan",
-            Severity::Help => "bantuan",
+            Severity::Warning => crate::terjemah::pilih("peringatan", "warning"),
+            Severity::Note => crate::terjemah::pilih("catatan", "note"),
+            Severity::Help => crate::terjemah::pilih("bantuan", "help"),
         }
     }
 }
@@ -47,6 +47,21 @@ pub fn register_module_source(name: String, src: String) -> u32 {
     let id = daftar.len() as u32 + 1;
     daftar.push(SourceFile { id, name, src });
     id
+}
+
+/// Berkas utama (id 0), dipasang `pipa::lex_dilaporkan`: `lokasi` membutuhkannya saat program berjalan.
+static BERKAS_UTAMA: std::sync::Mutex<Option<SourceFile>> = std::sync::Mutex::new(None);
+
+pub fn daftarkan_utama(sf: &SourceFile) {
+    if sf.id == 0 { *BERKAS_UTAMA.lock().unwrap_or_else(|p| p.into_inner()) = Some(sf.clone()); }
+}
+
+/// `(berkas, baris, kolom)` sebuah `Span` saat program berjalan (`tangkap`), kalau sumbernya diketahui.
+pub fn lokasi(span: Span) -> Option<(String, usize, usize)> {
+    let sf = if span.file_id == 0 { BERKAS_UTAMA.lock().unwrap_or_else(|p| p.into_inner()).clone()? }
+             else { sumber_modul(span.file_id)? };
+    let peta = SourceMap::with_file(sf);
+    peta.locate(span).map(|l| (l.file_name.to_string(), l.line_no, l.col))
 }
 
 /// Salinan sumber modul ber-`id`, kalau pernah didaftarkan.
@@ -94,6 +109,10 @@ impl SourceMap {
     pub fn baris(&self, span: Span) -> Option<usize> {
         self.locate(span).map(|l| l.line_no)
     }
+
+    pub fn baris_kolom(&self, span: Span) -> Option<(usize, usize)> { self.locate(span).map(|l| (l.line_no, l.col)) }
+
+    pub fn nama_berkas(&self, id: u32) -> Option<&str> { self.file(id).map(|f| f.name.as_str()) }
 
     /// Baris (1-based), kolom (1-based, dihitung per karakter bukan per
     /// byte supaya sumber ber-Unicode tetap menunjuk ke tempat yang benar),
@@ -189,12 +208,12 @@ impl Nada {
     /// Nama yang dipakai di CLI dan variabel lingkungan.
     pub fn dari_nama(s: &str) -> Option<Nada> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "sopan"  => Some(Nada::Sopan),
-            "galak"  => Some(Nada::Galak),
-            "judes"  => Some(Nada::Judes),
-            "hangat" => Some(Nada::Hangat),
-            "cool"   => Some(Nada::Cool),
-            "lawak"  => Some(Nada::Lawak),
+            "sopan"  | "polite" => Some(Nada::Sopan),
+            "galak"  | "fierce" => Some(Nada::Galak),
+            "judes"  | "sassy"  => Some(Nada::Judes),
+            "hangat" | "warm"   => Some(Nada::Hangat),
+            "cool"              => Some(Nada::Cool),
+            "lawak"  | "funny"  => Some(Nada::Lawak),
             _ => None,
         }
     }
@@ -207,6 +226,13 @@ impl Nada {
     /// Semua nama yang sah — dipakai pesan error CLI supaya daftarnya
     /// punya satu sumber, bukan disalin ke tiap tempat yang menyebutnya.
     pub const SEMUA: [&'static str; 6] = ["sopan", "galak", "judes", "hangat", "cool", "lawak"];
+    /// Nama Inggris tiap nada, sejajar dengan `SEMUA` (`cool` sama di dua bahasa).
+    pub const SEMUA_EN: [&'static str; 6] = ["polite", "fierce", "sassy", "warm", "cool", "funny"];
+    /// Daftar untuk pesan "nada tidak ada": nama Indonesia/Inggris berpasangan.
+    pub fn daftar() -> String {
+        Self::SEMUA.iter().zip(Self::SEMUA_EN).map(|(i, e)| if *i == e { i.to_string() } else { format!("{}/{}", i, e) })
+            .collect::<Vec<_>>().join(", ")
+    }
 }
 
 /// Nada bawaan JRG, dan ini keputusan desain — bukan setelan yang kebetulan
@@ -255,6 +281,7 @@ pub fn nada() -> Nada {
 // Sisanya dipecah ke empat berkas; `pub use` menjaga jalur `diag::X`
 // tetap persis seperti sebelum dipecah.
 mod nada;
+mod nada_en;
 mod render;
 mod kode;
 pub use kode::codes;

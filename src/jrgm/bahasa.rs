@@ -299,7 +299,8 @@ impl Isian {
 /// Jalur relatif diawali `-` (`-Wl,-plugin=x.c` di proyek asing) diberi `./`: tanpa itu kompilator membacanya
 /// sebagai OPSI, dan membangun proyek orang lain berarti menjalankan kodenya.
 fn jalur_bukan_opsi(s: &str) -> String {
-    if s.starts_with('-') { format!("./{}", s) } else { s.to_string() }
+    // `@berkas` dibaca cc/clang/javac/rustc sebagai berkas berisi opsi (AGI-20261119-21).
+    if s.starts_with('-') || s.starts_with('@') { format!("./{}", s) } else { s.to_string() }
 }
 
 fn env_tugas(t: &str) -> bool {
@@ -335,6 +336,7 @@ fn kumpul(dir: &Path, ekstensi: &[&str], keluar: &mut Vec<PathBuf>) {
         let p = e.path();
         let nama = e.file_name().to_string_lossy().to_string();
         if p.is_dir() {
+            if !super::dependensi::direktori_asli(&p) { continue; }
             if nama.starts_with('.') || ["target", "node_modules", "vendor", "__pycache__"].contains(&nama.as_str()) { continue; }
             kumpul(&p, ekstensi, keluar);
         } else if p.extension().and_then(|x| x.to_str()).map_or(false, |x| ekstensi.contains(&x)) {
@@ -435,14 +437,18 @@ fn wajib(langkah: &[String], m: &Manifest, apa: &str, kunci: &str) -> Result<(),
 }
 
 /// Paket node yang belum terpasang dipasang dulu (`npm install`), seperti `[python] packages`.
-fn siapkan_dependensi(m: &Manifest, r: &Resep, akar: &Path) -> Result<(), String> {
+/// `pasang` = false (`jrgm build`/`check`): tidak memasang apa pun — memasang paket menjalankan skrip pasangnya.
+fn siapkan_dependensi(m: &Manifest, r: &Resep, akar: &Path, pasang: bool) -> Result<(), String> {
     if r.nama == "python" && !m.python_packages.is_empty() {
-        super::python::ensure_python_packages(&m.python_packages, false)?;
+        super::python::pasang_python(&m.python_packages, false, pasang)?;
     }
     if r.nama == "javascript" && !akar.join("node_modules").exists() {
         let ada = std::fs::read_to_string(akar.join("package.json"))
             .map_or(false, |s| s.contains("\"dependencies\"") || s.contains("\"devDependencies\""));
-        if ada {
+        if ada && !pasang {
+            crate::ecetak_t!("[jrgm] `node_modules` belum ada — build tidak memasang paket; `jrgm run`/`jrgm test` \
+                atau `npm install` yang memasangnya");
+        } else if ada {
             let isi = Isian::proyek(m, r, akar);
             jalan_diam(&isi, r.nama, "npm install", "memasang paket node (npm install)")?;
         }
@@ -462,14 +468,14 @@ pub(crate) fn bangun(m: &Manifest, r: &Resep, akar: &Path) -> Result<(), String>
     let l = langkah(m, "bangun", r.bangun);
     wajib(&l, m, "bangun", "bangun")?;
     siapkan_target(akar)?;
-    siapkan_dependensi(m, r, akar)?;
+    siapkan_dependensi(m, r, akar, false)?;
     let isi = Isian::proyek(m, r, akar);
     if l.iter().any(|t| t.contains("{sumber}") || t.contains("{tiap}")) && isi.sumber.is_empty() {
         return Err(format!("jrgm: tidak ada berkas .{} di {}", r.ekstensi.join("/."),
             if akar.join("src").is_dir() { "src/" } else { "akar proyek" }));
     }
     for t in &l { jalan_diam(&isi, r.nama, t, &format!("membangun {} ({})", m.name, r.nama))?; }
-    eprintln!("[jrgm] build {} selesai ({}, {} berkas sumber)", m.name, r.nama, isi.sumber.len());
+    crate::ecetak_t!("[jrgm] build {} selesai ({}, {} berkas sumber)", m.name, r.nama, isi.sumber.len());
     Ok(())
 }
 
@@ -484,7 +490,7 @@ pub(crate) fn jalan(m: &Manifest, r: &Resep, akar: &Path, args: &[String]) -> Re
         let isi = Isian::proyek(m, r, akar);
         for t in &b { jalan_diam(&isi, r.nama, t, &format!("membangun {} ({})", m.name, r.nama))?; }
     } else {
-        siapkan_dependensi(m, r, akar)?;
+        siapkan_dependensi(m, r, akar, true)?;
     }
     let isi = Isian::proyek(m, r, akar);
     let (akhir, awal) = l.split_last().unwrap();
@@ -497,7 +503,7 @@ pub(crate) fn uji(m: &Manifest, r: &Resep, akar: &Path, saring: Option<&str>) ->
     let l = langkah(m, "uji", r.uji);
     wajib(&l, m, "uji", "uji")?;
     siapkan_target(akar)?;
-    siapkan_dependensi(m, r, akar)?;
+    siapkan_dependensi(m, r, akar, true)?;
     let mut isi = Isian::proyek(m, r, akar);
     if !l.iter().any(|t| t.contains("{uji")) {
         if saring.is_some() { return Err(format!("jrgm: --filter belum ada untuk uji {} (perkakasnya sendiri yang menyaring)", r.nama)); }
@@ -520,13 +526,13 @@ pub(crate) fn uji(m: &Manifest, r: &Resep, akar: &Path, saring: Option<&str>) ->
         let mut ok = true;
         let (akhir, awal) = l.split_last().unwrap();
         for t in awal {
-            if let Err(e) = jalan_diam(&isi, r.nama, t, &format!("mengompilasi {}", f)) { eprintln!("{}", e); ok = false; break; }
+            if let Err(e) = jalan_diam(&isi, r.nama, t, &format!("mengompilasi {}", f)) { crate::ecetak_t!("{}", e); ok = false; break; }
         }
         if ok { ok = jalan_terbuka(&isi, r.nama, akhir, &[])? == 0; }
-        eprintln!("uji {} ... {}", f, if ok { "ok" } else { "GAGAL" });
+        crate::ecetak_t!("uji {} ... {}", f, if ok { "ok" } else { "GAGAL" });
         if ok { lulus += 1 } else { gagal.push(f.clone()) }
     }
-    eprintln!("\n[jrgm] {} lulus, {} gagal", lulus, gagal.len());
+    crate::ecetak_t!("\n[jrgm] {} lulus, {} gagal", lulus, gagal.len());
     if gagal.is_empty() { Ok(()) } else { Err(format!("uji yang gagal: {}", gagal.join(", "))) }
 }
 
@@ -536,7 +542,7 @@ pub(crate) fn rapikan(m: &Manifest, r: &Resep, akar: &Path, cek: bool) -> Result
     wajib(&l, m, "rapikan", "rapikan")?;
     let isi = Isian::proyek(m, r, akar);
     for t in &l { jalan_diam(&isi, r.nama, t, &format!("merapikan {}", m.name))?; }
-    eprintln!("[jrgm] {} berkas {} dirapikan", isi.sumber.len(), r.nama);
+    crate::ecetak_t!("[jrgm] {} berkas {} dirapikan", isi.sumber.len(), r.nama);
     Ok(())
 }
 
@@ -567,7 +573,7 @@ pub(crate) fn lint(m: &Manifest, r: &Resep, akar: &Path) -> Result<(), String> {
         let k = jalan_terbuka(&isi, r.nama, t, &[])?;
         if k != 0 { return Err(format!("jrgm: lint {} menemukan masalah (kode keluar {})", m.name, k)); }
     }
-    eprintln!("[jrgm] lint {} bersih ({}, {} berkas sumber)", m.name, r.nama, isi.sumber.len());
+    crate::ecetak_t!("[jrgm] lint {} bersih ({}, {} berkas sumber)", m.name, r.nama, isi.sumber.len());
     Ok(())
 }
 
@@ -581,8 +587,7 @@ pub(crate) fn resep_berkas(f: &Path) -> Option<&'static Resep> {
 pub(crate) fn exec(f: &Path, r: &Resep, args: &[String]) -> Result<i32, String> {
     let akar = std::env::current_dir().map_err(|e| format!("jrgm: {}", crate::host::galat_io(&e)))?;
     if !f.is_file() { return Err(format!("jrgm: berkas `{}` tidak ada", f.display())); }
-    let tmp = std::env::temp_dir().join(format!("jrgm-exec-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp).map_err(|e| format!("jrgm: {}", crate::host::galat_io(&e)))?;
+    let tmp = crate::host::dir_sementara("jrgm-exec").map_err(|e| format!("jrgm: {}", crate::host::galat_io(&e)))?;
     let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
     let isi = Isian { akar, nama: stem.clone(), entri: f.to_string_lossy().to_string(),
         keluaran: tmp.join(&stem).to_string_lossy().to_string(), sumber: vec![f.to_string_lossy().to_string()], uji: None };
@@ -628,17 +633,17 @@ pub(crate) fn awasi(m: &Manifest, r: &Resep, akar: &Path, args: &[String], bersi
             anak = Some(command(akar, &env, &argv).spawn().map_err(|e| format!("jrgm: {}", crate::host::galat_io(&e)))?);
             Ok(())
         })();
-        if let Err(e) = siap { eprintln!("{}", e); }
-        eprintln!("[jrgm] mengawasi {} berkas — simpan untuk menjalankan ulang, Ctrl-C untuk berhenti", tadi.len());
+        if let Err(e) = siap { crate::ecetak_t!("{}", e); }
+        crate::ecetak_t!("[jrgm] mengawasi {} berkas — simpan untuk menjalankan ulang, Ctrl-C untuk berhenti", tadi.len());
         loop {
             std::thread::sleep(Duration::from_millis(300));
             if let Some(a) = anak.as_mut() {
-                if let Ok(Some(st)) = a.try_wait() { eprintln!("[jrgm] program selesai ({})", status_teks(&st)); anak = None; }
+                if let Ok(Some(st)) = a.try_wait() { crate::ecetak_t!("[jrgm] program selesai ({})", status_teks(&st)); anak = None; }
             }
             if cap_waktu(akar, r) != tadi { break; }
         }
         if let Some(mut a) = anak { let _ = a.kill(); let _ = a.wait(); }
-        eprintln!("[jrgm] berkas berubah, menjalankan ulang");
+        crate::ecetak_t!("[jrgm] berkas berubah, menjalankan ulang");
     }
 }
 
@@ -648,11 +653,12 @@ pub(crate) fn rangka(nama: &str, r: &Resep) -> Result<(), String> {
         return Err("`jrgm new --bahasa lain` tidak punya rangka; buat proyeknya dengan bahasa yang ada \
                     lalu ganti langkahnya di [perintah]".into());
     }
+    super::rangka::periksa_nama_baru(nama)?;
     let akar = PathBuf::from(nama);
-    if akar.exists() { return Err(format!("jrgm: `{}` sudah ada", nama)); }
     let tulis = |p: &str, isi: &str| -> Result<(), String> {
         let f = akar.join(p);
         if let Some(d) = f.parent() { std::fs::create_dir_all(d).map_err(|e| format!("jrgm: {}", crate::host::galat_io(&e)))?; }
+        let isi = if crate::terjemah::aktif() == crate::terjemah::Bahasa::En { super::rangka_en::teks_lain(isi) } else { isi.to_string() };
         std::fs::write(&f, isi.replace("{nama}", nama)).map_err(|e| format!("jrgm: tidak bisa menulis {}: {}", p, crate::host::galat_io(&e)))
     };
     for (p, isi) in r.rangka { tulis(p, isi)?; }
@@ -674,7 +680,7 @@ pub(crate) fn rangka(nama: &str, r: &Resep) -> Result<(), String> {
         _ => "/target\n",
     };
     tulis(".gitignore", abaikan)?;
-    eprintln!("Created `{}` ({}) package — jalankan: cd {} && jrgm run", nama, r.nama, nama);
+    crate::ecetak_t!("Created `{}` ({}) package — jalankan: cd {} && jrgm run", nama, r.nama, nama);
     Ok(())
 }
 

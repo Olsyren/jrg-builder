@@ -56,6 +56,18 @@ impl Interpreter {
         None
     }
 
+    #[cold]
+    pub(crate) fn literal_argumen_metode(&self, obj: &Value, method: &str, args: &[crate::parser::Expr], av: &mut [Value]) {
+        let milik = match obj {
+            Value::Struct { name, .. } => self.resolusi_metode(name, method),
+            Value::Enum { type_name, .. } => self.resolusi_metode(type_name, method),
+            _ => None,
+        };
+        if let Some(b) = milik.as_ref().and_then(|f| f.bentuk_f32.as_deref()) {
+            crate::interpreter::konversi::literal_argumen_geser(b, 1, args, av);
+        }
+    }
+
     pub(crate) fn eval_method(&mut self, obj: Value, method: &str, args: Vec<Value>) -> EvalResult {
         // Step 1: user-defined instance methods from impl blocks.
         // INHERITANCE: kalau tipenya sendiri tidak punya method ini, `resolusi_metode`
@@ -94,7 +106,7 @@ impl Interpreter {
         if let Some((n, _)) = crate::interpreter::bentuk_hof_method(method) {
             let punya = match &obj {
                 Value::Array(_) => !matches!(method, "map_err" | "and_then"),
-                Value::Enum { variant, .. } => match method {
+                Value::Enum { variant, type_name, .. } if matches!(type_name.as_str(), "Option" | "Result") => match method {
                     "map" | "and_then" => matches!(variant.as_str(), "Some" | "None" | "Ok" | "Err"),
                     "map_err" => matches!(variant.as_str(), "Ok" | "Err"),
                     _ => false,
@@ -162,6 +174,17 @@ impl Interpreter {
             }
         }
 
+        // Vektor SIMD (P3b): `v.m(..)` = `simd::m(v, ..)`, satu definisi di stdlib VM.
+        if matches!(obj, Value::Vektor(_))
+            && (crate::simd::METODE.contains(&method) || crate::simd::METODE_P3C.contains(&method)
+                || crate::simd::METODE_LARIK.contains(&method)) {
+            let mut semua = Vec::with_capacity(args.len() + 1);
+            semua.push(obj);
+            semua.extend(args);
+            let nama = format!("simd::{}", method);
+            if let Some(r) = crate::interpreter::builtin::dispatch::simd_asli(&nama, &mut semua) { return r; }
+            return crate::interpreter::builtin::jembatan_stdlib::panggil(&nama, &semua);
+        }
         // Pegangan `Atomic`/`Mutex`: method-nya `atomic::nama`/`mutex::nama` dengan penerima di depan.
         if let Value::Sinkron(p) = &obj {
             if let Some(ns) = p.ns_metode().filter(|ns| crate::sinkron::metode_ada(ns, method)) {
@@ -188,6 +211,14 @@ impl Interpreter {
             if let Some(r) = Self::metode_str(s, method, &args) { return r; }
         }
 
+        // Enum milik program yang variannya kebetulan bernama `Ok`/`Some`/…: method `Option`/`Result` bukan miliknya,
+        // seperti di `--vm` (AGI-20261120-09) — dulu `Status::Ok.map(f)` mengubahnya jadi `Status::Ok(())`.
+        if let Value::Enum { type_name, .. } = &obj {
+            if !matches!(type_name.as_str(), "Option" | "Result") && matches!(method, "and_then" | "err" | "expect"
+                | "is_err" | "is_none" | "is_ok" | "is_some" | "map" | "map_err" | "ok" | "unwrap" | "unwrap_err" | "unwrap_or") {
+                return runtime_err!("{}", crate::interpreter::pesan_method_tak_ada(&obj.type_name(), method, "", None));
+            }
+        }
         match (&obj, method) {
             // String built-in methods: satu definisi, di `metode_str`,
             // karena VM memanggil yang sama.
@@ -259,6 +290,7 @@ impl Interpreter {
             (Value::Array(a), "sort") =>
                 Ok(Value::Array(Self::sort_checked(a.to_vec(), false, "arr::sort")?.into())),
             (Value::Array(a), "unique") => {
+                if let Some(r) = Self::himpunan(a.iter(), None) { return Ok(r); }
                 let mut seen: Vec<Value> = Vec::new();
                 for v in a {
                     if !self.ada_eq(seen.iter(), v)? { seen.push(v.clone()); }
@@ -295,7 +327,7 @@ impl Interpreter {
                 if args.is_empty() {
                     return runtime_err!("{}", crate::interpreter::pesan_metode_argumen("arr", "take", args.len()));
                 }
-                let n = args.first().map(|v| cacah_untuk("arr::take", v)).transpose()?.unwrap_or(0);
+                let n = args.first().map(|v| crate::interpreter::eval_expr::jumlah_untuk("arr::take", "jumlah", v)).transpose()?.unwrap_or(0);
                 Ok(Value::Array(a.iter().take(n).cloned().collect()))
             }
             // Nama yang DITULIS diteruskan: kalimat galatnya menyebutnya.
@@ -305,7 +337,7 @@ impl Interpreter {
                 if args.is_empty() {
                     return runtime_err!("{}", crate::interpreter::pesan_metode_argumen("arr", "chunks", args.len()));
                 }
-                let size = args.first().map(|v| cacah_untuk("arr::chunks", v)).transpose()?.unwrap_or(1);
+                let size = args.first().map(|v| crate::interpreter::eval_expr::jumlah_untuk("arr::chunks", "ukuran", v)).transpose()?.unwrap_or(1);
                 // Dulu `size` 0 diam-diam dijepit jadi 1 (`.max(1)`), jadi
                 // `arr.chunks(0)` — hampir pasti salah ketik atau salah
                 // hitung — jalan terus seolah-olah `arr.chunks(1)` diminta.
@@ -318,7 +350,7 @@ impl Interpreter {
                 if args.is_empty() {
                     return runtime_err!("{}", crate::interpreter::pesan_metode_argumen("arr", "windows", args.len()));
                 }
-                let size = args.first().map(|v| cacah_untuk("arr::windows", v)).transpose()?.unwrap_or(1);
+                let size = args.first().map(|v| crate::interpreter::eval_expr::jumlah_untuk("arr::windows", "ukuran", v)).transpose()?.unwrap_or(1);
                 if size == 0 {
                     return runtime_err!("{}", crate::interpreter::pesan_ukuran_tak_masuk_akal("arr::windows", "ukuran", 0));
                 }
@@ -521,6 +553,7 @@ impl Interpreter {
                     None => return runtime_err!("{}", crate::interpreter::pesan_metode_argumen(
                         "arr", "union", 0)),
                 };
+                if let Some(r) = Self::himpunan(a.iter().chain(other.iter()), None) { return Ok(r); }
                 let mut r: Vec<Value> = Vec::new();
                 for v in a.iter().chain(other.iter()) {
                     if !self.ada_eq(r.iter(), v)? { r.push(v.clone()); }
@@ -535,6 +568,7 @@ impl Interpreter {
                     None => return runtime_err!("{}", crate::interpreter::pesan_metode_argumen(
                         "arr", "intersect", 0)),
                 };
+                if let Some(r) = Self::himpunan(a.iter(), Some((&other[..], true))) { return Ok(r); }
                 let mut r: Vec<Value> = Vec::new();
                 for v in a.iter() {
                     if self.ada_eq(other.iter(), v)? && !self.ada_eq(r.iter(), v)? { r.push(v.clone()); }
@@ -549,6 +583,7 @@ impl Interpreter {
                     None => return runtime_err!("{}", crate::interpreter::pesan_metode_argumen(
                         "arr", "difference", 0)),
                 };
+                if let Some(r) = Self::himpunan(a.iter(), Some((&other[..], false))) { return Ok(r); }
                 let mut r: Vec<Value> = Vec::new();
                 for v in a.iter() {
                     if !self.ada_eq(other.iter(), v)? && !self.ada_eq(r.iter(), v)? { r.push(v.clone()); }
@@ -850,7 +885,10 @@ impl Interpreter {
                     )
                 } else { unreachable!() }
             }
-            // Method not found
+            // Method not found — kecuali `Option`/`Result` yang method-nya ditulis di prelude JRG.
+            _ if crate::opsi::nama_fungsi(match &obj { Value::Enum { type_name, .. } => type_name, _ => "" }, method).is_some() => {
+                self.coba_opsi(&obj, method, &args).expect("nama prelude sudah diperiksa")
+            }
             _ => {
                 // Namespace tempat method penerima ini dicari, kalau ada.
                 // Dipakai untuk MENURUNKAN daftar calon saran nama dari
@@ -910,6 +948,7 @@ impl Interpreter {
                 if let Value::Enum { type_name, .. } = &obj {
                     calon.extend(crate::interpreter::calon_method_enum(type_name)
                         .iter().map(|s| s.to_string()));
+                    calon.extend(crate::opsi::method_milik(type_name));
                     if let Some(m) = self.methods.instance.get(type_name) {
                         calon.extend(m.keys().cloned());
                     }

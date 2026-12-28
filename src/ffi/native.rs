@@ -149,6 +149,20 @@ pub fn resolve_symbol(handle: usize, name: &str) -> Result<usize, String> {
     sys::symbol(handle, name)
 }
 
+/// Nama pustaka sistem yang dicoba, urut. Di Android folder pustaka Termux lebih dulu: biner rilis (NDK) tidak ber-RUNPATH
+/// ke sana, dan `libssl.so` yang ketemu tanpanya BoringSSL milik sistem (#1613).
+pub fn calon_pustaka(nama: &[&str]) -> Vec<String> {
+    let termux = cfg!(target_os = "android").then(|| std::env::var_os("PREFIX").map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute()).unwrap_or_else(|| "/data/data/com.termux/files/usr".into()).join("lib"));
+    calon_di(termux.as_deref(), nama)
+}
+
+fn calon_di(dir: Option<&std::path::Path>, nama: &[&str]) -> Vec<String> {
+    let berjalur = dir.iter().flat_map(|d| nama.iter().map(|n| d.join(n))).filter(|p| p.is_file())
+        .filter_map(|p| p.to_str().map(String::from));
+    berjalur.chain(nama.iter().map(|n| n.to_string())).collect()
+}
+
 pub fn load_library(path: Option<&str>) -> Result<usize, String> {
     let key = path.map(|p| p.to_string());
     let mut cache = library_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -574,26 +588,27 @@ fn marshal_arg(
         FfiType::Bool => match val {
             Value::Bool(b) => Ok(CArg::I(*b as i64)),
             Value::Int(n)  => Ok(CArg::I((*n != 0) as i64)),
-            other => Err(format!("butuh bool, dapat `{}`", other.type_name())),
+            other => Err(format!("butuh bool, dapat `{}`", crate::ruang_tipe::bersih(&other.type_name()))),
         },
         FfiType::Int { .. } => match val {
             Value::Int(n)  => Ok(CArg::I(*n as i64)),
             Value::Bool(b) => Ok(CArg::I(*b as i64)),
             Value::Rune(c) => Ok(CArg::I(*c as i64)),
-            other => Err(format!("butuh bilangan bulat, dapat `{}`", other.type_name())),
+            other => Err(format!("butuh bilangan bulat, dapat `{}`", crate::ruang_tipe::bersih(&other.type_name()))),
         },
         // f32 dan f64 sama-sama disimpan sebagai CArg::F(f64) di sini — nilai belum
         // di-narrow ke presisi f32 pada tahap ini.
         FfiType::F32 | FfiType::F64 => match val {
             Value::Float(f) => Ok(CArg::F(*f)),
+            Value::F32(f) => Ok(CArg::F(*f as f64)),
             Value::Int(n)   => Ok(CArg::F(*n as f64)),
-            other => Err(format!("butuh float, dapat `{}`", other.type_name())),
+            other => Err(format!("butuh float, dapat `{}`", crate::ruang_tipe::bersih(&other.type_name()))),
         },
         FfiType::Ptr => match val {
             Value::Ptr(addr) => Ok(CArg::I(*addr as i64)),
             Value::Nil       => Ok(CArg::I(0)),
             Value::Int(n)    => Ok(CArg::I(*n as i64)),
-            other => Err(format!("butuh pointer (`ptr::` atau nil), dapat `{}`", other.type_name())),
+            other => Err(format!("butuh pointer (`ptr::` atau nil), dapat `{}`", crate::ruang_tipe::bersih(&other.type_name()))),
         },
         FfiType::CStr => match val {
             Value::Str(s) => {
@@ -606,7 +621,7 @@ fn marshal_arg(
                 Ok(CArg::I(ptr))
             }
             Value::Nil => Ok(CArg::I(0)),
-            other => Err(format!("butuh string, dapat `{}`", other.type_name())),
+            other => Err(format!("butuh string, dapat `{}`", crate::ruang_tipe::bersih(&other.type_name()))),
         },
         FfiType::Arr { bits, signed, float } => match val {
             Value::Array(isi) => {
@@ -634,7 +649,7 @@ fn marshal_arg(
                 Ok(CArg::I(ptr))
             }
             Value::Nil => Ok(CArg::I(0)),
-            other => Err(format!("butuh array, dapat `{}`", other.type_name())),
+            other => Err(format!("butuh array, dapat `{}`", crate::ruang_tipe::bersih(&other.type_name()))),
         },
         FfiType::Unit => Err("unit/void tidak valid sebagai tipe parameter".to_string()),
     }
@@ -646,8 +661,9 @@ fn elemen_ke_byte(v: &Value, bits: u8, signed: bool, float: bool) -> Result<[u8;
     if float {
         let f = match v {
             Value::Float(f) => *f,
+            Value::F32(f) => *f as f64,
             Value::Int(n) => *n as f64,
-            other => return Err(format!("butuh angka, dapat `{}`", other.type_name())),
+            other => return Err(format!("butuh angka, dapat `{}`", crate::ruang_tipe::bersih(&other.type_name()))),
         };
         return Ok(if bits == 32 {
             let mut b = [0u8; 8];
@@ -661,7 +677,7 @@ fn elemen_ke_byte(v: &Value, bits: u8, signed: bool, float: bool) -> Result<[u8;
         Value::Int(n) => *n,
         Value::Bool(b) => *b as i128,
         Value::Rune(c) => *c as i128,
-        other => return Err(format!("butuh bilangan bulat, dapat `{}`", other.type_name())),
+        other => return Err(format!("butuh bilangan bulat, dapat `{}`", crate::ruang_tipe::bersih(&other.type_name()))),
     };
     let (min, maks): (i128, i128) = if signed {
         (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
@@ -740,6 +756,11 @@ fn raw_to_value(raw: CRawRet, kind: FfiType) -> Value {
         },
         // f32 dan f64 kembali sebagai Value::Float yang sama (Value hanya punya satu
         // varian float, f64) — widening f32 -> f64 di dispatch_call sebelum sampai …
+        // Kembalian beranotasi `f32` adalah titik N4: `f32` sungguhan (sakelar rencana pecahan), selain itu `float`.
+        FfiType::F32 if crate::interpreter::konversi::f32_sungguhan() => match raw {
+            CRawRet::F(f) => Value::F32(f as f32),
+            _ => Value::Unit,
+        },
         FfiType::F32 | FfiType::F64 => match raw {
             CRawRet::F(f) => Value::Float(f),
             _ => Value::Unit,
@@ -1273,5 +1294,21 @@ pub fn call_extern_fn(info: &ExternFnInfo, args: Vec<Value>) -> EvalResult {
     match raw {
         Ok(r)  => Ok(ok_value(raw_to_value(r, info.ret_kind))),
         Err(e) => Ok(err_value(format!("extern fn `{}` gagal dipanggil: {}", info.name, e))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calon_di;
+
+    /// #1613: yang benar-benar ada di folder Termux dicoba lebih dulu, lalu semua nama polos seperti biasa.
+    #[test]
+    fn calon_pustaka_mendahulukan_folder_yang_ada() {
+        let d = crate::host::dir_sementara("jrg-uji-calon").unwrap();
+        std::fs::write(d.join("libssl.so"), "").unwrap();
+        let nama = ["libssl.so.3", "libssl.so"];
+        assert_eq!(calon_di(Some(&d), &nama), [d.join("libssl.so").to_str().unwrap(), "libssl.so.3", "libssl.so"]);
+        assert_eq!(calon_di(None, &nama), nama);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

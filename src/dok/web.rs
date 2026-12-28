@@ -2,7 +2,7 @@
 
 use crate::interpreter::{err_value, ok_value, Value};
 
-use super::crypto::{acak_aman, hmac_sha256};
+use super::crypto::acak_aman;
 
 // ─────────────────────────────────────────────────────────────────────────
 // Pembantu
@@ -28,6 +28,19 @@ fn render_arg(v: Option<&Value>, nama: &str) -> Result<String, String> {
     }
 }
 
+/// Field yang boleh dibaca template: field privat struct dan isi pegangan pustaka tidak terlihat dari pustaka,
+/// aturan yang sama dengan `json::`/`dok::json_*` (AGI-20261119-40).
+fn ladang_template<'a>(v: &'a Value, nama: &str) -> Option<&'a Value> {
+    if let Value::Struct { name, .. } = v {
+        if name != "dict" {
+            if crate::interpreter::galat_index::HANDLE_PUSTAKA.contains(&name.as_str())
+                && crate::vm::visibilitas::field_dideklarasikan(name).is_none() { return None; }
+            if crate::vm::visibilitas::periksa(name, nama, None).is_err() { return None; }
+        }
+    }
+    ladang(v, nama)
+}
+
 fn ladang<'a>(v: &'a Value, nama: &str) -> Option<&'a Value> {
     match v {
         Value::Struct { fields, .. } => fields.get(nama),
@@ -35,13 +48,6 @@ fn ladang<'a>(v: &'a Value, nama: &str) -> Option<&'a Value> {
     }
 }
 
-/// Base64 varian URL tanpa padding — aman ditaruh di dalam cookie, yang
-/// melarang `=` tanpa tanda kutip dan memperlakukan `/` sebagai pemisah path.
-fn b64url(b: &[u8]) -> String { super::crypto::base64url_encode_bytes(b) }
-
-fn b64url_balik(s: &str) -> Result<Vec<u8>, String> { super::crypto::base64url_decode_str(s) }
-
-use super::crypto::sama_waktu_tetap;
 
 // ─────────────────────────────────────────────────────────────────────────
 // Cookie
@@ -196,208 +202,56 @@ fn tambah_header(resp: Value, nama: &str, nilai: &str, fungsi: &str) -> Result<V
 // Sesi bertanda tangan
 // ─────────────────────────────────────────────────────────────────────────
 
-/// `dok::session_encode(data, rahasia)` → string `payload.tandatangan`.
+/// Jam dan sumber acak `jrgc` untuk inti bersama `web_inti`.
+struct HostJrgc;
+
+impl crate::web_inti::Lingkungan for HostJrgc {
+    fn detik(&self) -> Option<i128> { crate::host::sejak_epoch().map(|d| d.as_secs() as i128) }
+    fn acak(&self, n: usize, siapa: &str) -> Result<Vec<u8>, String> { acak_aman(n, siapa) }
+}
+
+/// Builtin milik `web_inti` atas `Value`; `None` kalau bentuk nilainya butuh penyandi/penampil `jrgc`.
+pub(crate) fn lewat_web(nama: &str, args: &[Value]) -> Option<Result<Value, String>> {
+    let a: Vec<crate::nilai_k::NilaiK> = args.iter().map(super::numeric::ke_nilai).collect();
+    crate::web_inti::panggil(nama, &a, &HostJrgc).map(|r| r.map(super::numeric::dari_keluar))
+}
+
+fn pasti(nama: &str, args: &[Value]) -> Result<Value, String> {
+    lewat_web(nama, args).expect("bentuk apa pun dijawab web_inti")
+}
+
+pub use crate::web_inti::{csrf_sah, loloskan_html, mac_csrf, pbkdf2};
+
+/// `dok::session_encode(data, rahasia)` → string `muatan.capwaktu.tandatangan`; data berisi struct/enum lewat
+/// penyandi JSON `jrgc`, tanda tangannya tetap `web_inti::sesi_tanda`.
 pub fn session_encode(args: &[Value]) -> Result<Value, String> {
+    if let Some(r) = lewat_web("dok::session_encode", args) { return r; }
     let data = args.get(0).ok_or("dok::session_encode(data, rahasia)")?;
     let rahasia = teks_arg(args.get(1), "dok::session_encode", "rahasianya")?;
-    if rahasia.len() < 16 {
-        return Err("dok::session_encode: rahasianya minimal 16 karakter — kunci pendek \
-                    bisa ditebak, dan tanda tangan yang bisa ditebak sama saja dengan \
-                    tidak ada tanda tangan".to_string());
-    }
     let json = super::json::encode(data)?;
-    let muatan = b64url(json.as_bytes());
-    let mac = hmac_sha256(rahasia.as_bytes(), muatan.as_bytes());
-    Ok(Value::teks(format!("{}.{}", muatan, b64url(&mac))))
+    let kini = crate::host::sejak_epoch().map(|d| d.as_secs() as i128).ok_or_else(||
+        "dok::session_encode: jam sistem tidak bisa dibaca, jadi umur token tidak bisa diperiksa".to_string())?;
+    Ok(Value::teks(crate::web_inti::sesi_tanda(&json, &rahasia, kini)))
 }
 
-/// `dok::session_decode(teks, rahasia)` → `Result<data, string>`.
+/// `dok::session_decode(teks, rahasia, umur_detik?)` → `Result<data, string>` (CWE-613: cap waktu ikut ditandatangani).
 pub fn session_decode(args: &[Value]) -> Result<Value, String> {
-    let teks = teks_arg(args.get(0), "dok::session_decode", "teks sesinya")?;
-    let rahasia = teks_arg(args.get(1), "dok::session_decode", "rahasianya")?;
-    let Some((muatan, tanda)) = teks.rsplit_once('.') else {
-        return Ok(err_value("sesi tidak berbentuk `muatan.tandatangan`"));
-    };
-    let harusnya = b64url(&hmac_sha256(rahasia.as_bytes(), muatan.as_bytes()));
-    if !sama_waktu_tetap(harusnya.as_bytes(), tanda.as_bytes()) {
-        return Ok(err_value("tanda tangan sesi tidak cocok — isinya diubah, atau \
-                             rahasianya bukan yang dipakai waktu menandatangani"));
-    }
-    let byte = match b64url_balik(muatan) { Ok(b) => b, Err(e) => return Ok(err_value(e)) };
-    let json = match String::from_utf8(byte) {
-        Ok(s) => s,
-        Err(_) => return Ok(err_value("muatan sesi bukan UTF-8")),
-    };
-    match super::json::decode(&json) {
-        Ok(v) => Ok(ok_value(v)),
-        Err(e) => Ok(err_value(format!("muatan sesi bukan JSON yang sah: {}", e))),
-    }
+    if let Some(r) = lewat_web("dok::session_decode", args) { return r; }
+    teks_arg(args.get(0), "dok::session_decode", "teks sesinya")?;
+    teks_arg(args.get(1), "dok::session_decode", "rahasianya")?;
+    Err(format!("dok::session_decode: umur_detik harus bilangan bulat 1 sampai 315360000 (sepuluh tahun), dapat {}",
+                crate::kutip_inti::kutip(args.get(2).map(|v| v.to_string()).unwrap_or_default())))
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// Kata sandi
-// ─────────────────────────────────────────────────────────────────────────
+pub fn password_hash(args: &[Value]) -> Result<Value, String> { pasti("dok::password_hash", args) }
+pub fn password_verify(args: &[Value]) -> Result<Value, String> { pasti("dok::password_verify", args) }
+pub fn password_needs_rehash(args: &[Value]) -> Result<Value, String> { pasti("dok::password_needs_rehash", args) }
+pub fn csrf_token(args: &[Value]) -> Result<Value, String> { pasti("dok::csrf_token", args) }
+pub fn csrf_verify(args: &[Value]) -> Result<Value, String> { pasti("dok::csrf_verify", args) }
 
-/// Jumlah putaran PBKDF2 bawaan.
-const PUTARAN_BAWAAN: u32 = 210_000;
-
-/// PBKDF2-HMAC-SHA256, ditulis di sini karena satu-satunya bahan yang
-/// dibutuhkannya — HMAC-SHA256 — sudah ada.
-fn pbkdf2(kata: &[u8], garam: &[u8], putaran: u32, panjang: usize) -> Vec<u8> {
-    // Kunci HMAC di atas 64 byte diganti hash-nya (RFC 2104) — SEKALI, bukan tiap putaran:
-    // dulu sandi 100 KB berharga 210 ribu kali hash 100 KB (kelas CVE-2013-1443 Django).
-    let ringkas;
-    let kata = if kata.len() > 64 { ringkas = super::crypto::sha256(kata); &ringkas[..] } else { kata };
-    let mut keluar = Vec::with_capacity(panjang);
-    let mut blok: u32 = 1;
-    while keluar.len() < panjang {
-        let mut pesan = garam.to_vec();
-        pesan.extend_from_slice(&blok.to_be_bytes());
-        let mut u = hmac_sha256(kata, &pesan);
-        let mut t = u;
-        for _ in 1..putaran {
-            u = hmac_sha256(kata, &u);
-            for i in 0..32 { t[i] ^= u[i]; }
-        }
-        keluar.extend_from_slice(&t);
-        blok += 1;
-    }
-    keluar.truncate(panjang);
-    keluar
-}
-
-/// `dok::password_hash(kata, putaran?)` → string.
-pub fn password_hash(args: &[Value]) -> Result<Value, String> {
-    let kata = teks_arg(args.get(0), "dok::password_hash", "kata sandinya")?;
-    let putaran = match args.get(1) {
-        Some(Value::Int(n)) if *n >= 1_000 && *n <= 10_000_000 => *n as u32,
-        Some(Value::Int(n)) => return Err(format!(
-            "dok::password_hash: putaran {} di luar 1000..10000000 — terlalu sedikit berarti \
-             tidak melindungi, terlalu banyak berarti login yang menggantung", n)),
-        // Dulu putaran yang bukan bilangan bulat diam-diam jadi bawaan.
-        Some(lain) => return Err(format!(
-            "dok::password_hash: argumen ke-2 (putaran) harus bilangan bulat, dapat `{}`", lain.type_name())),
-        None => PUTARAN_BAWAAN,
-    };
-    let garam = acak_aman(16, "dok::password_hash")?;
-    let hash = pbkdf2(kata.as_bytes(), &garam, putaran, 32);
-    Ok(Value::teks(format!(
-        "pbkdf2$sha256${}${}${}", putaran, b64url(&garam), b64url(&hash))))
-}
-
-/// `dok::password_verify(kata, hash)` → bool.
-pub fn password_verify(args: &[Value]) -> Result<Value, String> {
-    let kata = teks_arg(args.get(0), "dok::password_verify", "kata sandinya")?;
-    let simpan = teks_arg(args.get(1), "dok::password_verify", "hash-nya")?;
-    let bagian: Vec<&str> = simpan.split('$').collect();
-    if bagian.len() != 5 || bagian[0] != "pbkdf2" || bagian[1] != "sha256" {
-        return Ok(Value::Bool(false));
-    }
-    let Ok(putaran) = bagian[2].parse::<u32>() else { return Ok(Value::Bool(false)) };
-    if !(1_000..=10_000_000).contains(&putaran) { return Ok(Value::Bool(false)); }
-    let (Ok(garam), Ok(harusnya)) = (b64url_balik(bagian[3]), b64url_balik(bagian[4])) else {
-        return Ok(Value::Bool(false));
-    };
-    let hitung = pbkdf2(kata.as_bytes(), &garam, putaran, harusnya.len().max(1));
-    Ok(Value::Bool(sama_waktu_tetap(&hitung, &harusnya)))
-}
-
-/// Umur token CSRF bawaan: 12 jam.
-const UMUR_CSRF: i128 = 43_200;
-/// Jam yang maju sedikit dari jam penanda tangan tidak membuat token jadi tidak sah.
-const SELISIH_JAM: i128 = 60;
-
-fn rahasia_csrf(v: Option<&Value>, nama: &str) -> Result<String, String> {
-    let r = teks_arg(v, nama, "rahasianya")?;
-    if r.len() < crate::stdlib::jwt::MIN_RAHASIA {
-        return Err(format!("{}: rahasianya {} byte, paling sedikit {} — rahasia pendek bisa ditebak dari satu \
-                            token; buat dengan `crypto::random_hex(32)`", nama, r.len(), crate::stdlib::jwt::MIN_RAHASIA));
-    }
-    Ok(r)
-}
-
-fn ikatan_csrf(v: Option<&Value>, nama: &str) -> Result<String, String> {
-    let i = teks_arg(v, nama, "ikatannya (id sesi atau pengguna)")?;
-    if i.is_empty() {
-        return Err(format!("{}: ikatannya kosong — token yang tidak terikat ke sesi bisa diambil penyerang dari \
-                            sesinya sendiri lalu dipakai atas nama korban; isi dengan id sesi", nama));
-    }
-    Ok(i)
-}
-
-/// Pesan yang ditandatangani: berawalan domain (bukan tanda sesi) dan panjang ikatan (tak ambigu).
-fn mac_csrf(rahasia: &str, ikatan: &str, waktu: &str, acak: &str) -> String {
-    let pesan = format!("jrg-csrf\0{}\0{}\0{}\0{}", ikatan.len(), ikatan, waktu, acak);
-    b64url(&hmac_sha256(rahasia.as_bytes(), pesan.as_bytes()))
-}
-
-fn detik_kini(nama: &str) -> Result<i128, String> {
-    crate::host::sejak_epoch().map(|d| d.as_secs() as i128)
-        .ok_or_else(|| format!("{}: jam sistem tidak bisa dibaca, jadi umur token tidak bisa diperiksa", nama))
-}
-
-/// `dok::csrf_token(rahasia, ikatan)` → string `waktu.acak.tanda`.
-pub fn csrf_token(args: &[Value]) -> Result<Value, String> {
-    let rahasia = rahasia_csrf(args.get(0), "dok::csrf_token")?;
-    let ikatan = ikatan_csrf(args.get(1), "dok::csrf_token")?;
-    let waktu = detik_kini("dok::csrf_token")?.to_string();
-    let acak = b64url(&acak_aman(16, "dok::csrf_token")?);
-    let tanda = mac_csrf(&rahasia, &ikatan, &waktu, &acak);
-    Ok(Value::teks(format!("{}.{}.{}", waktu, acak, tanda)))
-}
-
-/// `dok::csrf_verify(token, rahasia, ikatan, umur_detik?)` → bool.
-pub fn csrf_verify(args: &[Value]) -> Result<Value, String> {
-    let token = teks_arg(args.get(0), "dok::csrf_verify", "token-nya")?;
-    let rahasia = rahasia_csrf(args.get(1), "dok::csrf_verify")?;
-    let ikatan = ikatan_csrf(args.get(2), "dok::csrf_verify")?;
-    let umur = match args.get(3) {
-        None => UMUR_CSRF,
-        Some(Value::Int(n)) if (1..=31_536_000).contains(n) => *n,
-        Some(Value::Int(n)) => return Err(format!("dok::csrf_verify: umur {} detik di luar 1..31536000 (setahun)", n)),
-        Some(lain) => return Err(format!("dok::csrf_verify: argumen ke-4 (umur dalam detik) harus bilangan bulat, \
-                                          dapat `{}`", lain.type_name())),
-    };
-    let kini = detik_kini("dok::csrf_verify")?;
-    Ok(Value::Bool(csrf_sah(&token, &rahasia, &ikatan, umur, kini)))
-}
-
-/// Inti pemeriksaan tanpa `Value`: bentuknya, tanda tangannya (waktu-tetap), lalu umurnya.
-pub fn csrf_sah(token: &str, rahasia: &str, ikatan: &str, umur: i128, kini: i128) -> bool {
-    let bagian: Vec<&str> = token.split('.').collect();
-    let [waktu, acak, tanda] = bagian[..] else { return false };
-    // Satu ejaan per waktu: tanpa `+`, tanpa nol di depan.
-    if waktu.is_empty() || waktu.len() > 12 || !waktu.bytes().all(|b| b.is_ascii_digit())
-        || (waktu.len() > 1 && waktu.starts_with('0')) || acak.len() != 22 {
-        return false;
-    }
-    if !sama_waktu_tetap(mac_csrf(rahasia, ikatan, waktu, acak).as_bytes(), tanda.as_bytes()) { return false; }
-    let t: i128 = waktu.parse().unwrap_or(i128::MAX);
-    t <= kini + SELISIH_JAM && kini - t <= umur
-}
-
-// ─────────────────────────────────────────────────────────────────────────
-// Template
-// ─────────────────────────────────────────────────────────────────────────
-
-/// Loloskan HTML.
-pub fn loloskan_html(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => o.push_str("&amp;"),
-            '<' => o.push_str("&lt;"),
-            '>' => o.push_str("&gt;"),
-            '"' => o.push_str("&quot;"),
-            '\'' => o.push_str("&#39;"),
-            _ => o.push(c),
-        }
-    }
-    o
-}
-
-/// `dok::escape_html(s)` → string.
+/// `dok::escape_html(s)` → string; wadah dirender penampil `jrgc`.
 pub fn escape_html(args: &[Value]) -> Result<Value, String> {
+    if let Some(r) = lewat_web("dok::escape_html", args) { return r; }
     let s = render_arg(args.get(0), "dok::escape_html")?;
     Ok(Value::Str(std::sync::Arc::new(loloskan_html(&s))))
 }
@@ -425,9 +279,9 @@ fn cari(data: &[(&str, Value)], konteks: &Value, jalur: &str) -> Option<Value> {
     let mut bagian = jalur.split('.');
     let pertama = bagian.next()?;
     let mut kini = data.iter().rev().find(|(k, _)| *k == pertama).map(|(_, v)| v.clone())
-        .or_else(|| ladang(konteks, pertama).cloned())?;
+        .or_else(|| ladang_template(konteks, pertama).cloned())?;
     for b in bagian {
-        kini = ladang(&kini, b).cloned()?;
+        kini = ladang_template(&kini, b).cloned()?;
     }
     Some(kini)
 }
@@ -457,7 +311,7 @@ pub fn render(args: &[Value]) -> Result<Value, String> {
 pub fn render_file(args: &[Value]) -> Result<Value, String> {
     let path = teks_arg(args.get(0), "dok::render_file", "path-nya")?;
     let data = data_template(args.get(1), "dok::render_file")?;
-    let tpl = match std::fs::read_to_string(&path) {
+    let tpl = match crate::host::baca_teks(&path) {
         Ok(s) => s,
         Err(e) => return Ok(err_value(format!("dok::render_file `{}`: {}", path, crate::host::galat_io(&e)))),
     };
@@ -620,7 +474,9 @@ fn pisah_else(badan: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tes {
     use super::*;
+    use crate::kripto_inti::hmac_sha256;
     use std::collections::HashMap;
+    fn b64url(b: &[u8]) -> String { crate::kripto_inti::base64url_encode_bytes(b) }
 
     fn obj(pasang: &[(&str, Value)]) -> Value {
         let mut f = HashMap::new();
@@ -768,13 +624,28 @@ mod tes {
         // Yang utuh terbaca kembali.
         let ok = session_decode(&[Value::Str(t.clone()), rahasia.clone()]).unwrap();
         assert!(matches!(&ok, Value::Enum { variant, .. } if variant == "Ok"), "{:?}", ok);
-        // Muatan yang diubah ditolak, walau bentuknya masih sah.
-        let (muatan, tanda) = t.rsplit_once('.').unwrap();
-        let palsu = format!("{}.{}", b64url(br#"{"user":"admin"}"#), tanda);
-        let hasil = session_decode(&[Value::Str(std::sync::Arc::new(palsu)), rahasia.clone()]).unwrap();
-        assert!(matches!(&hasil, Value::Enum { variant, .. } if variant == "Err"),
-                "muatan yang diubah diterima: {:?}", hasil);
-        let _ = muatan;
+        // Muatan yang diubah ditolak, walau bentuknya masih sah — juga cap waktunya.
+        let bagian: Vec<&str> = t.split('.').collect();
+        assert_eq!(bagian.len(), 3, "{}", t);
+        let galat = |s: String, umur: Option<i128>| {
+            let mut a = vec![Value::teks(s), rahasia.clone()];
+            if let Some(u) = umur { a.push(Value::Int(u)); }
+            match session_decode(&a).unwrap() { Value::Enum { variant, payload, .. } if variant == "Err" => format!("{:?}", payload), v => panic!("diterima: {:?}", v) }
+        };
+        galat(format!("{}.{}.{}", b64url(br#"{"user":"admin"}"#), bagian[1], bagian[2]), None);
+        galat(format!("{}.{}.{}", bagian[0], "4000000000", bagian[2]), None);
+        galat(format!("{}.{}", bagian[0], bagian[2]), None);
+        // Sesi yang sah tapi lebih tua dari umurnya, atau bercap masa depan, ditolak menyebut sebabnya.
+        let tua = |geser: i128| {
+            let cap = crate::host::sejak_epoch().unwrap().as_secs() as i128 + geser;
+            let isi = format!("{}.{}", bagian[0], cap);
+            format!("{}.{}", isi, b64url(&hmac_sha256(b"rahasia-yang-cukup-panjang", isi.as_bytes())))
+        };
+        assert!(galat(tua(-100), Some(50)).contains("kedaluwarsa"));
+        assert!(galat(tua(-(crate::web_inti::UMUR_SESI + 10)), None).contains("kedaluwarsa"));
+        assert!(galat(tua(3600), None).contains("masa depan"));
+        let ok = session_decode(&[Value::teks(tua(-100)), rahasia.clone(), Value::Int(200)]).unwrap();
+        assert!(matches!(&ok, Value::Enum { variant, .. } if variant == "Ok"), "{:?}", ok);
         // Rahasia yang salah juga ditolak.
         let salah = session_decode(&[
             Value::Str(t), Value::teks("rahasia-lain-yang-panjang")]).unwrap();

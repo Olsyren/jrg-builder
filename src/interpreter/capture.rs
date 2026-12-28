@@ -6,6 +6,35 @@ use crate::parser::{
     Block, Expr, ForStmt, FnBody, IfStmt, MatchBody, SelectCase, Stmt, TemplatePart,
 };
 
+/// `a` di `let r = arr::pop(a)` / `a.pop()` yang LANGSUNG diikuti `a = e` (`e` tidak menyebut `a`):
+/// `a` tidak dibaca lagi sebelum ditimpa, jadi dua mesin boleh memindahkannya ke `pop` alih-alih menyalin.
+pub fn pindah_sebelum_ditimpa(kini: &Stmt, berikut: Option<&Stmt>) -> Option<String> {
+    let Stmt::Let(l) = kini else { return None };
+    let crate::parser::Pattern::Ident { name: r, .. } = &l.pattern else { return None };
+    let a = nama_pop(&l.init)?;
+    if *r == a { return None; }
+    let Some(Stmt::Assign(t)) = berikut else { return None };
+    let tepat = t.targets.len() == 1 && t.values.len() == 1 && matches!(t.op, crate::parser::AssignOp::Eq)
+        && matches!(&t.targets[0], Expr::Ident(n, _) if *n == a)
+        && !names_mentioned(&t.values[0]).contains(&a);
+    tepat.then_some(a)
+}
+
+/// Lokal yang lariknya diambil `pop`: `arr::pop(a)` atau `a.pop()`.
+pub fn nama_pop(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Method { obj, method, args, .. } if method == "pop" && args.is_empty() => match &**obj {
+            Expr::Ident(n, _) => Some(n.clone()),
+            _ => None,
+        },
+        Expr::Call { func, args, .. } if args.len() == 1 => match (&**func, &args[0]) {
+            (Expr::PathExpr { segments, .. }, Expr::Ident(n, _)) if segments == &["arr", "pop"] => Some(n.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Semua nama yang disebut di dalam sebuah ekspresi (over-approximation —
 /// lihat catatan modul).
 pub fn names_mentioned(e: &Expr) -> HashSet<String> {
@@ -17,6 +46,22 @@ pub fn names_mentioned(e: &Expr) -> HashSet<String> {
 
 /// Nama tidak sah yang ditandai penelusur saat ia melewati sebuah closure.
 const PENANDA_CLOSURE: &str = "\u{0}closure";
+
+/// Nama tidak sah yang ditandai penelusur saat ia melewati sebuah `defer` (juga di closure/`fn` bersarang).
+const PENANDA_DEFER: &str = "\u{0}defer";
+
+/// Apakah blok/ekspresi ini memuat `defer` di kedalaman mana pun — `let x = { defer f(); 1 }`, argumen, `return`.
+/// Perkiraan lebih: `defer` di closure atau `fn` bersarang ikut terhitung.
+pub fn ada_defer_blok(b: &Block) -> bool {
+    let mut out = HashSet::new();
+    walk_block(b, &mut out);
+    out.contains(PENANDA_DEFER)
+}
+pub fn ada_defer_ekspr(e: &Expr) -> bool {
+    let mut out = HashSet::new();
+    walk_expr(e, &mut out);
+    out.contains(PENANDA_DEFER)
+}
 
 /// Nama tidak sah yang ditandai penelusur saat ia melewati sesuatu yang menjalankan kode lain.
 const PENANDA_PANGGIL: &str = "\u{0}panggil";
@@ -52,12 +97,78 @@ pub fn blok_menulis(b: &Block, nama: &str) -> bool {
     out.contains(&format!("{}{}", PENANDA_TULIS, nama))
 }
 
+/// Seperti `blok_menulis`, untuk satu ekspresi.
+pub fn ekspr_menulis(e: &Expr, nama: &str) -> bool {
+    let mut out = HashSet::new();
+    walk_expr(e, &mut out);
+    out.contains(&format!("{}{}", PENANDA_TULIS, nama))
+}
+
+/// Awalan penanda "nama ini diikat dari, atau ke, nama lain apa adanya" (`let b = a`, `b = a`).
+const PENANDA_BAGI: &str = "\u{0}bagi:";
+
+/// Nama yang bisa berbagi penyangga di backend LLVM karena diikat langsung dari nama lain
+/// (`let b = a`, `var b = a`, `b := a`, `b = a`), dua-duanya, di kedalaman mana pun.
+pub fn calon_bagi(b: &FnBody) -> HashSet<String> {
+    let mut out = HashSet::new();
+    walk_fn_body(b, &mut out);
+    out.into_iter().filter_map(|n| n.strip_prefix(PENANDA_BAGI).map(str::to_string)).collect()
+}
+
+fn tandai_bagi(kiri: &str, kanan: &Expr, out: &mut HashSet<String>) {
+    let isi: Vec<&Expr> = match kanan {
+        Expr::Ident(..) => vec![kanan],
+        Expr::Array { elems, .. } | Expr::Tuple { elems, .. } => elems.iter().collect(),
+        _ => return,
+    };
+    let nama: Vec<&str> = isi.iter().filter_map(|e| if let Expr::Ident(n, _) = e { Some(n.as_str()) } else { None }).collect();
+    if nama.is_empty() { return; }
+    out.insert(format!("{}{}", PENANDA_BAGI, kiri));
+    for n in nama { out.insert(format!("{}{}", PENANDA_BAGI, n)); }
+}
+
 fn akar_sasaran(e: &Expr) -> Option<&str> {
     match e {
         Expr::Ident(n, _) => Some(n.as_str()),
         Expr::Field { obj, .. } | Expr::Index { obj, .. } => akar_sasaran(obj),
         _ => None,
     }
+}
+
+/// `var t = n` di tingkat atas badan yang jadi satu-satunya sebutan parameter `n`: `t` mewarisi isi `n`, jadi tidak
+/// perlu salinan (backend LLVM). Jawabannya nama `t` dan span pernyataannya. `None` kalau `t` diikat atau ditugasi
+/// utuh lagi, atau badan bisa kembali sebelum itu (di sana salinan di pintu masuk percuma).
+pub fn alias_param(b: &Block, n: &str) -> Option<(String, crate::lexer::Span)> {
+    let i = b.stmts.iter().position(|s| matches!(s, Stmt::Var(v) if v.ty.is_none() && v.name != n
+        && matches!(v.init.as_deref(), Some(Expr::Ident(x, _)) if x == n)))?;
+    let Stmt::Var(v) = &b.stmts[i] else { return None };
+    let mut sisa = b.clone();
+    sisa.stmts.remove(i);
+    let mut out = HashSet::new();
+    walk_block(&sisa, &mut out);
+    if out.iter().any(|s| s == n || (s.starts_with('\u{0}') && s.ends_with(&format!(":{}", n)))) { return None; }
+    if format!("{:?}", &b.stmts[..i]).contains("Return(") { return None; }
+    let teks = format!("{:?}", sisa);
+    let sebut = format!("Ident(\"{}\"", v.name);
+    if teks.matches(&format!("\"{}\"", v.name)).count() != teks.matches(&sebut).count() { return None; }
+    let utuh = teks.match_indices("Assign(AssignStmt { targets: [").any(|(k, _)| {
+        let t = &teks[k..];
+        let t = &t[..t.find("], op: ").unwrap_or(t.len())];
+        t.match_indices(&sebut).any(|(j, _)| !t[..j].ends_with("obj: "))
+    });
+    (!utuh).then(|| (v.name.clone(), v.span))
+}
+
+/// Badan method `var t = self` yang menulis `t` dan SELALU mengembalikannya: `x = x.m(..)` boleh memindahkan `x`.
+pub fn blok_alias_self_kembali(b: &Block) -> bool {
+    let Some((t, _)) = alias_param(b, "self") else { return false };
+    let diri = |e: &Expr| matches!(e, Expr::Ident(n, _) if *n == t);
+    let akhir = match (b.tail.as_deref(), b.stmts.last()) {
+        (Some(e), _) => diri(e),
+        (None, Some(Stmt::Return(r))) => matches!(r.values.as_slice(), [e] if diri(e)),
+        _ => false,
+    };
+    akhir && blok_menulis(b, &t) && blok_hanya_kembali(b, &t) && !format!("{:?}", b).contains("ReturnStmt { values: [Tuple")
 }
 
 const PENANDA_KEMBALI_DIRI: &str = "\u{0}kembali:self";
@@ -284,8 +395,11 @@ fn walk_fn_body(b: &FnBody, out: &mut HashSet<String>) {
 
 fn walk_stmt(s: &Stmt, out: &mut HashSet<String>) {
     match s {
-        Stmt::Let(l) => walk_expr(&l.init, out),
-        Stmt::Var(v) => { if let Some(x) = &v.init { walk_expr(x, out); } }
+        Stmt::Let(l) => {
+            if let crate::parser::Pattern::Ident { name, .. } = &l.pattern { tandai_bagi(name, &l.init, out); }
+            walk_expr(&l.init, out)
+        }
+        Stmt::Var(v) => { if let Some(x) = &v.init { tandai_bagi(&v.name, x, out); walk_expr(x, out); } }
         Stmt::Const(c) => walk_expr(&c.value, out),
         Stmt::Expr(e) => walk_expr(e, out),
         Stmt::Assign(a) => {
@@ -294,8 +408,14 @@ fn walk_stmt(s: &Stmt, out: &mut HashSet<String>) {
                 walk_expr(t, out);
             }
             for v in &a.values { walk_expr(v, out); }
+            if let ([Expr::Ident(t, _)], [v], crate::parser::AssignOp::Eq) = (a.targets.as_slice(), a.values.as_slice(), &a.op) {
+                tandai_bagi(t, v, out);
+            }
         }
-        Stmt::ShortDecl(d) => { for v in &d.values { walk_expr(v, out); } }
+        Stmt::ShortDecl(d) => {
+            if let ([t], [v]) = (d.names.as_slice(), d.values.as_slice()) { tandai_bagi(t, v, out); }
+            for v in &d.values { walk_expr(v, out); }
+        }
         Stmt::If(i) => walk_if(i, out),
         Stmt::For(f) => match f {
             ForStmt::Classic { init, cond, post, body, .. } => {
@@ -325,7 +445,7 @@ fn walk_stmt(s: &Stmt, out: &mut HashSet<String>) {
                        else { PENANDA_KEMBALI_LAIN }.to_string());
             for v in &r.values { walk_expr(v, out); }
         }
-        Stmt::Defer(d) => walk_expr(&d.expr, out),
+        Stmt::Defer(d) => { out.insert(PENANDA_DEFER.to_string()); walk_expr(&d.expr, out) }
         Stmt::Spawn(sp) => {
             let mut dalam = HashSet::new();
             walk_block(&sp.body, &mut dalam);

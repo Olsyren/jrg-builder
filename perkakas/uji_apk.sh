@@ -2,6 +2,9 @@
 # `jrgc --apk`: korutin Android (penukar stack x86_64 diuji di mesin ini), susunan APK,
 # perataan 16 KB, tanda tangan; kalau ada HP/emulator di adb, juga keluaran dan pikselnya.
 # Rancangannya: dokumentasi/src/llvm/apk.md
+
+# Keluaran dibandingkan dengan teks Indonesia (pesan bawaan Inggris sejak DWIBAHASA).
+export JRG_BAHASA="${JRG_BAHASA:-id}"
 set -u
 cd "$(dirname "$0")/.."
 J=$PWD/target/release/jrgc
@@ -31,7 +34,7 @@ pub fn main() {
 JRG
 acuan=$(JRG_SOPAN=1 $J "$d/g.jrg")
 ( ulimit -v 4000000; JRG_SOPAN=1 $J "$d/g.jrg" --emit-llvm -o "$d/g" --no-run >/dev/null 2>&1 )
-cat src/llvm/primitif.c src/llvm/korutin.c src/llvm/jaga_stack.c > "$d/c.c"
+cat src/llvm/primitif.c src/llvm/korutin.c src/llvm/jaga_stack.c src/llvm/ryu.c src/llvm/pecahan.c src/llvm/pecahan128.c > "$d/c.c"
 clang -O2 -w -D__ANDROID__ "$d/g.ll" "$d/c.c" runtime/target/release/libjrgrt.a -lm -pthread -ldl -o "$d/g2" 2>/dev/null
 k=$( ulimit -v 4000000; "$d/g2" 2>&1 )
 if [ "$k" = "$acuan" ] && ! nm "$d/g2" | grep -q swapcontext; then echo "ok: korutin tanpa swapcontext menjawab '$k'"

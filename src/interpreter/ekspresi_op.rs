@@ -27,8 +27,8 @@ use crate::interpreter::eval_expr::{nama_tipe_sasaran, nilai_ke_usize, nilai_ke_
 impl Interpreter {
     pub(crate) fn eval_lit(&self, lit: &LitKind) -> Value {
         match lit {
-            LitKind::Int(n)    => Value::Int(*n as i128),
-            LitKind::Float(f)  => Value::Float(*f),
+            LitKind::Int(n, _)    => Value::Int(*n as i128),
+            LitKind::Float(f, _)  => Value::Float(*f),
             LitKind::Imag(f)   => Value::Float(*f),
             LitKind::Rune(c)   => Value::Rune(*c),
             LitKind::Str(s)    => Value::Str(std::sync::Arc::new(s.clone())),
@@ -45,6 +45,10 @@ impl Interpreter {
                     .ok_or_else(|| Signal::RuntimeError(RuntimeError::new(
                         crate::interpreter::pesan_neg_min()))),
                 Value::Float(f) => Ok(Value::Float(-f)),
+                Value::F32(f) => Ok(Value::F32(-f)),
+                Value::F128(f) => Ok(Value::F128(crate::f128::neg(f))),
+                Value::Vektor(x) => crate::simd::negasi(&x).map(|h| Value::Vektor(std::sync::Arc::new(h)))
+                    .map_err(|m| Signal::RuntimeError(RuntimeError::new(m))),
                 _ => runtime_err!("{}", crate::interpreter::pesan_op_unary("-", &v.type_name())),
             },
             // `!` adalah NEGASI LOGIKA, dan cuma untuk bool.
@@ -100,6 +104,71 @@ impl Interpreter {
         }
     }
 
+    /// Vektor SIMD (P3b) di salah satu sisi `+ - * /`: satu definisi dengan VM (`simd::biner`); yang bukan angka/vektor
+    /// jatuh ke kalimat operator biasa.
+    #[cold]
+    #[inline(never)]
+    fn simd_biner(&self, op: BinaryOp, a: Value, b: Value) -> EvalResult {
+        use crate::simd::OpBulat as O;
+        let (o, simbol) = match op {
+            BinaryOp::Add => (O::Tambah, "+"), BinaryOp::Sub => (O::Kurang, "-"), BinaryOp::Mul => (O::Kali, "*"),
+            BinaryOp::Div => (O::Bagi, "/"), BinaryOp::Rem => (O::Sisa, "%"), BinaryOp::BitAnd => (O::Dan, "&"),
+            BinaryOp::BitOr => (O::Atau, "|"), BinaryOp::BitXor => (O::Xor, "^"), BinaryOp::Shl => (O::GeserKiri, "<<"),
+            _ => (O::GeserKanan, ">>"),
+        };
+        fn sisi(v: &Value) -> Option<crate::simd::Operand<'_>> {
+            Some(match v {
+                Value::Vektor(x) => crate::simd::Operand::Vek(x),
+                Value::F32(f) => crate::simd::Operand::Skalar(crate::simd::Skalar::F32(*f)),
+                Value::Float(f) => crate::simd::Operand::Skalar(crate::simd::Skalar::F64(*f)),
+                Value::Int(n) => crate::simd::Operand::Skalar(crate::simd::Skalar::Bulat(*n)),
+                _ => return None,
+            })
+        }
+        match (sisi(&a), sisi(&b)) {
+            (Some(x), Some(y)) => crate::simd::biner_bulat(o, x, y).map(|h| Value::Vektor(std::sync::Arc::new(h)))
+                .map_err(|m| Signal::RuntimeError(RuntimeError::new(m))),
+            _ => runtime_err!("{}", crate::interpreter::pesan_op_biner(simbol, &a.type_name(), &b.type_name())),
+        }
+    }
+
+    /// Aturan A pecahan (P1.0), dipanggil dari LENGAN CADANGAN operator aritmetika — jalur `int`/`float` tidak membayar
+    /// apa pun: `f32` berpasangan bilangan dihitung lewat `float` tepat, hasil `f32 op f32/int` disempitkan lagi.
+    fn f32_aritmetika(&self, op: BinaryOp, a: Value, b: Value) -> EvalResult {
+        match crate::interpreter::konversi::lebarkan_f32(&a, &b) {
+            Some((x, y, sempit)) => Ok(match self.op_bin_inner(op, x, y)? {
+                Value::Float(r) if sempit => Value::F32(r as f32),
+                lain => lain,
+            }),
+            // Pasangan bukan bilangan: kalimat operator biasa, menyebut tipe ASLINYA (`f32`), bukan `float`.
+            None => {
+                let simbol = match op {
+                    BinaryOp::Add => "+", BinaryOp::Sub => "-", BinaryOp::Mul => "*", BinaryOp::Div => "/",
+                    BinaryOp::Rem => "%", _ => "**",
+                };
+                runtime_err!("{}", crate::interpreter::pesan_op_biner(simbol, &a.type_name(), &b.type_name()))
+            }
+        }
+    }
+
+    /// Operator dengan sedikitnya satu sisi `f128` (P4.4): sisi lain bilangan apa pun dinaikkan (`crate::f128`), lengan
+    /// cadangan — jalur `int`/`float` tidak membayar apa pun.
+    pub(crate) fn f128_biner(&self, op: BinaryOp, a: Value, b: Value) -> EvalResult {
+        if let Some(o) = crate::interpreter::konversi::urutan_f128(&a, &b) {
+            if let Some(r) = crate::f128::jawab_banding(&op, o) { return Ok(Value::Bool(r)); }
+        }
+        if let Some((x, y)) = crate::interpreter::konversi::pasangan_f128(&a, &b) {
+            match crate::f128::biner(&op, x, y) {
+                Some(Ok(crate::f128::Hasil::F128(r))) => return Ok(Value::F128(r)),
+                Some(Ok(crate::f128::Hasil::Bool(r))) => return Ok(Value::Bool(r)),
+                Some(Err(m)) => return runtime_err!("{}", m),
+                None => {}
+            }
+        }
+        runtime_err!("{}", crate::interpreter::pesan_op_biner(crate::interpreter::operator::simbol_biner(&op),
+            &a.type_name(), &b.type_name()))
+    }
+
     /// Pesan seragam untuk integer yang kelewat besar — kalimatnya milik bersama.
     pub(crate) fn overflow_err(op: &str, x: i128, y: i128) -> Signal {
         Signal::RuntimeError(RuntimeError::new(crate::interpreter::pesan_luber(op, x, y)))
@@ -123,6 +192,9 @@ impl Interpreter {
             // Gabung dua array jadi array baru — semantik yang SAMA dengan method
             // `.concat()` yang sudah ada, cuma lewat operator.
             (Value::Array(mut x), Value::Array(y)) => { x.extend(y); Ok(Value::Array(x)) }
+            (l, r) if matches!(l, Value::Vektor(_)) || matches!(r, Value::Vektor(_)) => self.simd_biner(BinaryOp::Add, l, r),
+            (l, r) if matches!(l, Value::F128(_)) || matches!(r, Value::F128(_)) => self.f128_biner(BinaryOp::Add, l, r),
+            (l, r) if matches!(l, Value::F32(_)) || matches!(r, Value::F32(_)) => self.f32_aritmetika(BinaryOp::Add, l, r),
             (l, r) => runtime_err!("{}", crate::interpreter::pesan_op_biner(
                 "+", &l.type_name(), &r.type_name())),
         }
@@ -134,6 +206,9 @@ impl Interpreter {
             (Value::Float(x), Value::Float(y)) => Ok(Value::Float(x - y)),
             (Value::Int(x),   Value::Float(y)) => Ok(Value::Float(x as f64 - y)),
             (Value::Float(x), Value::Int(y))   => Ok(Value::Float(x - y as f64)),
+            (l, r) if matches!(l, Value::Vektor(_)) || matches!(r, Value::Vektor(_)) => self.simd_biner(BinaryOp::Sub, l, r),
+            (l, r) if matches!(l, Value::F128(_)) || matches!(r, Value::F128(_)) => self.f128_biner(BinaryOp::Sub, l, r),
+            (l, r) if matches!(l, Value::F32(_)) || matches!(r, Value::F32(_)) => self.f32_aritmetika(BinaryOp::Sub, l, r),
             (l, r) => runtime_err!("{}", crate::interpreter::pesan_op_biner(
                 "-", &l.type_name(), &r.type_name())),
         }
@@ -150,6 +225,9 @@ impl Interpreter {
             // dibedakan dari pengulangan nol kali yang memang disengaja.
             (Value::Str(s),   Value::Int(n))   => Self::v_repeat_str(&s, n),
             (Value::Int(n),   Value::Str(s))   => Self::v_repeat_str(&s, n),
+            (l, r) if matches!(l, Value::Vektor(_)) || matches!(r, Value::Vektor(_)) => self.simd_biner(BinaryOp::Mul, l, r),
+            (l, r) if matches!(l, Value::F128(_)) || matches!(r, Value::F128(_)) => self.f128_biner(BinaryOp::Mul, l, r),
+            (l, r) if matches!(l, Value::F32(_)) || matches!(r, Value::F32(_)) => self.f32_aritmetika(BinaryOp::Mul, l, r),
             (l, r) => runtime_err!("{}", crate::interpreter::pesan_op_biner(
                 "*", &l.type_name(), &r.type_name())),
         }
@@ -175,6 +253,9 @@ impl Interpreter {
             (Value::Float(x), Value::Float(y)) => Ok(Value::Float(x / y)),
             (Value::Int(x),   Value::Float(y)) => Ok(Value::Float(x as f64 / y)),
             (Value::Float(x), Value::Int(y))   => Ok(Value::Float(x / y as f64)),
+            (l, r) if matches!(l, Value::Vektor(_)) || matches!(r, Value::Vektor(_)) => self.simd_biner(BinaryOp::Div, l, r),
+            (l, r) if matches!(l, Value::F128(_)) || matches!(r, Value::F128(_)) => self.f128_biner(BinaryOp::Div, l, r),
+            (l, r) if matches!(l, Value::F32(_)) || matches!(r, Value::F32(_)) => self.f32_aritmetika(BinaryOp::Div, l, r),
             (l, r) => runtime_err!("{}", crate::interpreter::pesan_op_biner(
                 "/", &l.type_name(), &r.type_name())),
         }
@@ -193,6 +274,9 @@ impl Interpreter {
             // `7.5 % 2` ditolak.
             (Value::Int(x),   Value::Float(y)) => Ok(Value::Float(x as f64 % y)),
             (Value::Float(x), Value::Int(y))   => Ok(Value::Float(x % y as f64)),
+            (l, r) if matches!(l, Value::Vektor(_)) || matches!(r, Value::Vektor(_)) => self.simd_biner(BinaryOp::Rem, l, r),
+            (l, r) if matches!(l, Value::F128(_)) || matches!(r, Value::F128(_)) => self.f128_biner(BinaryOp::Rem, l, r),
+            (l, r) if matches!(l, Value::F32(_)) || matches!(r, Value::F32(_)) => self.f32_aritmetika(BinaryOp::Rem, l, r),
             (l, r) => runtime_err!("{}", crate::interpreter::pesan_op_biner(
                 "%", &l.type_name(), &r.type_name())),
         }
@@ -207,6 +291,8 @@ impl Interpreter {
             (Value::Float(x), Value::Float(y)) => Ok(Value::Float(x.powf(y))),
             (Value::Int(x),   Value::Float(y)) => Ok(Value::Float((x as f64).powf(y))),
             (Value::Float(x), Value::Int(y))   => Ok(Value::Float(Self::pangkat_bulat(x, y))),
+            (l, r) if matches!(l, Value::F128(_)) || matches!(r, Value::F128(_)) => self.f128_biner(BinaryOp::Pow, l, r),
+            (l, r) if matches!(l, Value::F32(_)) || matches!(r, Value::F32(_)) => self.f32_aritmetika(BinaryOp::Pow, l, r),
             (l, r) => runtime_err!("{}", crate::interpreter::pesan_op_biner(
                 "**", &l.type_name(), &r.type_name())),
         }
@@ -215,6 +301,9 @@ impl Interpreter {
     pub(crate) fn v_shift(&self, a: Value, b: Value, ke_kiri: bool) -> EvalResult {
         let op = if ke_kiri { "<<" } else { ">>" };
         let (Value::Int(x), Value::Int(y)) = (&a, &b) else {
+            if matches!(a, Value::Vektor(_)) || matches!(b, Value::Vektor(_)) {
+                return self.simd_biner(if ke_kiri { BinaryOp::Shl } else { BinaryOp::Shr }, a, b);
+            }
             return runtime_err!("{}", crate::interpreter::pesan_op_bit(
                 op, &a.type_name(), &b.type_name()));
         };
@@ -271,6 +360,10 @@ impl Interpreter {
     pub(crate) fn v_ibin<F: Fn(i128, i128) -> i128>(&self, a: Value, b: Value, f: F, op: &str) -> EvalResult {
         match (a, b) {
             (Value::Int(x), Value::Int(y)) => Ok(Value::Int(f(x, y))),
+            (l, r) if (matches!(l, Value::Vektor(_)) || matches!(r, Value::Vektor(_))) && op != "&^" => {
+                let b = match op { "&" => BinaryOp::BitAnd, "|" => BinaryOp::BitOr, _ => BinaryOp::BitXor };
+                self.simd_biner(b, l, r)
+            }
             (l, r) => runtime_err!("{}", crate::interpreter::pesan_op_bit(
                 op, &l.type_name(), &r.type_name())),
         }
@@ -291,11 +384,20 @@ impl Interpreter {
             // dianggap tidak sebanding — `[1, 2.5, 0]` adalah daftar angka
             // biasa yang wajar diurutkan.
             (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_)) => {
-                let fa = match a { Value::Int(v) => *v as f64, Value::Float(v) => *v, _ => unreachable!() };
-                let fb = match b { Value::Int(v) => *v as f64, Value::Float(v) => *v, _ => unreachable!() };
-                // NaN tidak punya urutan terhadap apa pun — bukan "sama".
-                fa.partial_cmp(&fb)
+                // NaN tidak punya urutan terhadap apa pun — bukan "sama"; bulat lawan pecahan TEPAT.
+                match (a, b) {
+                    (Value::Int(x), Value::Float(y)) => crate::interpreter::banding_bulat_pecahan(*x, *y),
+                    (Value::Float(x), Value::Int(y)) => crate::interpreter::banding_bulat_pecahan(*y, *x).map(|o| o.reverse()),
+                    (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
+                    _ => unreachable!(),
+                }
             }
+            // `Option` berurutan seperti Rust: `None` < `Some`, lalu isinya (keputusan pemilik 2026-12-02).
+            (Value::Enum { type_name: ta, variant: va, payload: pa }, Value::Enum { type_name: tb, variant: vb, payload: pb })
+                if ta == "Option" && tb == "Option" => match (pa, pb) {
+                    (Some(x), Some(y)) if va == "Some" && vb == "Some" => Self::cmp_values(x, y),
+                    _ => Some((va == "Some").cmp(&(vb == "Some"))),
+                },
             // Array dibandingkan leksikografis, elemen per elemen.
             (Value::Array(x), Value::Array(y)) => {
                 for (ex, ey) in x.iter().zip(y.iter()) {
@@ -314,6 +416,12 @@ impl Interpreter {
                     }
                 }
                 Some(x.len().cmp(&y.len()))
+            }
+            (Value::F128(_), _) | (_, Value::F128(_)) => crate::interpreter::konversi::urutan_f128(a, b).flatten(),
+            // `f32` lewat nilai tepatnya (P1.0 M) — lengan cadangan, jalur lain tidak membayar.
+            (Value::F32(_), _) | (_, Value::F32(_)) => {
+                use crate::interpreter::konversi::f32_ke_float as ke;
+                Self::cmp_values(&ke(a), &ke(b))
             }
             _ => None,
         }
@@ -351,6 +459,9 @@ impl Interpreter {
         a.iter().map(|v| match v {
             Value::Int(n) => Ok(*n as f64),
             Value::Float(f) => Ok(*f),
+            // `f32` melebar tepat; `f128` ditolak, karena statistik dihitung di `float` (digitnya akan hilang).
+            Value::F32(f) => Ok(*f as f64),
+            Value::F128(_) => runtime_err!("{}", crate::interpreter::konversi::pesan_f128_belum(konteks)),
             // Menyebut TIPE, bukan nilai: sebuah pesan tidak boleh tumbuh
             // mengikuti besar datanya (aturan Fase GALAT-INDEX).
             lain => runtime_err!("{}", crate::interpreter::pesan_elemen_bukan_angka(
@@ -374,7 +485,7 @@ impl Interpreter {
     /// `arr::product([1,2,3])` akan menjawab `6.0` alih-alih `6`.
     pub(crate) fn cek_semua_angka(a: &[Value], konteks: &str) -> Result<(), Signal> {
         for v in a {
-            if !matches!(v, Value::Int(_) | Value::Float(_)) {
+            if !matches!(v, Value::Int(_) | Value::Float(_) | Value::F32(_) | Value::F128(_)) {
                 return runtime_err!("{}", crate::interpreter::pesan_elemen_bukan_angka(
                     konteks, &v.type_name()));
             }
@@ -446,9 +557,9 @@ impl Interpreter {
     }
 
     pub(crate) fn sort_with_comparator(&mut self, v: Vec<Value>, cmp: Value) -> EvalResult {
-        // Sisip biner: stabil, dan urutan panggilan pembandingnya satu definisi
+        // Urut gabung: stabil, dan urutan panggilan pembandingnya satu definisi
         // bersama `--vm` — efek samping di dalam pembanding terlihat pemakainya.
-        let out = crate::interpreter::urut_sisip_biner(v, |item, pembanding| {
+        let out = crate::interpreter::urut_pembanding(v, |item, pembanding| {
             match self.call_fn(cmp.clone(), vec![item.clone(), pembanding.clone()])? {
                 Value::Int(n)   => Ok(n),
                 Value::Float(f) => Ok(if f < 0.0 { -1 } else if f > 0.0 { 1 } else { 0 }),
@@ -511,8 +622,8 @@ impl Interpreter {
         let r = match (&a, &b) {
             (Value::Int(x),   Value::Int(y))   => Some(x.cmp(y)),
             (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
-            (Value::Int(x),   Value::Float(y)) => (*x as f64).partial_cmp(y),
-            (Value::Float(x), Value::Int(y))   => x.partial_cmp(&(*y as f64)),
+            (Value::Int(x),   Value::Float(y)) => crate::interpreter::banding_bulat_pecahan(*x, *y),
+            (Value::Float(x), Value::Int(y))   => crate::interpreter::banding_bulat_pecahan(*y, *x).map(|o| o.reverse()),
             (Value::Str(x),   Value::Str(y))   => Some(x.cmp(y)),
             (Value::Rune(x),  Value::Rune(y))  => Some(x.cmp(y)),
             // Array dan tuple dibandingkan LEKSIKOGRAFIS — lewat `cmp_values`, definisi
@@ -534,6 +645,23 @@ impl Interpreter {
                     if o != std::cmp::Ordering::Equal { hasil = Some(o); break; }
                 }
                 Some(hasil.unwrap_or_else(|| xs.len().cmp(&ys.len())))
+            }
+            // `Option`: `None` < `Some`; dua `Some` dibandingkan lewat isinya, dengan kalimat isinya kalau tak sebanding.
+            (Value::Enum { type_name: ta, variant: va, payload: pa }, Value::Enum { type_name: tb, variant: vb, payload: pb })
+                if ta == "Option" && tb == "Option" => match (pa, pb) {
+                    // Isi yang tak sebanding (termasuk NaN) membatalkan pembandingan, seperti elemen tuple.
+                    (Some(x), Some(y)) if va == "Some" && vb == "Some" => match Self::cmp_values(x, y) {
+                        Some(o) => Some(o),
+                        None => return runtime_err!("{}", crate::interpreter::pesan_banding(&x.type_name(), &y.type_name())),
+                    },
+                    _ => Some((va == "Some").cmp(&(vb == "Some"))),
+                },
+            (Value::F128(_), _) | (_, Value::F128(_)) if crate::interpreter::konversi::urutan_f128(&a, &b).is_some() => {
+                crate::interpreter::konversi::urutan_f128(&a, &b).expect("diperiksa")
+            }
+            (Value::F32(_), _) | (_, Value::F32(_)) => {
+                use crate::interpreter::konversi::f32_ke_float as ke;
+                return Self::banding_lepas(ke(&a), ke(&b), ord, or_eq);
             }
             _ => return runtime_err!("{}", crate::interpreter::pesan_banding(
                 &a.type_name(), &b.type_name())),
@@ -582,6 +710,16 @@ impl Interpreter {
         Ok(true)
     }
 
+    /// Jalan cepat `unique`/`union`/`intersect`/`difference` (`himpunan_cepat`); `None` = bandingkan satu-satu.
+    pub fn himpunan<'a>(a: impl Iterator<Item = &'a Value> + Clone, saring: Option<(&'a [Value], bool)>) -> Option<Value> {
+        use crate::interpreter::KunciNilai;
+        crate::interpreter::himpunan_cepat(a, saring, |v| match v {
+            Value::Int(n) => Some(KunciNilai::Bulat(*n)),
+            Value::Str(s) => Some(KunciNilai::Teks(s)),
+            _ => None,
+        }).map(|r| Value::Array(r.into_iter().cloned().collect::<Vec<_>>().into()))
+    }
+
     /// `any` versi boleh-gagal, sisi interpreter.
     pub fn ada_eq<'a>(
         &self, it: impl Iterator<Item = &'a Value>, t: &Value,
@@ -601,8 +739,8 @@ impl Interpreter {
         Ok(match (a, b) {
             (Value::Int(x),   Value::Int(y))   => x == y,
             (Value::Float(x), Value::Float(y)) => x == y,
-            (Value::Int(x),   Value::Float(y)) => *x as f64 == *y,
-            (Value::Float(x), Value::Int(y))   => *x == *y as f64,
+            (Value::Int(x),   Value::Float(y)) => crate::interpreter::banding_bulat_pecahan(*x, *y) == Some(std::cmp::Ordering::Equal),
+            (Value::Float(x), Value::Int(y))   => crate::interpreter::banding_bulat_pecahan(*y, *x) == Some(std::cmp::Ordering::Equal),
             (Value::Bool(x),  Value::Bool(y))  => x == y,
             (Value::Rune(x),  Value::Rune(y))  => x == y,
             (Value::Str(x),   Value::Str(y))   => x == y,
@@ -644,7 +782,15 @@ impl Interpreter {
             // Dua array numerik sama kalau ISINYA sama — sama seperti `Value::Array`,
             // dan bukan sekadar kalau kebetulan berbagi penyimpanan.
             (Value::Nd(a),      Value::Nd(b))      => a == b,
+            (Value::Vektor(a),  Value::Vektor(b))  => a.sama(b),
 
+            (Value::F128(_), _) | (_, Value::F128(_)) => crate::interpreter::konversi::urutan_f128(a, b)
+                == Some(Some(std::cmp::Ordering::Equal)),
+            // `f32` lewat nilai tepatnya — lengan cadangan, jalur lain tidak membayar.
+            (Value::F32(_), _) | (_, Value::F32(_)) => {
+                use crate::interpreter::konversi::f32_ke_float as ke;
+                Self::nilai_sama(&ke(a), &ke(b))?
+            }
             _ => false,
         })
     }

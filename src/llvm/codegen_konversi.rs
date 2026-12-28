@@ -15,6 +15,19 @@ use super::types::JrgType;
 /// muncul di kalimat mana pun, jadi pemisahannya tidak bisa meleset.
 pub(crate) const PENANDA: &str = "\u{E000}";
 
+/// `pesan` tanpa label nama; tempat sisipannya sendiri (penanda tanpa nomor) tetap.
+fn tanpa_label(pesan: &str) -> std::borrow::Cow<'_, str> {
+    if pesan.matches(PENANDA).count() < 2 { return pesan.into(); }
+    let mut bagian = pesan.split(PENANDA);
+    let mut hasil = bagian.next().unwrap_or("").to_string();
+    for b in bagian {
+        let sisa = b.trim_start_matches(|c: char| c.is_ascii_digit());
+        if sisa.len() == b.len() { hasil.push_str(PENANDA); }
+        hasil.push_str(sisa);
+    }
+    hasil.into()
+}
+
 /// Sasaran sebuah konversi eksplisit.
 #[derive(Clone)]
 pub enum Sasaran {
@@ -52,7 +65,7 @@ impl Sasaran {
     }
 
     fn tipe_hasil(&self) -> JrgType {
-        match self { Sasaran::Bulat { repr, .. } => repr.clone(), Sasaran::Pecahan => JrgType::F64,
+        match self { Sasaran::Bulat { repr, .. } => repr.clone(), Sasaran::Pecahan => JrgType::pecahan_bawaan(),
                      Sasaran::Rune => JrgType::Rune }
     }
 }
@@ -121,6 +134,25 @@ fn pangkat_dua_sesudah(batas: i128) -> f64 {
     2f64.powi(n.trailing_zeros() as i32)
 }
 
+/// Sasaran cast pointer mentah: `*const T`, `*mut T`, `raw<T>`.
+pub(crate) fn sasaran_alamat(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Pointer(_))
+        || matches!(ty, TypeExpr::Ownership(o) if matches!(o.qualifier, crate::parser::OwnershipQual::Raw))
+}
+
+/// Tipe hasil `x as *const T` menurut tipe `x`, sama dengan `Codegen::cast_alamat`: literal bulat diputuskan
+/// saat kompilasi, alamat dan `nil` tetap, bulat lain bertag (`nil` atau alamat, dipilih saat jalan).
+pub(crate) fn tipe_cast_alamat(e: &crate::parser::Expr, operan: Option<&JrgType>) -> JrgType {
+    if let crate::parser::Expr::Literal(crate::parser::LitKind::Int(n, _), _) = e {
+        return if *n == 0 { JrgType::Nil } else { JrgType::Alamat };
+    }
+    match operan {
+        Some(t @ (JrgType::Alamat | JrgType::Nil)) => t.clone(),
+        Some(t) if !t.is_int() => JrgType::Nil,
+        _ => JrgType::Any,
+    }
+}
+
 impl Codegen {
     /// `x as T`, `int(x)`, `uint(x)`, `float(x)`, `rune(x)`: aturan acuan,
     /// dengan kegagalan SAAT JALAN di titik yang sama dengan acuannya.
@@ -137,9 +169,11 @@ impl Codegen {
             return Ok(Val { text: "undef".into(), ty: hasil });
         }
         if v.ty == JrgType::Any {
-            return self.per_tag(v, &hasil, span, |cg, isi| cg.cast_eksplisit(isi, s, span),
+            let alamat = matches!(s, Sasaran::Bulat { .. });
+            return self.per_tag(v, &hasil, span, alamat, |cg, isi| cg.cast_eksplisit(isi, s, span),
                                 |tipe| k::pesan_tak_bisa_jadi(tipe, s.nama()));
         }
+        if v.ty == JrgType::F128 { return self.cast_dari_f128(v, s, &hasil); }
         let v = if v.ty == JrgType::F32 { self.coerce_longgar(v, &JrgType::F64) } else { v.clone() };
         let t = &v.ty;
         Ok(match s {
@@ -157,6 +191,12 @@ impl Codegen {
                     self.ubah_numerik(&v, repr)
                 } else if *t == JrgType::Str {
                     self.teks_ke_bulat(&v, nama, *lebar, repr, None)
+                } else if *t == JrgType::Alamat {
+                    // Alamat bilangan tak bertanda; yang tidak muat disebut dalam bentuk `<ptr 0x..>` seperti acuan.
+                    let u = Val { text: v.text.clone(), ty: JrgType::U64 };
+                    let teks = self.build_display_str(&v)?;
+                    self.periksa_bulat(&u, nama, *lebar, repr, &Cetak::Teks(teks), PENANDA, "");
+                    self.coerce_longgar(&u, repr)
                 } else if *t == JrgType::Nil {
                     self.gagal_pasti(&k::pesan_nil_jadi(nama), &hasil)
                 } else {
@@ -191,12 +231,86 @@ impl Codegen {
         })
     }
 
+    /// `f128 as T` (P4.3): ke pecahan dibulatkan sekali; ke bulat dipotong ke arah nol oleh C, NaN/tak hingga/di luar
+    /// 128 bit dan jangkauan sasaran gagal dengan kalimat konversi pecahan — tampilan `f128`-nya cuma di jalur dingin.
+    fn cast_dari_f128(&mut self, v: &Val, s: &Sasaran, hasil: &JrgType) -> Result<Val, String> {
+        let (nama, lebar, repr) = match s {
+            Sasaran::Pecahan => return Ok(self.f128_sempit(v, &JrgType::pecahan_bawaan())),
+            Sasaran::Rune => return Ok(self.gagal_pasti(&k::pesan_tak_bisa_jadi("f128", "rune"), hasil)),
+            Sasaran::Bulat { nama, lebar, repr } => (*nama, *lebar, repr.clone()),
+        };
+        let p = self.alloca_raw("f128.", "fp128", Some(16));
+        self.emit(format!("store fp128 {}, ptr {}, align 16", v.text, p));
+        let r = self.alloca_raw("f128i.", "i128", Some(16));
+        self.ensure_extern("declare i32 @jrg_f128_ke_i128_p(ptr, ptr)", "jrg_f128_ke_i128_p");
+        let st = self.fresh("f128k.");
+        self.emit(format!("{} = call i32 @jrg_f128_ke_i128_p(ptr {}, ptr {})", st, r, p));
+        let c = self.bandingkan("ne", "i32", &st, "0");
+        let f = v.clone();
+        self.gagal_bila(&c, |cg| {
+            let c = cg.bandingkan("eq", "i32", &st, "1");
+            cg.gagal_bila(&c, |cg| cg.panik(&k::pesan_nan(nama)));
+            let teks = cg.teks_f128(&f).ok();
+            let cetak = teks.map(Cetak::Teks);
+            let c = cg.bandingkan("eq", "i32", &st, "2");
+            let pesan = |b: bool| if b { k::pesan_tak_hingga(PENANDA, nama) } else { k::pesan_luar_128(PENANDA, nama) };
+            match &cetak {
+                Some(ct) => {
+                    cg.gagal_bila(&c, |cg| cg.panik_sisip(&pesan(true), ct));
+                    cg.panik_sisip(&pesan(false), ct);
+                }
+                None => cg.terminate("unreachable"),
+            }
+        });
+        let iv = Val { text: self.fresh("f128k."), ty: JrgType::I128 };
+        self.emit(format!("{} = load i128, ptr {}, align 16", iv.text, r));
+        // Jangkauan sasaran: diperiksa dulu tanpa teks, kalimatnya (dengan tampilan `f128`) disusun di jalur dingin.
+        let (rlo, rhi) = lebar.jangkauan();
+        let (plo, phi) = jangkauan(&repr);
+        let (alo, ahi) = (rlo.max(plo), rhi.min(phi));
+        let mut buruk = Vec::new();
+        if alo > i128::MIN { buruk.push(self.bandingkan("slt", "i128", &iv.text, &alo.to_string())); }
+        if ahi < i128::MAX { buruk.push(self.bandingkan("sgt", "i128", &iv.text, &ahi.to_string())); }
+        if let Some(b) = self.gabung_atau(&buruk) {
+            let (f, ivv, repr2) = (v.clone(), iv.clone(), repr.clone());
+            self.gagal_bila(&b, |cg| {
+                match cg.teks_f128(&f) {
+                    Ok(t) => cg.periksa_bulat(&ivv, nama, lebar, &repr2, &Cetak::Teks(t), PENANDA, ""),
+                    Err(_) => {}
+                }
+                cg.terminate("unreachable");
+            });
+        }
+        Ok(self.coerce_longgar(&iv, &repr))
+    }
+
+    /// `x as f128` (P4.3): literal pecahan dari teksnya (aturan L), bilangan dinaikkan (bulat dibulatkan), `bool` 0/1.
+    pub(crate) fn cast_ke_f128(&mut self, e: &crate::parser::Expr, span: Span) -> Result<Val, String> {
+        let v = self.codegen_expr(e, Some(&JrgType::F128))?;
+        if v.ty == JrgType::F128 || v.ty.is_numeric() { return Ok(self.coerce_longgar(&v, &JrgType::F128)); }
+        if v.ty == JrgType::Bool {
+            let b = Val { text: v.text.clone(), ty: JrgType::U8 };
+            return Ok(self.coerce_longgar(&b, &JrgType::F128));
+        }
+        if v.ty == JrgType::Str || v.ty == JrgType::Any {
+            let apa = if v.ty == JrgType::Str { "teks `as f128`" } else { "nilai bertag `as f128`" };
+            return Err(super::galat::tandai(span, k::pesan_f128_belum(apa)));
+        }
+        if v.ty == JrgType::Nil { return Ok(self.gagal_pasti(&k::pesan_nil_jadi("f128"), &JrgType::F128)); }
+        Ok(self.gagal_pasti(&k::pesan_tak_bisa_jadi(&v.ty.nama_typeof(), "f128"), &JrgType::F128))
+    }
+
     /// Pintu parse bilangan bulat (`str::to_int`, `parse_int`, `.to_int()`).
     pub fn pintu_parse_bulat(&mut self, v: &Val, pintu: &str, span: Span) -> Result<Val, String> {
-        let repr = JrgType::I64;
+        self.pintu_parse_bulat_ke(v, pintu, span, None)
+    }
+
+    /// Sama; ke tempat `i128` (`let a: i128 = s.to_int()`) hasilnya 128 bit — jangkauan yang sama dengan acuan.
+    pub fn pintu_parse_bulat_ke(&mut self, v: &Val, pintu: &str, span: Span, ke: Option<&JrgType>) -> Result<Val, String> {
+        let repr = if ke == Some(&JrgType::I128) { JrgType::I128 } else { JrgType::int_bawaan() };
         if v.ty == JrgType::Never { return Ok(Val { text: "undef".into(), ty: repr }); }
         if v.ty == JrgType::Any {
-            return self.per_tag(v, &repr, span, |cg, isi| cg.pintu_parse_bulat(isi, pintu, span),
+            return self.per_tag(v, &repr, span, false, |cg, isi| cg.pintu_parse_bulat_ke(isi, pintu, span, ke),
                                 |tipe| k::pesan_parse_butuh_teks(pintu, tipe));
         }
         if v.ty == JrgType::Str {
@@ -216,7 +330,7 @@ impl Codegen {
         let hasil = JrgType::F64;
         if v.ty == JrgType::Never { return Ok(Val { text: "undef".into(), ty: hasil }); }
         if v.ty == JrgType::Any {
-            return self.per_tag(v, &hasil, span, |cg, isi| cg.pintu_parse_pecahan(isi, pintu, span),
+            return self.per_tag(v, &hasil, span, false, |cg, isi| cg.pintu_parse_pecahan(isi, pintu, span),
                                 |tipe| k::pesan_parse_butuh_teks(pintu, tipe));
         }
         if v.ty == JrgType::Str { return Ok(self.teks_ke_pecahan(v, Some(pintu))); }
@@ -438,7 +552,8 @@ impl Codegen {
 
     /// Nilai yang tipenya baru diketahui saat jalan: dibuka menurut tagnya,
     /// lalu tiap golongan lewat aturan yang sama dengan nilai biasa.
-    fn per_tag(&mut self, v: &Val, hasil: &JrgType, span: Span,
+    /// `alamat`: pointer mentah di dalam kotak ikut dibuka (cuma sasaran bulat yang menerimanya).
+    fn per_tag(&mut self, v: &Val, hasil: &JrgType, span: Span, alamat: bool,
                mut ubah: impl FnMut(&mut Self, &Val) -> Result<Val, String>,
                tak_bisa: impl Fn(&str) -> String) -> Result<Val, String> {
         let tag = self.tag_any(v);
@@ -446,15 +561,16 @@ impl Codegen {
         let gab = self.fresh_label("kvany.gab.");
         let golongan: [(i32, Option<JrgType>, &str); 9] = [
             (TAG_NIL, Some(JrgType::Nil), "nil"), (TAG_BOOL, Some(JrgType::Bool), "bool"),
-            (TAG_INT, Some(JrgType::I64), "int"), (TAG_FLOAT, Some(JrgType::F64), "float"),
+            (TAG_INT, Some(JrgType::int_bawaan()), "int"), (TAG_FLOAT, Some(JrgType::F64), "float"),
             (TAG_RUNE, Some(JrgType::Rune), "rune"), (TAG_STR, Some(JrgType::Str), "string"),
             (TAG_UNIT, None, "unit"), (TAG_SLICE, None, "array"), (TAG_DICT, None, "dict"),
         ];
         let label: Vec<String> = golongan.iter()
             .map(|(t, _, _)| self.fresh_label(&format!("kvany.{}.", t))).collect();
-        let lain = self.fresh_label("kvany.lain.");
-        let kasus: Vec<String> = golongan.iter().zip(&label)
+        let (lain, buram) = (self.fresh_label("kvany.lain."), self.fresh_label("kvany.buram."));
+        let mut kasus: Vec<String> = golongan.iter().zip(&label)
             .map(|((t, _, _), l)| format!("i32 {}, label %{}", t, l)).collect();
+        kasus.push(format!("i32 {}, label %{}", super::codegen_any::TAG_BURAM, buram));
         self.terminate(format!("switch i32 {}, label %{} [ {} ]", tag.text, lain, kasus.join(" ")));
 
         for ((_, ty, nama), l) in golongan.iter().zip(&label) {
@@ -469,6 +585,24 @@ impl Codegen {
                 None => self.panik(&tak_bisa(nama)),
             }
         }
+        // Struct, tuple, enum, fungsi, channel: kalimat acuan dengan nama tipe saat jalan (AGI-20261119-47).
+        self.start_block(buram);
+        if alamat {
+            let kata = self.kata_buram(&JrgType::Alamat);
+            let tempat = self.spill_to_place(v);
+            let (w, c) = (self.fresh("kvaw."), self.fresh("kvac."));
+            self.emit(format!("{} = load i32, ptr {}", w, tempat));
+            self.emit(format!("{} = icmp eq i32 {}, {}", c, w, kata));
+            let (ya, tidak) = (self.fresh_label("kvany.alamat."), self.fresh_label("kvany.bukan."));
+            self.terminate(format!("br i1 {}, label %{}, label %{}", c, ya, tidak));
+            self.start_block(ya);
+            let isi = self.buka_any(v, &JrgType::Alamat, span)?;
+            let r = ubah(self, &isi)?;
+            self.emit(format!("store {} {}, ptr {}", hasil.llvm_ty(), r.text, slot));
+            self.terminate(format!("br label %{}", gab));
+            self.start_block(tidak);
+        }
+        self.panik_tipe_any(v, &tak_bisa);
         // Tag di luar daftar cuma mungkin kalau kotaknya dipasang jalur yang
         // belum ada di sini — bug di jrgc, bukan di program pemakainya.
         self.start_block(lain);
@@ -537,8 +671,15 @@ impl Codegen {
     /// Nilai bertag yang menuju tempat bertipe `tujuan`: tagnya diperiksa saat jalan, dan
     /// yang tidak cocok gagal KERAS dengan tipe aslinya — tidak pernah dibaca sebagai tipe lain.
     pub(crate) fn buka_terperiksa(&mut self, v: &Val, tujuan: &JrgType) -> Option<Val> {
+        // Dict campur disimpan di kotak sebagai `dict<any>`; tipe per kuncinya cuma petunjuk, jadi dipasang kembali.
+        if matches!(tujuan, JrgType::DictCampur(_)) {
+            let isi = self.buka_terperiksa(v, &super::codegen_any::samakan_tipe(tujuan))?;
+            return Some(Val { text: isi.text, ty: tujuan.clone() });
+        }
         let tag = super::codegen_any::tag_untuk(tujuan)?;
         let nol = Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 };
+        // Bulat lebar: `TAG_INT` atau buram `i128`, diperiksa `buka_any` sendiri.
+        if matches!(tujuan, JrgType::U64 | JrgType::I128 | JrgType::U128) { return self.buka_any(v, tujuan, nol).ok(); }
         let t = self.tag_any(v);
         let c = self.fresh("bkt.");
         self.emit(format!("{} = icmp ne i32 {}, {}", c, t.text, tag));
@@ -548,9 +689,41 @@ impl Codegen {
             PENANDA, tujuan.nama_typeof());
         // Nama tipenya dirakit di jalur gagal saja: jalur panas cuma satu pembandingan tag.
         let kotak = v.clone();
-        self.gagal_bila(&c, |cg| match cg.typeof_any(&kotak) {
-            Ok(nama) => cg.panik_sisip(&pesan, &Cetak::Teks(nama)),
-            Err(_) => cg.panik(&pesan.replace(PENANDA, "lain")),
+        let bulat = tujuan.is_int();
+        let tujuan_pecah = tujuan.is_float().then(|| tujuan.nama_typeof());
+        let tag_v = t.text.clone();
+        self.gagal_bila(&c, |cg| {
+            // Titipan `jrgc` (tag 9) menuju bulat cuma mungkin bilangan di luar 64 bit: sebut itu, bukan "`int` ke `int`".
+            if bulat {
+                // Titipan `jrgc` (tag 9) atau buram `i128`: bilangan di luar 64 bit.
+                let kata = cg.kata_buram(&JrgType::I128);
+                cg.pakai_buram = true;
+                let (titipan, w, lebar) = (cg.fresh("bkt."), cg.fresh("bkt."), cg.fresh("bkt."));
+                cg.emit(format!("{} = icmp eq i32 {}, 9", titipan, tag_v));
+                let slot = cg.alloca_typed("bkt.", &JrgType::Any);
+                cg.emit(format!("store %JrgAny {}, ptr {}", kotak.text, slot));
+                cg.emit(format!("{} = load i32, ptr {}", w, slot));
+                cg.emit(format!("{} = icmp eq i32 {}, {}", lebar, w, kata));
+                // Buram `i128`: kalimat "nilai X tidak muat di `T`" yang sama dengan aliran bulat lain, angkanya disebut.
+                let tujuan_b = tujuan.clone();
+                cg.gagal_bila(&lebar, |cg| {
+                    if let Ok(w) = cg.buka_any(&kotak, &JrgType::I128, nol) { cg.periksa_muat_bulat(&w, &tujuan_b); }
+                    cg.panik("bilangan bulat ini tidak muat di 64 bit backend `--emit-llvm` (dua mesin lain menyimpannya di 128 bit)");
+                });
+                cg.gagal_bila(&titipan, |cg| cg.panik("bilangan bulat ini tidak muat di 64 bit backend `--emit-llvm` \
+                    (dua mesin lain menyimpannya di 128 bit)"));
+            }
+            // Kotak `f128` ke tempat pecahan lain: kalimat menyempit bersama tiga mesin.
+            if tujuan_pecah.is_some() && crate::interpreter::konversi::f128_diterima() {
+                let q = cg.fresh("bkt.");
+                cg.emit(format!("{} = icmp eq i32 {}, {}", q, tag_v, super::codegen_any::TAG_F128));
+                let ke = tujuan_pecah.clone().unwrap_or_default();
+                cg.gagal_bila(&q, |cg| cg.panik(&crate::interpreter::konversi::pesan_f128_menyempit(&ke)));
+            }
+            match cg.typeof_any(&kotak) {
+                Ok(nama) => cg.panik_sisip(&pesan, &Cetak::Teks(nama)),
+                Err(_) => cg.panik(&pesan.replace(PENANDA, "lain")),
+            }
         });
         self.buka_any(v, tujuan, nol).ok()
     }
@@ -609,6 +782,9 @@ impl Codegen {
     /// Gagal dengan `pesan`, nilainya disisipkan di tempat penanda. Kalimat
     /// tanpa penanda (mis. teks kosong) dicetak apa adanya.
     pub(crate) fn panik_sisip(&mut self, pesan: &str, cetak: &Cetak) {
+        // Nama berlabel (`ruang_tipe`, `nama_lokal`) memakai penanda yang sama, tapi selalu diikuti nomor.
+        let polos = tanpa_label(pesan);
+        let pesan: &str = &polos;
         let Some((pre, suf)) = pesan.split_once(PENANDA) else {
             self.panik(pesan);
             return;
@@ -661,6 +837,44 @@ impl Codegen {
             }
         }
         self.terminate("unreachable");
+    }
+
+    /// `x as *const T`/`*mut T`/`raw<T>`: aturan acuan (`Interpreter::eval_cast`) — alamat 0 jadi `nil`, bulat
+    /// lain jadi pointer mentah (`JrgType::Alamat`), negatif dan di atas `u64` ditolak dengan kalimat acuan.
+    pub fn cast_alamat(&mut self, e: &crate::parser::Expr, span: Span) -> Result<Val, String> {
+        let petunjuk = matches!(e, crate::parser::Expr::Literal(crate::parser::LitKind::Int(..), _)).then_some(JrgType::U64);
+        let v = self.codegen_expr(e, petunjuk.as_ref())?;
+        match &v.ty {
+            JrgType::Alamat | JrgType::Nil | JrgType::Never => return Ok(v),
+            // Bertag: dibuka menurut tagnya saat jalan, tiap golongan lewat aturan yang sama di bawah.
+            JrgType::Any => return self.per_tag(&v, &JrgType::Any, span, true, |cg, isi| match &isi.ty {
+                JrgType::Alamat | JrgType::Nil => cg.kotak_any(isi, span),
+                t if t.is_int() => cg.alamat_dari_bulat(isi, span),
+                t => { let pesan = k::pesan_tak_bisa_jadi(&t.nama_typeof(), "pointer"); Ok(cg.gagal_pasti(&pesan, &JrgType::Any)) }
+            }, |nama| k::pesan_tak_bisa_jadi(nama, "pointer")),
+            t if t.is_int() => {}
+            t => return Ok(self.gagal_pasti(&k::pesan_tak_bisa_jadi(&t.nama_typeof(), "pointer"), &JrgType::Nil)),
+        }
+        if petunjuk.is_some() {
+            let s = Sasaran::Bulat { nama: "pointer", lebar: Lebar::U64, repr: JrgType::U64 };
+            let n = self.cast_eksplisit(&v, &s, span)?;
+            return Ok(if tipe_cast_alamat(e, None) == JrgType::Nil { Val { text: "zeroinitializer".into(), ty: JrgType::Nil } }
+                      else { Val { text: n.text, ty: JrgType::Alamat } });
+        }
+        self.alamat_dari_bulat(&v, span)
+    }
+
+    /// Bulat jadi pointer mentah bertag: 0 jadi `nil`, lainnya alamat; negatif dan di atas `u64` ditolak.
+    fn alamat_dari_bulat(&mut self, v: &Val, span: Span) -> Result<Val, String> {
+        let s = Sasaran::Bulat { nama: "pointer", lebar: Lebar::U64, repr: JrgType::U64 };
+        let n = self.cast_eksplisit(v, &s, span)?;
+        let kosong = self.kotak_any(&Val { text: "zeroinitializer".into(), ty: JrgType::Nil }, span)?;
+        let isi = self.kotak_any(&Val { text: n.text.clone(), ty: JrgType::Alamat }, span)?;
+        let nol = self.fresh("alnol.");
+        self.emit(format!("{} = icmp eq i64 {}, 0", nol, n.text));
+        let r = self.fresh("alr.");
+        self.emit(format!("{} = select i1 {}, %JrgAny {}, %JrgAny {}", r, nol, kosong.text, isi.text));
+        Ok(Val { text: r, ty: JrgType::Any })
     }
 
     /// Konversi yang PASTI gagal tetap gagal saat jalan, di titik yang sama

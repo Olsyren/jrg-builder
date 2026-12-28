@@ -25,9 +25,10 @@ pub(crate) fn vm_ptr_value(id: u64) -> VmValue {
 pub(crate) fn vm_ptr_id(value: &VmValue, context: &str) -> Result<u64, String> {
     // Kalimatnya milik `dok::ptr::ptr_id`: dict dan struct lain disebut TIPENYA.
     let (VmValue::Map(fields), Some("Ptr")) = (value, value.nama_struct()) else {
-        return Err(format!("{}: butuh Ptr, dapat `{}`", context, value.type_name_penuh()));
+        return Err(crate::dok::ptr::pesan_bukan_ptr(context, &value.type_name_penuh()));
     };
     let fields = fields.lock().unwrap_or_else(|p| p.into_inner());
+    if fields.get("kind").is_some() { return Err(crate::dok::ptr::pesan_handle_jawa(context)); }
     match fields.get("id") {
         Some(VmValue::Int(id)) => u64::try_from(*id)
             .map_err(|_| format!("{}: Ptr tidak valid (`id` {} bukan nomor alokasi)", context, id)),
@@ -90,6 +91,61 @@ pub(crate) type VmResult<T> = Result<T, VmError>;
 
 // ─── CallFrame ───────────────────────────────────────────────────────────
 
+/// Callback yang dipanggil berulang oleh satu HOF: lewat sesi JIT (`jit::panggil::SesiHof`, bingkainya didorong
+/// sekali) selama kodenya native untuk jenis argumennya, selain itu `call_value_immediate_n`. Galat dari
+/// `panggil` sudah menutup sesinya; jalan keluar lain wajib memanggil `tutup`.
+pub(crate) struct Panggil {
+    f: VmValue,
+    /// `--jit` (diputuskan sekali per HOF).
+    #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+    jit: bool,
+    #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+    sesi: Option<crate::jit::panggil::SesiHof>,
+}
+
+impl Panggil {
+    pub(crate) fn baru(vm: &Vm, f: &VmValue) -> Self {
+        #[cfg(not(all(feature = "jit", not(target_arch = "wasm32"))))]
+        let _ = vm;
+        Panggil {
+            f: f.clone(),
+            #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+            jit: vm.profil_jit,
+            #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+            sesi: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn panggil<const N: usize>(&mut self, vm: &mut Vm, args: [VmValue; N]) -> VmResult<VmValue> {
+        #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+        if self.jit { return self.panggil_jit(vm, args); }
+        vm.call_value_immediate_n(&self.f, args)
+    }
+
+    /// Jalur `--jit` `panggil`, terpisah supaya jalur VM tetap sama dengan `call_value_immediate_n`.
+    #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+    #[inline(never)]
+    fn panggil_jit<const N: usize>(&mut self, vm: &mut Vm, args: [VmValue; N]) -> VmResult<VmValue> {
+        if self.sesi.is_none() { self.sesi = crate::jit::panggil::sesi_buka(vm, &self.f, &args); }
+        if let Some(s) = &mut self.sesi {
+            return match crate::jit::panggil::sesi_panggil(vm, s, args) {
+                Ok(h) => { if !s.terbuka { self.sesi = None; } h }
+                Err(args) => {
+                    if let Some(s) = self.sesi.take() { crate::jit::panggil::sesi_tutup(vm, s); }
+                    vm.call_value_immediate_n(&self.f, args)
+                }
+            };
+        }
+        vm.call_value_immediate_n(&self.f, args)
+    }
+
+    pub(crate) fn tutup(self, _vm: &mut Vm) {
+        #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
+        if let Some(s) = self.sesi { crate::jit::panggil::sesi_tutup(_vm, s); }
+    }
+}
+
 pub(crate) struct CallFrame {
     pub(crate) func:   Arc<VmFunction>,
     pub(crate) ip:     usize,
@@ -133,13 +189,51 @@ pub enum NativeKhusus {
     /// `terap_bernama(f, posisional, nama, nilai)` — mesin di balik gula
     /// `f(a, b: 2)`.
     TerapBernama,
+    /// `tangkap(f)` — galat saat jalan di dalam `f` jadi `Err(Galat)` (`interpreter::tangkap`).
+    Tangkap,
     /// HOF bawaan yang dipanggil lewat NILAI-nya (`let f = arr::map`).
     Hof { nama: &'static str },
     /// `py::`/`js::`/`php::`/`lua::`: worker-nya memanggil balik fungsi JRG.
     Ffi { nomor: u16 },
 }
 
+/// Tawaran terima sebuah `select` di VM: didaftarkan `SelectEnd`, ditutup lengan pertama putaran berikutnya.
+pub(crate) struct PilihVm {
+    pub(crate) t: std::sync::Arc<crate::antrean::Tawaran<VmValue>>,
+    pub(crate) kanal: Vec<super::channel::VmChannel>,
+    pub(crate) masuk: Option<(usize, VmValue)>,
+    pub(crate) ditutup: bool,
+}
+
+impl Vm {
+    /// Span instruksi `Call` di bingkai pemanggil (bingkai kedua dari atas), kalau ada.
+    pub(crate) fn span_situs_panggil(&self) -> Option<crate::lexer::Span> {
+        let n = self.frames.len();
+        let fr = self.frames.get(n.checked_sub(2)?)?;
+        let ix = fr.func.chunk.code.get(fr.ip.checked_sub(1)?)?.span;
+        if ix == 0 { None } else { fr.func.chunk.spans.get(ix as usize).copied() }
+    }
+
+    /// Tarik tawaran `select` dari semua kanalnya (lengan berhasil, galat, atau `default`).
+    pub(crate) fn pilih_selesai(&mut self) {
+        if let Some(p) = self.pilih.take() { for c in &p.kanal { c.tarik_tawaran(&p.t); } }
+        self.pilih_kanal.clear();
+        self.pilih_buntu = None;
+    }
+    /// Awal putaran: tutup tawarannya sekali; nilai yang sudah masuk dikembalikan nomor kanalnya.
+    pub(crate) fn pilih_tutup(&mut self) -> Option<usize> {
+        let p = self.pilih.as_mut()?;
+        if !p.ditutup { p.ditutup = true; p.masuk = p.t.tutup(); }
+        p.masuk.as_ref().map(|(n, _)| *n)
+    }
+}
+
 pub struct Vm {
+    /// `select` yang sedang berputar tanpa case siap (detektor kebuntuan); dilepas begitu satu lengan jalan.
+    pub(crate) pilih_buntu: Option<crate::antrean::buntu::PutaranPilih>,
+    /// Tawaran terima `select` yang sedang menunggu, dan kanal terima yang gagal di putaran ini (AGI-20261119-52).
+    pub(crate) pilih: Option<PilihVm>,
+    pub(crate) pilih_kanal: Vec<super::channel::VmChannel>,
     pub stack:    Vec<VmValue>,
     pub globals:  crate::hash_cepat::PetaCepat<String, VmValue>,
     pub(crate) frames:   Vec<CallFrame>,
@@ -166,6 +260,9 @@ impl Vm {
     /// deklarasi program tidak pernah bisa menimpa sebuah builtin.
     pub fn new() -> Self {
         Vm {
+            pilih_buntu: None,
+            pilih: None,
+            pilih_kanal: Vec::new(),
             stack: Vec::with_capacity(256),
             globals: Default::default(),
             frames: Vec::with_capacity(64),
@@ -198,17 +295,40 @@ impl Vm {
 
     /// Used by channel.rs to call a function value from a spawned goroutine.
     pub fn call_value_immediate(&mut self, fn_val: VmValue, args: Vec<VmValue>) -> VmResult<VmValue> {
+        let (dasar, tinggi) = (self.frames.len(), self.stack.len());
         let argc = args.len();
-        let dasar = self.frames.len();
-        let tinggi = self.stack.len();
         self.push(fn_val);
         for a in args { self.push(a); }
+        self.selesaikan_panggilan(argc, dasar, tinggi)
+    }
+
+    /// `call_value_immediate` dengan argumen tetap, tanpa `Vec` per panggilan (pemanggilan balik HOF).
+    /// Pemanggil callback berulang untuk satu HOF (`Panggil::panggil`, lalu `tutup` sesudah loopnya).
+    pub(crate) fn panggil_ulang(&self, f: &VmValue) -> Panggil { Panggil::baru(self, f) }
+
+    pub(crate) fn call_value_immediate_n<const N: usize>(&mut self, fn_val: &VmValue, args: [VmValue; N]) -> VmResult<VmValue> {
+        let (dasar, tinggi) = (self.frames.len(), self.stack.len());
+        self.push(fn_val.clone());
+        for a in args { self.push(a); }
+        self.selesaikan_panggilan(N, dasar, tinggi)
+    }
+
+    /// Fungsi dan `argc` argumennya sudah di stack di atas `tinggi`: jalankan sampai kembali ke `dasar`.
+    #[inline]
+    fn selesaikan_panggilan(&mut self, argc: usize, dasar: usize, tinggi: usize) -> VmResult<VmValue> {
         // Native dan `extern "C"` selesai di dalam `call_value_at` tanpa bingkai baru. Menjalankan
         // `run_until` untuk mereka melanjutkan bingkai PEMANGGIL dari tengah instruksinya.
-        let hasil = self.call_value_at(argc, None, false)
-            .and_then(|_| if self.frames.len() > dasar { self.run_until(dasar) } else { Ok(()) });
+        let hasil = self.call_value_at(argc, None, false);
+        self.selesaikan_dari(hasil, dasar, tinggi)
+    }
+
+    /// Bingkai yang sudah didorong di atas `dasar` dijalankan VM sampai kembali; nilainya (`unit` kalau tidak ada).
+    #[inline(always)]
+    pub(crate) fn selesaikan_dari(&mut self, hasil: VmResult<()>, dasar: usize, tinggi: usize) -> VmResult<VmValue> {
+        let hasil = hasil.and_then(|_| if self.frames.len() > dasar { self.run_until(dasar) } else { Ok(()) });
         if let Err(e) = hasil {
-            // Bingkainya sudah dilepas `run_until`; fungsi dan argumennya dibuang di sini.
+            // Bingkainya sudah dilepas `run_until`, kecuali galat dari kode JIT yang dimasuki `call_value_at`.
+            let e = if self.frames.len() > dasar { self.galat_keluar(dasar, e) } else { e };
             self.stack.truncate(tinggi);
             return Err(e);
         }
@@ -229,7 +349,7 @@ impl Vm {
     /// `arr::zip_with(a, 1, f)` menyebut "argumen ke-1" untuk argumen ke-2.
     pub(crate) fn expect_array_ke(&self, v: &VmValue, ctx: &str, ke: usize, sp: Option<crate::lexer::Span>) -> VmResult<Vec<VmValue>> {
         match v {
-            VmValue::Array(a) => Ok(a.lock().unwrap().clone()),
+            VmValue::Array(a) => Ok(a.lock().unwrap().to_vec()),
             other => Err(VmError::at(crate::interpreter::pesan_arg_harus_array(
                 ctx, ke, &other.type_name_penuh()), sp)),
         }
@@ -271,23 +391,23 @@ impl Vm {
         let mut kelompok: std::collections::HashMap<String, Vec<VmValue>> =
             std::collections::HashMap::new();
         for item in items {
-            let kunci = format!("{}", self.call_value_immediate(f.clone(), vec![item.clone()])?);
+            let kunci = format!("{}", self.call_value_immediate_n(&f, [item.clone()])?);
             kelompok.entry(kunci).or_default().push(item);
         }
         Ok(VmValue::map(
-            kelompok.into_iter().map(|(k, isi)| (k, VmValue::array(isi))).collect(),
+            kelompok.into_iter().map(|(k, isi)| (k, VmValue::array(isi))),
         ))
     }
 
-    /// `sort_by`: pembanding buatan pemakai, lewat sisip biner BERSAMA.
+    /// `sort_by`: pembanding buatan pemakai, lewat urut gabung BERSAMA.
     pub(crate) fn urut_dgn_pembanding(
         &mut self,
         items: Vec<VmValue>,
         f: VmValue,
         sp: Option<crate::lexer::Span>,
     ) -> VmResult<Vec<VmValue>> {
-        crate::interpreter::urut_sisip_biner(items, |item, pembanding| {
-            match self.call_value_immediate(f.clone(), vec![item.clone(), pembanding.clone()])? {
+        crate::interpreter::urut_pembanding(items, |item, pembanding| {
+            match self.call_value_immediate_n(&f, [item.clone(), pembanding.clone()])? {
                 VmValue::Int(n) => Ok(n),
                 VmValue::Float(x) => Ok(if x < 0.0 { -1 } else if x > 0.0 { 1 } else { 0 }),
                 // Bool DITOLAK: `true`/`false` tidak membedakan "lebih kecil" dari "sama".
@@ -307,7 +427,7 @@ impl Vm {
     ) -> VmResult<Vec<VmValue>> {
         let mut pasangan: Vec<(VmValue, VmValue)> = Vec::with_capacity(items.len());
         for item in items {
-            let k = self.call_value_immediate(f.clone(), vec![item.clone()])?;
+            let k = self.call_value_immediate_n(&f, [item.clone()])?;
             pasangan.push((k, item));
         }
         let urut = crate::interpreter::urut_stabil(pasangan, |(ka, _), (kb, _)| {
@@ -333,9 +453,9 @@ impl Vm {
             return Err(VmError::at(crate::interpreter::pesan_koleksi_kosong(
                 konteks, if cari_min { "nilai terkecil" } else { "nilai terbesar" }), sp));
         };
-        let mut kunci = self.call_value_immediate(f.clone(), vec![terbaik.clone()])?;
+        let mut kunci = self.call_value_immediate_n(&f, [terbaik.clone()])?;
         for v in it {
-            let k = self.call_value_immediate(f.clone(), vec![v.clone()])?;
+            let k = self.call_value_immediate_n(&f, [v.clone()])?;
             let o = crate::stdlib::koleksi::cmp_vm(&k, &kunci).ok_or_else(|| VmError::at(
                 crate::interpreter::pesan_kunci_tak_sebanding(
                     konteks, &k.type_name_penuh(), &kunci.type_name_penuh()), sp))?;
@@ -373,7 +493,8 @@ impl Vm {
         }
 
         // 2. Penerima bawaan yang memang punya HOF ini — aturan varian sama dengan interpreter.
-        let varian = obj.bagian_enum().map(|(_, v, _)| v.to_string());
+        // Cuma `Option`/`Result`: enum program bervarian `Some`/`Ok` tidak mewarisi HOF-nya (AGI-20261120-09).
+        let varian = obj.bagian_enum().filter(|(t, _, _)| matches!(*t, "Option" | "Result")).map(|(_, v, _)| v.to_string());
         let punya = match (&obj, varian.as_deref()) {
             (VmValue::Array(_), _) => !matches!(method, "map_err" | "and_then"),
             (_, Some(v)) => match method {
@@ -384,8 +505,11 @@ impl Vm {
             _ => false,
         };
         if !punya {
-            // 3.
-            let callee = self.get_method(&obj, method, sp)?;
+            // 3. Juga method prelude `Option`/`Result` (`<opsi>`) yang bernama HOF (`filter`).
+            let callee = match self.get_method(&obj, method, sp) {
+                Err(e) => match self.fungsi_opsi(&obj, method, Some(argc), sp) { Some(r) => r?, None => return Err(e) },
+                ok => ok?,
+            };
             if matches!(callee, VmValue::NativeFn(_)) {
                 if let Some(p) = Self::pesan_jumlah_arg(&obj, method, argc) {
                     return Err(VmError::at(p, sp));
@@ -411,45 +535,53 @@ impl Vm {
             match method {
                 "map" => {
                     let mut out = Vec::with_capacity(items.len());
+                    let mut p = self.panggil_ulang(&a0);
                     for item in items {
-                        out.push(self.call_value_immediate(a0.clone(), vec![item])?);
+                        out.push(p.panggil(self, [item])?);
                     }
+                    p.tutup(self);
                     self.push(VmValue::array(out));
                 }
                 "filter" => {
                     let mut out = Vec::new();
+                    let mut p = self.panggil_ulang(&a0);
                     for item in items {
-                        if self.call_value_immediate(a0.clone(), vec![item.clone()])?.is_truthy() {
+                        if p.panggil(self, [item.clone()])?.is_truthy() {
                             out.push(item);
                         }
                     }
+                    p.tutup(self);
                     self.push(VmValue::array(out));
                 }
                 "any" => {
                     let mut found = false;
+                    let mut p = self.panggil_ulang(&a0);
                     for item in items {
-                        if self.call_value_immediate(a0.clone(), vec![item])?.is_truthy() {
+                        if p.panggil(self, [item])?.is_truthy() {
                             found = true;
                             break;
                         }
                     }
+                    p.tutup(self);
                     self.push(VmValue::Bool(found));
                 }
                 "all" => {
                     let mut all = true;
+                    let mut p = self.panggil_ulang(&a0);
                     for item in items {
-                        if !self.call_value_immediate(a0.clone(), vec![item])?.is_truthy() {
+                        if !p.panggil(self, [item])?.is_truthy() {
                             all = false;
                             break;
                         }
                     }
+                    p.tutup(self);
                     self.push(VmValue::Bool(all));
                 }
                 // `Option`, sama seperti `.first()`/`.last()`/`.get()`.
                 "find" => {
                     let mut found = opsi_none();
                     for item in items {
-                        if self.call_value_immediate(a0.clone(), vec![item.clone()])?.is_truthy() {
+                        if self.call_value_immediate_n(&a0, [item.clone()])?.is_truthy() {
                             found = opsi_some(item);
                             break;
                         }
@@ -460,7 +592,7 @@ impl Vm {
                     let mut yes = Vec::new();
                     let mut no = Vec::new();
                     for item in items {
-                        if self.call_value_immediate(a0.clone(), vec![item.clone()])?.is_truthy() {
+                        if self.call_value_immediate_n(&a0, [item.clone()])?.is_truthy() {
                             yes.push(item);
                         } else {
                             no.push(item);
@@ -472,25 +604,29 @@ impl Vm {
                 // Dulu bentuk method ini menjawab array aslinya "biar bisa
                 // dirangkai", dan yang dirangkai justru hasil yang dibuang.
                 "each" => {
+                    let mut p = self.panggil_ulang(&a0);
                     for item in items {
-                        self.call_value_immediate(a0.clone(), vec![item])?;
+                        p.panggil(self, [item])?;
                     }
+                    p.tutup(self);
                     self.push(VmValue::Unit);
                 }
                 "count_if" => {
                     let mut n: i128 = 0;
+                    let mut p = self.panggil_ulang(&a0);
                     for item in items {
-                        if self.call_value_immediate(a0.clone(), vec![item])?.is_truthy() {
+                        if p.panggil(self, [item])?.is_truthy() {
                             n += 1;
                         }
                     }
+                    p.tutup(self);
                     self.push(VmValue::Int(n));
                 }
                 // `Option`, sama seperti `find`: `-1` adalah indeks yang SAH di JRG.
                 "find_idx" => {
                     let mut ketemu = opsi_none();
                     for (i, item) in items.into_iter().enumerate() {
-                        if self.call_value_immediate(a0.clone(), vec![item])?.is_truthy() {
+                        if self.call_value_immediate_n(&a0, [item])?.is_truthy() {
                             ketemu = opsi_some(VmValue::Int(i as i128));
                             break;
                         }
@@ -500,7 +636,7 @@ impl Vm {
                 "flat_map" => {
                     let mut out = Vec::new();
                     for item in items {
-                        match self.call_value_immediate(a0.clone(), vec![item])? {
+                        match self.call_value_immediate_n(&a0, [item])? {
                             VmValue::Array(inner) => out.extend(inner.lock().unwrap().iter().cloned()),
                             lain => out.push(lain),
                         }
@@ -532,24 +668,28 @@ impl Vm {
                 }
                 "reduce" => {
                     let mut acc = a1;
+                    let mut p = self.panggil_ulang(&a0);
                     for item in items {
-                        acc = self.call_value_immediate(a0.clone(), vec![acc, item])?;
+                        acc = p.panggil(self, [acc, item])?;
                     }
+                    p.tutup(self);
                     self.push(acc);
                 }
                 // `a.fold(awal, f)` — nilai awal di DEPAN, kebalikan `reduce(f, awal)`.
                 "fold" => {
                     let mut acc = a0;
+                    let mut p = self.panggil_ulang(&a1);
                     for item in items {
-                        acc = self.call_value_immediate(a1.clone(), vec![acc, item])?;
+                        acc = p.panggil(self, [acc, item])?;
                     }
+                    p.tutup(self);
                     self.push(acc);
                 }
                 "zip_with" => {
                     let right = self.expect_array(&a0, "zip_with", sp)?;
                     let mut out = Vec::with_capacity(items.len().min(right.len()));
                     for (x, y) in items.into_iter().zip(right) {
-                        out.push(self.call_value_immediate(a1.clone(), vec![x, y])?);
+                        out.push(self.call_value_immediate_n(&a1, [x, y])?);
                     }
                     self.push(VmValue::array(out));
                 }
@@ -765,6 +905,8 @@ pub(crate) fn ubah_bulat(
     let n = match v {
         Some(Int(n))   => k::cek_muat(*n, nama, lebar)?,
         Some(Float(f)) => k::float_ke_bulat(*f, nama, lebar)?,
+        Some(F32(f))   => k::float_ke_bulat(*f as f64, nama, lebar)?,
+        Some(F128(x))  => crate::f128::ke_bulat(*x, nama, lebar)?,
         Some(Bool(b))  => *b as i128,
         // Rune ke bilangan bulat memberi kode karakternya, sama seperti interpreter.
         Some(Rune(c))  => k::cek_muat_asli(*c as i128, nama, lebar, || c.to_string())?,
@@ -796,12 +938,12 @@ pub(crate) fn vm_ptr_step(a: &[VmValue], fname: &str, delta: i128) -> Result<VmV
         return Err(format!("{}: null pointer dereference", fname));
     }
     let cell = vm_ptr_cell(a.get(0).unwrap_or(&VmValue::Nil), fname)?;
-    let mut g = cell.lock().unwrap_or_else(|p| p.into_inner());
+    let mut g = crate::dok::ptr::kunci_sel(&cell)?;
     let baru = match &*g {
         VmValue::Int(n)   => VmValue::Int(n.checked_add(delta).ok_or_else(|| format!(
             "{}: {}", fname, crate::interpreter::pesan_luber("+", *n, delta)))?),
         VmValue::Float(f) => VmValue::Float(f + delta as f64),
-        lain => return Err(format!("{}: isi Ptr bukan angka (dapat `{}`)", fname, lain.type_name_penuh())),
+        lain => return Err(crate::dok::ptr::pesan_bukan_angka(fname, &lain.type_name_penuh())),
     };
     *g = baru.clone();
     Ok(baru)

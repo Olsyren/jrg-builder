@@ -38,6 +38,17 @@ impl Parser {
         self.dalam += 1;
         Ok(())
     }
+
+    /// Jalankan `f` satu tingkat sarang lebih dalam, selalu turun lagi sesudahnya (juga saat galat) supaya
+    /// kedalaman tidak bocor antar-saudara. Dipakai di tiap pintu pengurai rekursif: ekspresi, tipe, pola.
+    pub(crate) fn dengan_sarang<T>(
+        &mut self, f: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        self.masuk_sarang()?;
+        let r = f(self);
+        self.dalam -= 1;
+        r
+    }
 }
 
 pub struct Parser {
@@ -62,6 +73,10 @@ pub struct Parser {
     literal_min: Option<Span>,
     /// Kedalaman sarang ekspresi/blok yang sedang diurai (`masuk_sarang`).
     dalam: u32,
+    /// Keluarga kembalian fungsi/closure yang sedang diurai, untuk `Expr::Propagate`.
+    keluarga: Keluarga,
+    /// Posisi sesudah bentuk asing yang sudah dilompati utuh; pemulihan di sana tidak memakan token lagi.
+    lompat_sampai: Option<usize>,
 }
 
 /// Batas sarang: lebih dalam dari ini, stack pengurai sendiri habis (dulu SIGABRT tanpa pesan,
@@ -72,7 +87,8 @@ impl Parser {
     pub fn new(tokens: Vec<Token>, recover: bool) -> Self {
         Parser { tokens, pos: 0, errors: Vec::new(),
             tambahan_item: Vec::new(), arg_sebar: Vec::new(), recover,
-                 larang_struct_literal: false, minus_baru: false, literal_min: None, dalam: 0 }
+                 larang_struct_literal: false, minus_baru: false, literal_min: None, dalam: 0,
+                 keluarga: Keluarga::Bebas, lompat_sampai: None }
     }
 
     /// Urai ekspresi sebagai HEADER kontrol: `{` yang menyusulnya membuka
@@ -144,20 +160,45 @@ impl Parser {
         if let Some(pesan) = self.kata_asing_di_sini() {
             return Err(self.error(pesan));
         }
+        if let Some(pesan) = self.bentuk_asing_di_ekspresi() {
+            return Err(self.error(pesan));
+        }
         // `if a = 1 { ... }` — satu sama dengan di kepala syarat. Pesannya
         // dulu "harusnya ada `{`", yang benar tentang tokennya dan menyuruh
         // pembacanya mencari kurawal yang memang belum waktunya.
-        if matches!(kind, TokenKind::LBrace) && matches!(self.current().kind, TokenKind::Eq) {
+        if matches!(self.current().kind, TokenKind::Eq)
+            && (matches!(kind, TokenKind::LBrace) || (matches!(kind, TokenKind::RParen) && self.di_kurung_kepala_syarat())) {
             return Err(self.error(
                 "`=` itu MENUGASKAN nilai, bukan membandingkan — di kepala `if`/`while` \
                  maksudnya hampir pasti `==`. (JRG memang tidak mengizinkan penugasan \
                  di dalam syarat, justru supaya salah ketik ini tidak pernah diam.)"
                     .to_string()));
         }
+        // Badan bergaya titik dua `:` (Python): `def f():`, `if x:`, `fn f() -> int: ...`. Di JRG badan selalu `{ .. }`.
+        if matches!(self.current().kind, TokenKind::Colon) && matches!(kind, TokenKind::LBrace) {
+            return Err(self.error(
+                "badan di JRG selalu dibuka kurung kurawal `{ .. }`, bukan titik dua `:` seperti Python — \
+                 `if syarat { .. }`, `fn f() { .. }`, `for i in 0..n { .. }`".to_string()));
+        }
         Err(self.error(format!(
             "harusnya ada {} di sini, yang ketemu malah {}",
             kind.tulisan(), self.current().kind.tulisan()
         )))
+    }
+
+    /// Posisi kini di dalam `(` yang langsung mengikuti `if`/`while` (`if (x = 5)` gaya C).
+    fn di_kurung_kepala_syarat(&self) -> bool {
+        let mut dalam = 0usize;
+        for j in (0..self.pos).rev() {
+            match self.tokens[j].kind {
+                TokenKind::RParen => dalam += 1,
+                TokenKind::LParen if dalam > 0 => dalam -= 1,
+                TokenKind::LParen => return j > 0 && matches!(self.tokens[j - 1].kind, TokenKind::KwIf | TokenKind::KwWhile),
+                TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Kata dari bahasa lain yang muncul di posisi operator atau penutup.
@@ -260,6 +301,9 @@ impl Parser {
         ParseError { msg, span: self.current().span }
     }
 
+    /// Galat di `span` tertentu — untuk bentuk yang sudah dilompati sebelum dilaporkan.
+    pub(crate) fn error_di(&self, msg: String, span: Span) -> ParseError { ParseError { msg, span } }
+
     pub(crate) fn span_lo(&self) -> Span { self.current().span }
 
     pub(crate) fn merge_span(&self, lo: Span) -> Span {
@@ -287,6 +331,7 @@ impl Parser {
     pub(crate) fn synchronize(&mut self) {
         // Dulu: kalau token SAAT INI (tempat error terjadi) sudah salah satu
         // stop-keyword (mis. `pub`), loop `break` TANPA advance sama sekali.
+        if self.lompat_sampai.take() == Some(self.pos) { return; }
         self.advance();
         loop {
             match &self.current().kind {
@@ -339,6 +384,7 @@ impl Parser {
     /// Pemulihan di tingkat atas berkas: deklarasi yang rusak dilompati UTUH (badannya
     /// ikut), sampai kata kunci deklarasi berikutnya — dulu `}` penutupnya jadi galat kedua.
     pub(crate) fn synchronize_atas(&mut self, mulai: usize) {
+        if self.lompat_sampai.take() == Some(self.pos) { return; }
         let dalam = self.kurawal_terbuka(mulai);
         self.tutup_kurawal(dalam);
         if self.pos == mulai { self.advance(); }
@@ -414,7 +460,7 @@ impl Parser {
         let span = Span::dummy();
         let field = |nama: &str, bawaan: Option<u128>| StructField {
             vis: Visibility::Public, name: nama.to_string(), ty: TypeExpr::Primitive(PrimTy::Int),
-            default: bawaan.map(|n| Box::new(Expr::Literal(LitKind::Int(n), span))), span };
+            default: bawaan.map(|n| Box::new(Expr::Literal(LitKind::bulat(n), span))), span };
         items.push(Item::Struct(StructDecl {
             vis: Visibility::Public, name: "Warna".to_string(),
             generics: GenericParams { params: Vec::new(), span: None }, parent: None, where_clause: Vec::new(),
@@ -461,6 +507,7 @@ impl Parser {
                 continue;
             }
             let s_lo = self.span_lo();
+            let mulai = self.pos;
             match self.parse_stmt() {
                 Ok(st) => {
                     span_stmt = Some(match span_stmt {
@@ -469,7 +516,12 @@ impl Parser {
                     });
                     stmts.push(st);
                 }
-                Err(e) => { self.errors.push(e); self.synchronize(); }
+                Err(e) => {
+                    self.errors.push(e);
+                    let dalam = self.kurawal_terbuka(mulai);
+                    if dalam > 0 { self.tutup_kurawal(dalam); }
+                    else if !self.lompati_kepala_gagal(mulai) { self.synchronize(); }
+                }
             }
             self.skip_semis();
         }
@@ -570,6 +622,7 @@ impl Parser {
                 _ => {}
             }
         }
+        pm.struktur = struktur_pasti(file);
         // `T::m(..)`: cuma method yang dideklarasikan tepat sekali untuk `T` di berkas ini
         // (warisan, default trait dan nama ganda diputuskan saat jalan), tipe non-generik.
         let mut metode: HashMap<String, Option<(usize, Option<usize>, Vec<String>)>> = HashMap::new();
@@ -604,6 +657,7 @@ impl Parser {
                 for v in &d.variants { pemilik.entry(v.name.clone()).or_default().push(d.name.clone()); }
             }
         }
+        pm.varian_berkas = pemilik.iter().map(|(v, e)| (v.clone(), e[0].clone())).collect();
         pm.varian_ganda = pemilik.into_iter().filter(|(_, e)| e.len() > 1).collect();
         pm.berkas(&file.items);
         pm
@@ -649,13 +703,7 @@ impl Parser {
                 }
             }
             let tabrak_varian = |nama: &str, kw: &str, span: Span, temuan: &mut Vec<(String, Span)>| {
-                if let Some(tipe) = varian.get(nama) {
-                    temuan.push((format!(
-                        "`{}` sudah jadi nama varian `{}::{}` di berkas ini, sekarang sebagai `{}`\n \
-                         bantuan: nama `{}` telanjang selalu berarti variannya, jadi deklarasi ini \
-                         tidak akan pernah terjangkau — ganti salah satu namanya",
-                        nama, tipe, nama, kw, nama), span));
-                }
+                if let Some(tipe) = varian.get(nama) { temuan.push((pesan_nama_varian(nama, tipe, kw), span)); }
             };
             for item in &file.items {
                 match item {
@@ -757,6 +805,10 @@ impl Parser {
 
         let mut dikenal: std::collections::HashSet<String> =
             TIPE_BAWAAN.iter().map(|s| s.to_string()).collect();
+        // Vektor SIMD (P3, `JRG_SIMD=1`): `f32x4` dkk. — juga penanda `m32x4` — sah sebagai anotasi.
+        if crate::simd::simd_sungguhan() {
+            dikenal.extend(crate::simd::SEMUA.iter().map(|(n, _)| n.to_string()));
+        }
         for item in &file.items {
             match item {
                 Item::Struct(sd) => { dikenal.insert(sd.name.clone()); }
@@ -1168,7 +1220,7 @@ pub const TIPE_BAWAAN: &[&str] = &[
     "Canvas", "Channel", "PyObj", "JsObj", "PhpObj", "Nd", "Atomic", "Mutex",
     // Struct yang dibuat interpreter sendiri.
     "DokDb", "DokHttpResp", "DokLinReg", "DokRequest", "DokResponse", "DokWs",
-    "HeapStats", "JsonObject", "MousePos", "Ptr", "UdpPacket",
+    "HeapStats", "JsonObject", "MousePos", "Ptr", "UdpPacket", "Galat",
     // Handle modul `.wasm` yang sedang dimuat (`wasm::muat`).
     "WasmModul",
     // Handle pointer fungsi .NET (`dotnet::fungsi`).
@@ -1354,32 +1406,50 @@ fn kumpul_tipe_ekspr(e: &Expr, generik: &[String], keluar: &mut Vec<(String, Spa
 }
 
 /// Nama yang diikat sebuah pola, dalam URUTAN KEMUNCULAN.
-fn kumpul_nama_pola(p: &Pattern, keluar: &mut Vec<String>) {
+/// Nama yang diikat sebagai `mut` di pola: `let (mut a, b) = .. else` dulu kehilangan `mut`-nya (AGI-20261119-04).
+pub(crate) fn nama_mut_pola(p: &Pattern, keluar: &mut Vec<String>) {
+    match p {
+        Pattern::Ident { name, is_mut: true, .. } => keluar.push(name.clone()),
+        Pattern::Binding { inner, .. } | Pattern::Ref { inner, .. } => nama_mut_pola(inner, keluar),
+        Pattern::Tuple { elems, .. } => { for e in elems { nama_mut_pola(e, keluar) } }
+        Pattern::Struct { fields, .. } => { for f in fields { nama_mut_pola(&f.pat, keluar) } }
+        Pattern::Enum { inner: Some(i), .. } => nama_mut_pola(i, keluar),
+        Pattern::Array { before, after, .. } => { for e in before.iter().chain(after) { nama_mut_pola(e, keluar) } }
+        _ => {}
+    }
+}
+
+/// Nama yang PASTI diikat pola: boleh kurang, tidak pernah lebih (penjaga arena LLVM bergantung padanya), jadi nama
+/// berhuruf kapital dilewati — bisa varian unit yang menguji. `let .. else` memakai `nama_ekspor_let_else`.
+pub(crate) fn kumpul_nama_pola(p: &Pattern, keluar: &mut Vec<String>) { kumpul_nama(p, false, keluar) }
+
+/// Nama yang dikeluarkan `let POLA = e else {..}`: juga pengikat berhuruf kapital (`Some(X)`, AGI-20261215-06). Varian
+/// unit berkas yang ikut terkumpul MENGUJI dirinya sendiri di `let` hasil penurunan, jadi artinya tetap; `None` tak pernah.
+pub(crate) fn nama_ekspor_let_else(p: &Pattern, keluar: &mut Vec<String>) { kumpul_nama(p, true, keluar) }
+
+fn kumpul_nama(p: &Pattern, kapital: bool, keluar: &mut Vec<String>) {
     match p {
         Pattern::Ident { name, .. } => {
-            // `_` tidak mengikat, dan nama varian unit MENGUJI alih-alih mengikat
-            // (`None`, atau varian tanpa payload yang disebut telanjang) — memasukkannya …
-            if name != "_" && !name.starts_with(char::is_uppercase) {
+            let varian_mungkin = name.starts_with(char::is_uppercase);
+            if name != "_" && name != "None" && (kapital || !varian_mungkin) {
                 keluar.push(name.clone());
             }
         }
         Pattern::Binding { name, inner, .. } => {
             keluar.push(name.clone());
-            kumpul_nama_pola(inner, keluar);
+            kumpul_nama(inner, kapital, keluar);
         }
-        Pattern::Tuple { elems, .. } => { for e in elems { kumpul_nama_pola(e, keluar) } }
-        Pattern::Struct { fields, .. } => { for f in fields { kumpul_nama_pola(&f.pat, keluar) } }
-        Pattern::Enum { inner, .. } => { if let Some(i) = inner { kumpul_nama_pola(i, keluar) } }
-        Pattern::Ref { inner, .. } => kumpul_nama_pola(inner, keluar),
+        Pattern::Tuple { elems, .. } => { for e in elems { kumpul_nama(e, kapital, keluar) } }
+        Pattern::Struct { fields, .. } => { for f in fields { kumpul_nama(&f.pat, kapital, keluar) } }
+        Pattern::Enum { inner, .. } => { if let Some(i) = inner { kumpul_nama(i, kapital, keluar) } }
+        Pattern::Ref { inner, .. } => kumpul_nama(inner, kapital, keluar),
         Pattern::Array { before, rest, after, .. } => {
-            for e in before { kumpul_nama_pola(e, keluar) }
+            for e in before { kumpul_nama(e, kapital, keluar) }
             if let Some(Some(n)) = rest { keluar.push(n.clone()) }
-            for e in after { kumpul_nama_pola(e, keluar) }
+            for e in after { kumpul_nama(e, kapital, keluar) }
         }
-        // Alternasi tidak boleh menyumbang nama: tiap cabangnya bisa
-        // mengikat himpunan yang berbeda, dan `let … else` butuh satu
-        // himpunan yang pasti.
-        Pattern::Or { .. } => {}
+        // Tiap cabang alternatif wajib mengikat nama yang sama (`cek_alternatif`), jadi cabang pertama mewakili.
+        Pattern::Or { pats, .. } => { if let Some(p) = pats.first() { kumpul_nama(p, kapital, keluar) } }
         Pattern::Literal { .. } | Pattern::Range { .. } | Pattern::Wildcard(_) => {}
     }
 }
@@ -1433,6 +1503,65 @@ fn periksa_ekor_main(items: &mut [Item]) {
     }
 }
 
+/// `x.hantu()`/`x.hantu` atas lokal `let x = T { .. }` yang anggotanya pasti diketahui (`--periksa`).
+pub fn anggota_tak_ada(file: &ParsedFile) -> Vec<(String, Span)> {
+    Parser::telusuri_lingkup(file).anggota_hilang
+}
+
+/// Field (urut abjad, termasuk warisan) dan method tiap struct berkas ini — hanya yang PASTI: induk dari luar
+/// berkas, atau `impl` atas trait yang tidak dideklarasikan di sini (default-nya tak terlihat), membuatnya keluar.
+fn struktur_pasti(file: &ParsedFile) -> std::collections::HashMap<String, (Vec<String>, Vec<String>)> {
+    use std::collections::{HashMap, HashSet};
+    let mut induk: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut field: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut trait_: HashMap<&str, Vec<String>> = HashMap::new();
+    for item in &file.items {
+        match item {
+            Item::Struct(d) => {
+                induk.insert(&d.name, d.parent.as_deref());
+                field.insert(&d.name, d.fields.iter().map(|f| f.name.clone()).collect());
+            }
+            Item::Trait(t) => {
+                trait_.insert(&t.name, t.items.iter().map(|i| match i {
+                    TraitItem::Method(f) | TraitItem::DefaultMethod(f) => f.name.clone() }).collect());
+            }
+            _ => {}
+        }
+    }
+    let mut metode: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut tak_pasti: HashSet<String> = HashSet::new();
+    for item in &file.items {
+        let Item::Impl(im) = item else { continue };
+        let TypeExpr::Named(nt) = &im.self_type else { continue };
+        if nt.package.is_some() || nt.modul.is_some() { continue }
+        let m = metode.entry(nt.name.clone()).or_default();
+        for i in &im.items { if let ImplItem::Method(f) = i { m.insert(f.name.clone()); } }
+        match &im.trait_ref {
+            None => {}
+            Some(TypeExpr::Named(tr)) if tr.package.is_none() && tr.modul.is_none() && trait_.contains_key(tr.name.as_str()) =>
+                m.extend(trait_[tr.name.as_str()].iter().cloned()),
+            Some(_) => { tak_pasti.insert(nt.name.clone()); }
+        }
+    }
+    let mut hasil = HashMap::new();
+    'tipe: for nama in field.keys() {
+        let (mut f, mut m, mut kini, mut langkah) = (Vec::new(), HashSet::new(), Some(*nama), 0);
+        while let Some(t) = kini {
+            langkah += 1;
+            if langkah > 64 || tak_pasti.contains(t) || !field.contains_key(t) { continue 'tipe }
+            f.extend(field[t].iter().cloned());
+            if let Some(x) = metode.get(t) { m.extend(x.iter().cloned()); }
+            kini = induk[t];
+        }
+        f.sort();
+        f.dedup();
+        let mut m: Vec<String> = m.into_iter().collect();
+        m.sort();
+        hasil.insert(nama.to_string(), (f, m));
+    }
+    hasil
+}
+
 /// Panggilan fungsi tingkat atas berkas ini dengan jumlah argumen di luar batas (`--periksa`).
 pub fn aritas_fungsi_pemakai(file: &ParsedFile) -> Vec<(String, Span)> {
     Parser::telusuri_lingkup(file).aritas_pemakai
@@ -1457,4 +1586,11 @@ pub fn lokal_tak_dibaca(file: &ParsedFile) -> Vec<(String, Span)> {
     let mut v = Parser::telusuri_lingkup(file).tak_dibaca;
     v.sort_by_key(|(_, sp)| sp.lo.0);
     v
+}
+
+/// Nama varian telanjang milik berkas dipakai lagi oleh `fn`/`const`/`var` tingkat atas atau `let`/`const` lokal.
+pub(crate) fn pesan_nama_varian(nama: &str, tipe: &str, kw: &str) -> String {
+    format!("`{}` sudah jadi nama varian `{}::{}` di berkas ini, sekarang sebagai `{}`\n \
+             bantuan: nama `{}` telanjang selalu berarti variannya, jadi deklarasi ini \
+             tidak akan pernah terjangkau — ganti salah satu namanya", nama, tipe, nama, kw, nama)
 }

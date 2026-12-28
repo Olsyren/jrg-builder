@@ -227,11 +227,29 @@ impl Interpreter {
                 }
                 return Ok(());
             }
-            Pattern::Array { before, after, .. } => {
+            Pattern::Array { before, rest, after, .. } => {
+                // Elemen cuma diperiksa kalau panjangnya cocok, seperti VM
+                // yang menguji panjang sebelum sub-polanya.
                 let kosong = Value::Nil;
-                for e in before.iter().chain(after.iter()) { self.cek_pola(e, &kosong)?; }
+                let vs: &[Value] = match val { Value::Array(a) => &a[..], _ => &[] };
+                let muat = match rest {
+                    None => vs.len() == before.len() + after.len(),
+                    Some(_) => vs.len() >= before.len() + after.len(),
+                };
+                for (k, e) in before.iter().enumerate() {
+                    self.cek_pola(e, if muat { &vs[k] } else { &kosong })?;
+                }
+                let mulai = vs.len().saturating_sub(after.len());
+                for (k, e) in after.iter().enumerate() {
+                    self.cek_pola(e, if muat { &vs[mulai + k] } else { &kosong })?;
+                }
                 return Ok(());
             }
+            Pattern::Or { pats, .. } => {
+                for p in pats { self.cek_pola(p, val)?; }
+                return Ok(());
+            }
+            Pattern::Ref { inner, .. } => return self.cek_pola(inner, val),
             Pattern::Struct { ty, fields, .. } => {
                 // Field yang tidak ada dulu cuma membuat lengannya dilewati:
                 // salah ketik satu huruf jadi cabang yang tak pernah jalan.
@@ -333,14 +351,12 @@ impl Interpreter {
                 None => true,
             },
 
-            Pattern::Literal { lit, .. } => match (lit, val) {
-                (LitKind::Int(a),   Value::Int(b))   => *a as i128 == *b,
-                (LitKind::Float(a), Value::Float(b)) => a == b,
-                (LitKind::Bool(a),  Value::Bool(b))  => a == b,
-                (LitKind::Str(a),   Value::Str(b))   => **a == ***b,
-                (LitKind::Nil,      Value::Nil)       => true,
-                (LitKind::Rune(a),  Value::Rune(b))  => a == b,
-                _                                    => false,
+            // Pola literal adalah uji `==` (satu definisi): `2` cocok dengan `2.0` seperti rentangnya dan
+            // seperti VM/LLVM — dulu cuma jenis yang sama, dan literal teks mentah tidak pernah cocok.
+            Pattern::Literal { lit, .. } => match (val, crate::interpreter::konversi::lit_f32(lit)) {
+                // Aturan L: literal pecahan lawan nilai `f32` dibulatkan dari teksnya.
+                (Value::F32(x), Some(f)) => *x == f,
+                _ => Self::nilai_sama(&self.eval_lit(lit), val).unwrap_or(false),
             },
 
             Pattern::Enum { ty, variant, inner, .. } => {

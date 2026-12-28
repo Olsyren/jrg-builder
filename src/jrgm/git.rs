@@ -42,7 +42,7 @@ impl Kunci {
         Ok(Kunci { berkas, isi, dipakai: Vec::new(), berubah: false })
     }
 
-    fn cari(&self, url: &str, rev: &str) -> Option<&str> {
+    pub(crate) fn cari(&self, url: &str, rev: &str) -> Option<&str> {
         self.isi.iter().find(|(u, r, _)| u == url && r == rev).map(|(_, _, c)| c.as_str())
     }
 
@@ -68,7 +68,7 @@ impl Kunci {
             let t = crate::stdlib::toml::tulis_teks;
             s.push_str(&format!("{} = {}\n", t(&format!("{} @ {}", u, r)), t(c)));
         }
-        std::fs::write(&self.berkas, s).map_err(|e| format!("jrgm.lock: {}", crate::host::galat_io(&e)))?;
+        super::tulis_utuh(&self.berkas, s).map_err(|e| format!("jrgm.lock: {}", crate::host::galat_io(&e)))?;
         self.berubah = false;
         Ok(())
     }
@@ -87,16 +87,47 @@ fn sidik(s: &str) -> String {
     format!("{:016x}", h)
 }
 
+/// Cuma transport ini yang boleh dipakai git untuk dependensi. URL datang dari `jrgm.toml` proyek orang lain:
+/// `ext::` menjalankan perintah dan `<nama>::` memanggil `git-remote-<nama>` dari PATH, dan yang menutupnya cuma
+/// konfigurasi git pemakai (Fase AMAN-63).
+const PROTOKOL_GIT: &str = "https:http:ssh:git:file";
+
 /// Jalankan git; keluarannya (stdout) kalau sukses, kalimat galat bersebab kalau tidak.
 fn git(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
     let mut c = Command::new("git");
     if let Some(d) = dir { c.current_dir(d); }
-    c.args(args).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+    c.args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ALLOW_PROTOCOL", PROTOKOL_GIT).stdin(Stdio::null());
     let out = c.output().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound {
         "dependensi git butuh `git`, dan perintahnya tidak ada\n  bantuan: `sudo apt install git` (Termux: `pkg install git`)".to_string()
     } else { format!("git: {}", crate::host::galat_io(&e)) })?;
     if out.status.success() { return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string()); }
     Err(format!("`git {}` gagal: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()))
+}
+
+/// `https://`, `http://`, `ssh://`, `git://`, atau bentuk scp `user@host:jalur` — bukan `file://` atau jalur lokal.
+pub(crate) fn url_jarak_jauh(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    if ["https://", "http://", "ssh://", "git://"].iter().any(|p| u.starts_with(p)) { return true; }
+    // scp: `git@github.com:a/b.git` — ada `@` dan `:` sebelum `/` pertama, tanpa `://`.
+    !u.contains("://") && u.split('/').next().is_some_and(|h| h.contains('@') && h.contains(':'))
+}
+
+/// Tautan simbolik di salinan paket ditolak: `src/x.jrg -> /di/luar` membuat `import` membaca berkas pemakai.
+fn tolak_tautan(akar: &Path) -> Result<(), String> {
+    let mut tumpuk = vec![akar.to_path_buf()];
+    while let Some(d) = tumpuk.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| crate::host::galat_io(&e))? {
+            let p = e.map_err(|e| crate::host::galat_io(&e))?.path();
+            let md = std::fs::symlink_metadata(&p).map_err(|e| crate::host::galat_io(&e))?;
+            if md.file_type().is_symlink() {
+                let rel = p.strip_prefix(akar).unwrap_or(&p).display().to_string();
+                return Err(format!("paket memuat tautan simbolik `{}` — ditolak, karena tautan bisa menunjuk \
+                    berkas di luar salinan paket", rel));
+            }
+            if md.is_dir() { tumpuk.push(p); }
+        }
+    }
+    Ok(())
 }
 
 /// Cermin telanjang repositori `url` di tembolok, diambil atau diperbarui kalau `segarkan`.
@@ -108,7 +139,8 @@ fn cermin(url: &str, segarkan: bool) -> Result<PathBuf, String> {
         let _ = std::fs::remove_dir_all(&db);
         let judul = format!("mengambil {}", url);
         let mut c = Command::new("git");
-        c.args(["-c", "protocol.ext.allow=never", "clone", "--bare", "--quiet", "--", url, &db_s]).env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio::null());
+        c.args(["-c", "protocol.ext.allow=never", "clone", "--bare", "--quiet", "--", url, &db_s]).env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ALLOW_PROTOCOL", PROTOKOL_GIT).stdin(Stdio::null());
         let out = crate::putar::jalankan(&mut c, &judul).map_err(|e| format!("git: {}", crate::host::galat_io(&e)))?;
         if !out.status.success() {
             return Err(format!("tidak bisa mengambil `{}`: {}", url, String::from_utf8_lossy(&out.stderr).trim()));
@@ -162,6 +194,7 @@ pub(crate) fn siapkan(kunci: &mut Kunci, nama: &str, url: &str, rev: &str, segar
     if !a.success() || !tar.success() {
         return Err(format!("tidak bisa membuka commit {} dari `{}`", &commit[..12.min(commit.len())], url));
     }
+    if let Err(e) = tolak_tautan(&sementara) { let _ = std::fs::remove_dir_all(&sementara); return Err(e); }
     let _ = std::fs::remove_dir_all(&tujuan);
     std::fs::rename(&sementara, &tujuan).map_err(|e| crate::host::galat_io(&e))?;
     Ok(tujuan)
@@ -183,40 +216,16 @@ pub(crate) fn cmd_update(nama: Option<&str>) -> Result<(), String> {
     if !akar.join("jrgm.toml").is_file() {
         return Err("jrgm update: tidak ada `jrgm.toml` di sini — jalankan dari akar proyek".into());
     }
-    let mut kunci = Kunci::baca(&akar)?;
-    let mut tumpukan = vec![akar.clone()];
-    let mut sudah: Vec<String> = Vec::new();
-    let (mut maju, mut tetap, mut cocok) = (0, 0, false);
-    while let Some(dir) = tumpukan.pop() {
-        let m = super::manifes::Manifest::load(&dir)?;
-        for d in m.dependencies.iter().chain(if dir == akar { m.dev_dependencies.iter() } else { [].iter() }) {
-            let Some((url, rev)) = &d.git else { tumpukan.push(d.akar.clone()); continue };
-            let kunci_ini = format!("{} @ {}", url, rev);
-            if sudah.contains(&kunci_ini) { continue; }
-            sudah.push(kunci_ini);
-            let lama = kunci.cari(url, rev).map(str::to_string);
-            let segarkan = nama.map_or(true, |n| n == d.nama);
-            cocok |= nama == Some(d.nama.as_str());
-            let dir_dep = siapkan(&mut kunci, &d.nama, url, rev, segarkan)?;
-            let baru = kunci.cari(url, rev).unwrap_or("").to_string();
-            match &lama {
-                Some(l) if *l == baru => tetap += 1,
-                _ => {
-                    maju += 1;
-                    println!("  {} {} -> {}", d.nama, lama.as_deref().map_or("(baru)", |l| &l[..12.min(l.len())]), &baru[..12.min(baru.len())]);
-                }
-            }
-            tumpukan.push(dir_dep);
-        }
-    }
+    let mut sg = super::dependensi::Segar { nama: nama.map(str::to_string), sudah: Vec::new(), maju: 0, tetap: 0, cocok: false };
+    super::dependensi::graf_segar(&akar, true, Some(&mut sg))?;
+    let (maju, tetap, cocok) = (sg.maju, sg.tetap, sg.cocok);
     if let Some(n) = nama.filter(|_| !cocok) {
         return Err(format!("jrgm update: `{}` bukan dependensi git proyek ini", n));
     }
-    kunci.simpan()?;
     if maju + tetap == 0 {
-        println!("tidak ada dependensi git; dependensi path selalu terbaca versi terakhirnya");
+        crate::cetak_t!("tidak ada dependensi git; dependensi path selalu terbaca versi terakhirnya");
     } else {
-        println!("{} dimajukan, {} sudah terbaru", maju, tetap);
+        crate::cetak_t!("{} dimajukan, {} sudah terbaru", maju, tetap);
     }
     Ok(())
 }
@@ -254,20 +263,22 @@ pub(crate) fn cmd_publish(dry_run: bool) -> Result<(), String> {
             "jrgm publish: tidak tahu ke mana mendorong — tidak ada remote `origin`\n  bantuan: \
              `git remote add origin <url>`, atau `repositori = \"<url>\"` di [package]".to_string())?,
     };
+    // Tujuan dari manifes orang lain tidak boleh jadi opsi `git push` (`--receive-pack=..`, AGI-20261119-22).
+    super::manifes::periksa_git("repositori", &tujuan, "HEAD").map_err(|e| format!("jrgm publish: {}", e))?;
     super::perintah::cmd_build("dev", None, false, true)?;
-    if akar.join("tests").is_dir() { super::perintah::cmd_test(None, false, 120)?; }
+    if akar.join("tests").is_dir() { super::perintah::cmd_test(None, false, false, false, 120)?; }
     let commit = git(&["rev-parse", "HEAD"], Some(&akar))?;
     if dry_run {
-        println!("akan menandai commit {} sebagai `{}` dan mendorongnya ke {}", &commit[..12], tag, tujuan);
-        println!("(--dry-run: tidak ada yang ditulis)");
+        crate::cetak_t!("akan menandai commit {} sebagai `{}` dan mendorongnya ke {}", &commit[..12], tag, tujuan);
+        crate::cetak_t!("(--dry-run: tidak ada yang ditulis)");
         return Ok(());
     }
     git(&["tag", "-a", &tag, "-m", &format!("{} {}", m.name, m.version)], Some(&akar))?;
-    if let Err(e) = git(&["push", "--quiet", &tujuan, &format!("refs/tags/{}", tag)], Some(&akar)) {
+    if let Err(e) = git(&["-c", "protocol.ext.allow=never", "push", "--quiet", "--", &tujuan, &format!("refs/tags/{}", tag)], Some(&akar)) {
         let _ = git(&["tag", "-d", &tag], Some(&akar));
         return Err(format!("jrgm publish: {}\n  catatan: tag lokal `{}` dibuang lagi, jadi publish bisa diulang", e, tag));
     }
-    println!("{} {} diterbitkan ({} di {})", m.name, m.version, tag, tujuan);
-    println!("pemakai: jrgm add {} --git {} --version {}", m.name, tujuan, m.version);
+    crate::cetak_t!("{} {} diterbitkan ({} di {})", m.name, m.version, tag, tujuan);
+    crate::cetak_t!("pemakai: jrgm add {} --git {} --version {}", m.name, tujuan, m.version);
     Ok(())
 }

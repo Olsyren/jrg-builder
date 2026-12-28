@@ -35,6 +35,8 @@ pub mod galat_index;
 pub mod konversi;
 pub mod operator;
 pub mod tugas;
+pub mod tangkap;
+mod opsi;
 pub mod stdlib_src;
 
 pub use value::*;
@@ -65,6 +67,8 @@ use crate::parser::ImplDecl;
 pub struct StructDefInfo {
     pub parent: Option<String>,
     pub fields: Vec<StructField>,
+    /// Nama tingkat atas berkas yang mendeklarasikannya: nilai bawaan field dihitung di sana (#1586).
+    pub rumah: env::Globals,
 }
 
 /// Yang dibawa pulang satu modul selain nilai ekspornya: varian ber-tipe (`Warna::Rgb`)
@@ -113,6 +117,8 @@ pub struct Interpreter {
     /// Deklarasi tiap struct (field + induk pewarisan opsional), dipakai untuk:
     /// (1) mengisi field induk otomatis saat konstruksi `Expr::Struct` (lihat …
     pub struct_defs: crate::hash_cepat::PetaCepat<String, std::sync::Arc<StructDefInfo>>,
+    /// Ada struct ber-field beranotasi `f32` di bawah `JRG_F32=1` (N5): penjaga satu baca untuk literal dan tulis field.
+    pub ada_struct_f32: bool,
     /// Nama yang DIKENAL tapi bukan nilai: nama tipe (struct/enum) dan `extern
     /// static` yang belum didukung.
     pub non_value_names: HashMap<String, String>,
@@ -177,6 +183,14 @@ pub struct Interpreter {
 thread_local! {
     /// Alamat dekat puncak stack thread ber-stack `INTERPRETER_STACK_SIZE`; 0 = tidak tercatat.
     static PUNCAK_STACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Ukuran stack yang tercatat; 0 = `INTERPRETER_STACK_SIZE`.
+    static UKURAN_STACK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Stack thread yang tidak dibuat `jrgc` (thread utama biner `--emit-llvm`): puncak dan ukurannya dicatat
+/// pemanggil; jawabannya catatan lama, untuk dipulihkan sesudahnya.
+pub fn pasang_stack_luar(puncak: usize, ukuran: usize) -> (usize, usize) {
+    (PUNCAK_STACK.with(|c| c.replace(puncak)), UKURAN_STACK.with(|c| c.replace(ukuran)))
 }
 
 /// Dipanggil paling awal di tiap thread yang dibuat dengan `INTERPRETER_STACK_SIZE`.
@@ -201,12 +215,17 @@ pub fn di_stack_lega<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 /// `Some(true)` kalau stack thread ini tinggal seperdelapan; `None` kalau puncaknya tidak tercatat.
 /// Rekursi dibatasi sumber daya, seperti di LLVM — bukan angka karangan.
 pub fn stack_menipis() -> Option<bool> {
+    let ukuran = match UKURAN_STACK.with(|c| c.get()) { 0 => Interpreter::INTERPRETER_STACK_SIZE, n => n };
+    stack_terpakai().map(|t| t > ukuran - ukuran / 8)
+}
+
+/// Byte stack thread ini yang sudah terpakai sejak `catat_puncak_stack`; `None` = thread tanpa catatan.
+pub fn stack_terpakai() -> Option<usize> {
     let puncak = PUNCAK_STACK.with(|c| c.get());
     if puncak == 0 { return None; }
     let p = 0u8;
     let kini = std::hint::black_box(&p) as *const u8 as usize;
-    let ukuran = Interpreter::INTERPRETER_STACK_SIZE;
-    Some(puncak.saturating_sub(kini) > ukuran - ukuran / 8)
+    Some(puncak.saturating_sub(kini))
 }
 
 impl Interpreter {
@@ -217,6 +236,7 @@ impl Interpreter {
             struct_variant_owner: Default::default(),
             varian_struct_field: Default::default(),
             struct_defs: Default::default(),
+            ada_struct_f32: false,
             non_value_names: HashMap::new(),
             contoh_modul: HashMap::new(),
             varian_modul: HashMap::new(),
@@ -320,7 +340,7 @@ impl Interpreter {
             crate::host::tulis_baris(&crate::uji::baris_hasil(nama, &hasil, baris));
         }
         crate::host::tulis_baris(&crate::uji::rangkuman(lulus, gagal));
-        self.join_all_goroutines();
+        let _ = self.join_all_goroutines();
         Ok(gagal)
     }
 
@@ -341,6 +361,8 @@ impl Interpreter {
     }
 
     pub fn run_file(&mut self, file: &ParsedFile) -> Result<(), RuntimeError> {
+        // Thread ini yang menjalankan `main`: kebuntuan dilaporkan dari sini (`antrean::buntu`).
+        crate::antrean::buntu::aktifkan();
         // ── Proses top-level imports dulu (Tier 2 module system) ───────────
         let file = &self.siapkan_utama(file)?;
         self.hoist_top_level(file)?;
@@ -403,22 +425,33 @@ impl Interpreter {
         // Goroutine ditunggu hanya kalau `main` berhasil: program yang gagal
         // langsung melapor dan berhenti, seperti LLVM dan Go (dulu galatnya
         // tertahan, dan menggantung tanpa pesan kalau goroutine-nya terblokir).
-        if result.is_ok() { self.join_all_goroutines(); }
-        result
+        match result {
+            Ok(()) => self.join_all_goroutines().map_err(RuntimeError::new),
+            e => e,
+        }
     }
 
     /// Waits for every goroutine spawned so far to finish.
-    pub fn join_all_goroutines(&self) {
+    /// `Err(PESAN_BUNTU)` kalau semua yang ditunggu terblokir selamanya (deteksi aktif saja).
+    pub fn join_all_goroutines(&self) -> Result<(), String> {
         loop {
             let handle = {
                 let mut guard = self.spawn_handles.lock().unwrap_or_else(|p| p.into_inner());
                 guard.pop()
             };
-            match handle {
-                Some(h) => { let _ = h.join(); }
-                None => break,
+            let Some(h) = handle else { break };
+            if crate::antrean::buntu::aktif() && crate::antrean::buntu::utama() {
+                let (mut gen, mut stabil) = (crate::antrean::buntu::generasi(), 0u32);
+                while !h.is_finished() {
+                    std::thread::sleep(crate::antrean::buntu::TIAP);
+                    if crate::antrean::buntu::sisanya_buntu(&mut gen, &mut stabil) {
+                        return Err(crate::antrean::PESAN_BUNTU.to_string());
+                    }
+                }
             }
+            let _ = h.join();
         }
+        Ok(())
     }
 
 /// Ambil galat runtime dari sebuah `Signal` TANPA men-stringify-nya.
@@ -469,7 +502,8 @@ fn galat_item(s: Signal) -> RuntimeError {
                     let v = if let Some(init) = vd.value.as_deref().or(nol.as_ref()) {
                         self.eval_expr(init, &mut self.env.clone())
                             .map_err(Self::galat_item)?
-                    } else { Value::Nil };
+                    } else if let Some(t) = &vd.ty { nilai_belum_diisi(&crate::parser::nama_tipe(t)) }
+                    else { Value::Nil };
                     self.env.define(&vd.name, v);
                     self.env.tandai_var(&vd.name);
                     self.belum_diisi.remove(&vd.name);
@@ -479,10 +513,18 @@ fn galat_item(s: Signal) -> RuntimeError {
                 Item::Struct(sd) => {
                     self.non_value_names.insert(
                         sd.name.clone(), crate::interpreter::pesan_nama_struct(&sd.name));
+                    if crate::interpreter::konversi::f32_sungguhan()
+                        && sd.fields.iter().any(|f| crate::interpreter::konversi::memuat_f32(&f.ty)) {
+                        self.ada_struct_f32 = true;
+                    }
                     self.struct_defs.insert(sd.name.clone(), std::sync::Arc::new(StructDefInfo {
                         parent: sd.parent.clone(),
                         fields: sd.fields.clone(),
+                        rumah: self.env.globals.clone(),
                     }));
+                    // Registri visibilitas PROSES yang sama dengan kompilator VM: pustaka yang dipanggil lewat jembatan
+                    // (`json::keys`, ...) bertanya padanya field mana yang privat. Dulu cuma VM yang mengisinya.
+                    crate::vm::visibilitas::pasang_dari_deklarasi(std::iter::once(sd));
                 }
 
                 // Enums were previously parsed but completely inert at runtime: no variant
@@ -516,6 +558,7 @@ fn galat_item(s: Signal) -> RuntimeError {
                     for impl_item in &impl_decl.items {
                         if let ImplItem::Method(fn_decl) = impl_item {
                             let func = JrgFunction {
+                                bentuk_f32: crate::interpreter::konversi::bentuk_f32(fn_decl),
                                 // Nama BERKUALIFIKASI (`Point::dist`), bukan `dist` telanjang.
                                 name: format!("{}::{}", type_name, fn_decl.name),
                                 params: fn_decl.params.iter().map(|p| match &p.pattern {
@@ -579,6 +622,7 @@ fn galat_item(s: Signal) -> RuntimeError {
                     for item in &td.items {
                         if let TraitItem::DefaultMethod(fn_decl) = item {
                             let func = JrgFunction {
+                                bentuk_f32: crate::interpreter::konversi::bentuk_f32(fn_decl),
                                 name: fn_decl.name.clone(),
                                 params: fn_decl.params.iter().map(|p| match &p.pattern {
                                     Pattern::Ident { name, .. } => name.clone(),
@@ -618,6 +662,7 @@ fn galat_item(s: Signal) -> RuntimeError {
     /// Registers one `enum` declaration's variants as real values (unit variants)
     /// or callable constructors (tuple variants), and records struct variants so …
     fn register_enum(&mut self, ed: &EnumDecl) {
+        crate::interpreter::konversi::daftar_enum_f32(ed);
         self.non_value_names.insert(
             ed.name.clone(),
             crate::interpreter::pesan_nama_enum(
@@ -705,6 +750,7 @@ fn galat_item(s: Signal) -> RuntimeError {
         group: Option<std::sync::Arc<Vec<crate::parser::FnDecl>>>,
     ) -> Value {
         Value::Function(JrgFunction {
+            bentuk_f32: crate::interpreter::konversi::bentuk_f32(fd),
             name: fd.name.clone(),
             params: fd.params.iter().map(|p| match &p.pattern {
                 Pattern::Ident { name, .. } => name.clone(),

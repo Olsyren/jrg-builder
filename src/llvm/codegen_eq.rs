@@ -140,12 +140,36 @@ impl Codegen {
             cg.start_block(lanjut);
         };
         match ty {
-            JrgType::Unit | JrgType::Nil => Ok(()),
+            // `()`/`nil` tidak punya urutan, seperti di dua mesin lain — dulu dianggap sama dan lolos (AGI-20261120-20).
+            JrgType::Unit | JrgType::Nil => {
+                let n = ty.nama_typeof();
+                self.panik(&crate::interpreter::pesan_banding(&n, &n));
+                let lanjut = self.fresh_label("bk.mati.");
+                self.start_block(lanjut);
+                Ok(())
+            }
             t if t.is_int() || matches!(t, JrgType::Bool | JrgType::Rune) => {
                 let (pl, pg) = if t.is_signed_int() { ("slt", "sgt") } else { ("ult", "ugt") };
                 let (lt, gt) = (self.fresh("bkl."), self.fresh("bkg."));
                 self.emit(format!("{} = icmp {} {} {}, {}", lt, pl, t.llvm_ty(), l, r));
                 self.emit(format!("{} = icmp {} {} {}, {}", gt, pg, t.llvm_ty(), l, r));
+                putus(self, lt, gt);
+                Ok(())
+            }
+            // `f128`: pembanding C (-1/0/1, 2 = NaN tak terbanding — batal seperti `float`).
+            JrgType::F128 => {
+                let (a, b) = (Val { text: l.to_string(), ty: JrgType::F128 }, Val { text: r.to_string(), ty: JrgType::F128 });
+                let c = self.banding_f128(&a, &b);
+                let nan = self.fresh("bkn.");
+                self.emit(format!("{} = icmp eq i32 {}, 2", nan, c));
+                let (gagal, lanjut) = (self.fresh_label("bk.nan."), self.fresh_label("bk.ok."));
+                self.terminate(format!("br i1 {}, label %{}, label %{}, !prof !0", nan, gagal, lanjut));
+                self.start_block(gagal);
+                self.panik(&crate::interpreter::pesan_banding("f128", "f128"));
+                self.start_block(lanjut);
+                let (lt, gt) = (self.fresh("bkl."), self.fresh("bkg."));
+                self.emit(format!("{} = icmp eq i32 {}, -1", lt, c));
+                self.emit(format!("{} = icmp eq i32 {}, 1", gt, c));
                 putus(self, lt, gt);
                 Ok(())
             }
@@ -241,8 +265,46 @@ impl Codegen {
                 putus(self, lt, gt);
                 Ok(())
             }
-            lain => Err(super::galat::tandai(span, format!(
-                "backend LLVM belum bisa mengurutkan tipe `{}` — cuma `==` dan `!=`", lain.display_name()))),
+            // `Option` seperti Rust: `None` < `Some`, dua `Some` lewat isinya (keputusan pemilik 2026-12-02).
+            JrgType::Enum(en) if self.option_args.contains_key(en) => {
+                let isi_t = self.option_args[en].clone();
+                let layout = self.types.enums.get(en).cloned().ok_or("Option hilang")?;
+                let some = layout.variant("Some").cloned().ok_or("varian Some hilang")?;
+                let (pl, pr) = (self.alloca_typed("bko.", ty), self.alloca_typed("bko.", ty));
+                self.emit(format!("store {} {}, ptr {}", ty.llvm_ty(), l, pl));
+                self.emit(format!("store {} {}, ptr {}", ty.llvm_ty(), r, pr));
+                let (tl, tr) = (self.get_tag(&pl, ty), self.get_tag(&pr, ty));
+                let (sl, sr, nl, nr, lt, gt) = (self.fresh("bko."), self.fresh("bko."), self.fresh("bko."),
+                    self.fresh("bko."), self.fresh("bko."), self.fresh("bko."));
+                self.emit(format!("{} = icmp eq i32 {}, {}", sl, tl, some.tag));
+                self.emit(format!("{} = icmp eq i32 {}, {}", sr, tr, some.tag));
+                self.emit(format!("{} = xor i1 {}, true", nl, sl));
+                self.emit(format!("{} = xor i1 {}, true", nr, sr));
+                self.emit(format!("{} = and i1 {}, {}", lt, nl, sr));
+                self.emit(format!("{} = and i1 {}, {}", gt, sl, nr));
+                putus(self, lt, gt);
+                // Golongannya sama: dua `None` sama, dua `Some` dibandingkan isinya.
+                let (l_isi, l_usai) = (self.fresh_label("bko.isi."), self.fresh_label("bko.usai."));
+                self.terminate(format!("br i1 {}, label %{}, label %{}", sl, l_isi, l_usai));
+                self.start_block(l_isi);
+                let st = some.payload.as_llvm_struct();
+                let a = self.get_payload_field(&pl, ty, &st, 0, &isi_t);
+                let b = self.get_payload_field(&pr, ty, &st, 0, &isi_t);
+                self.banding_ke(slot, l_end, &isi_t, &a.text, &b.text, span)?;
+                if !self.is_terminated() { self.terminate(format!("br label %{}", l_usai)); }
+                self.start_block(l_usai);
+                Ok(())
+            }
+            // Tipe tanpa urutan (enum, `Option`, struct, dict, fungsi): gagal saat jalan dengan kalimat acuan,
+            // jadi `[] < []` dan keluaran sebelumnya tetap seperti di dua mesin lain.
+            lain => {
+                let n = self.nama_acuan(lain);
+                self.panik(&crate::interpreter::pesan_banding(&n, &n));
+                let lanjut = self.fresh_label("bk.mati.");
+                self.start_block(lanjut);
+                let _ = span;
+                Ok(())
+            }
         }
     }
 
@@ -276,6 +338,19 @@ impl Codegen {
         match ty {
             // `() == ()` selalu benar, dan tidak ada bit apa pun untuk dibandingkan.
             JrgType::Unit | JrgType::Nil => Ok(()),
+            // Elemen/field `f128`: `==` telanjang yang sama (NaN tidak sama dengan apa pun).
+            JrgType::F128 => {
+                let (l, r) = (Val { text: lval.into(), ty: JrgType::F128 }, Val { text: rval.into(), ty: JrgType::F128 });
+                let h = self.biner_f128(&crate::parser::BinaryOp::Eq, &l, &r, span)?;
+                self.dan_ke_slot(slot, &h);
+                Ok(())
+            }
+            JrgType::Vektor(n) => {
+                let c = self.sama_vektor_i1(n, lval, rval);
+                let b = self.from_i1(&c);
+                self.dan_ke_slot(slot, &b);
+                Ok(())
+            }
 
             JrgType::Tuple(elems) => {
                 for (i, ety) in elems.iter().enumerate() {
@@ -301,7 +376,7 @@ impl Codegen {
             }
 
             JrgType::Array(elem, n) => {
-                let panjang = Val { text: n.to_string(), ty: JrgType::I64 };
+                let panjang = Val { text: n.to_string(), ty: JrgType::lebar_mesin() };
                 self.bandingkan_berurut(slot, ty, lval, rval, elem, &panjang, span)
             }
 
@@ -327,7 +402,7 @@ impl Codegen {
                 let sp8 = self.from_i1(&sama_panjang);
                 self.dan_ke_slot(slot, &sp8);
 
-                let panjang = Val { text: ll, ty: JrgType::I64 };
+                let panjang = Val { text: ll, ty: JrgType::lebar_mesin() };
                 self.bandingkan_berurut(slot, ty, lval, rval, elem, &panjang, span)
             }
 
@@ -336,6 +411,17 @@ impl Codegen {
                 let lt = self.tag_any(&Val { text: lval.to_string(), ty: JrgType::Any });
                 let rt = self.tag_any(&Val { text: rval.to_string(), ty: JrgType::Any });
                 let l_gab = self.fresh_label("anyeq.gab.");
+                let (l0, r0) = (Val { text: lval.to_string(), ty: JrgType::Any }, Val { text: rval.to_string(), ty: JrgType::Any });
+                if let Some(q) = self.pakai_f128_bertag(&l0, &r0, &lt, &rt) {
+                    let (ya, lanjut) = (self.fresh_label("anyeq.f128."), self.fresh_label("anyeq.bkn128."));
+                    self.terminate(format!("br i1 {}, label %{}, label %{}", q, ya, lanjut));
+                    self.start_block(ya);
+                    if let Some(h) = self.panggil_any_f128(&crate::parser::BinaryOp::Eq, &l0, &r0, span)? {
+                        self.dan_ke_slot(slot, &h);
+                        self.terminate(format!("br label %{}", l_gab));
+                    }
+                    self.start_block(lanjut);
+                }
                 // Bulat lawan pecahan: tagnya beda tapi nilainya terbanding, seperti di dua mesin lain.
                 let mut angka = Vec::new();
                 for (nilai, tag) in [(lval, &lt.text), (rval, &rt.text)] {
@@ -347,24 +433,82 @@ impl Codegen {
                     self.emit(format!("{} = load i64, ptr {}", w, mp));
                     self.emit(format!("{} = icmp eq i32 {}, {}", bulat, tag, super::codegen_any::TAG_INT));
                     self.emit(format!("{} = icmp eq i32 {}, {}", pecah, tag, super::codegen_any::TAG_FLOAT));
+                    // `f32` disimpan melebar sebagai `double`: ikut golongan pecahan (melebar tepat), seperti acuan.
+                    let pecah = self.tag_pecahan(&Val { text: tag.clone(), ty: JrgType::I32 }, pecah);
                     self.emit(format!("{} = sitofp i64 {} to double", fi, w));
                     self.emit(format!("{} = bitcast i64 {} to double", ff, w));
                     self.emit(format!("{} = select i1 {}, double {}, double {}", d, bulat, fi, ff));
-                    angka.push((bulat, pecah, d));
+                    angka.push((bulat, pecah, d, w, ff));
                 }
                 let (c1, c2, campur) = (self.fresh("aqc."), self.fresh("aqc."), self.fresh("aqc."));
                 self.emit(format!("{} = and i1 {}, {}", c1, angka[0].0, angka[1].1));
                 self.emit(format!("{} = and i1 {}, {}", c2, angka[0].1, angka[1].0));
                 self.emit(format!("{} = or i1 {}, {}", campur, c1, c2));
+                // Bulat lebar (buram `i128`) lawan pecahan: dibandingkan tepat di 128 bit (dulu tag beda = `false`).
+                let (l_lbr, l_cek) = (self.fresh_label("anyeq.lbr."), self.fresh_label("anyeq.cek."));
+                let lv0 = Val { text: lval.to_string(), ty: JrgType::Any };
+                let rv0 = Val { text: rval.to_string(), ty: JrgType::Any };
+                let (kl, kr) = (self.kotak_lebar(&lv0), self.kotak_lebar(&rv0));
+                let (x1, x2, lbr_flt) = (self.fresh("aqx."), self.fresh("aqx."), self.fresh("aqx."));
+                self.emit(format!("{} = and i1 {}, {}", x1, kl, angka[1].1));
+                self.emit(format!("{} = and i1 {}, {}", x2, angka[0].1, kr));
+                self.emit(format!("{} = or i1 {}, {}", lbr_flt, x1, x2));
+                self.terminate(format!("br i1 {}, label %{}, label %{}", lbr_flt, l_lbr, l_cek));
+                let l_lbrt = format!("{}t", l_lbr);
+                self.start_block(l_lbr);
+                let (ib, fb) = (self.fresh_label("anyeq.lbri."), self.fresh_label("anyeq.lbrf."));
+                let (wi, wf) = (self.alloca_typed("aqwi.", &JrgType::I128), self.alloca_typed("aqwf.", &JrgType::F64));
+                self.terminate(format!("br i1 {}, label %{}, label %{}", x1, ib, fb));
+                for (blok, bulat, pecah) in [(ib, &lv0, &rv0), (fb, &rv0, &lv0)] {
+                    self.start_block(blok);
+                    let a = self.buka_any(bulat, &JrgType::I128, span)?;
+                    let b = self.buka_any(pecah, &JrgType::F64, span)?;
+                    self.emit(format!("store i128 {}, ptr {}", a.text, wi));
+                    self.emit(format!("store double {}, ptr {}", b.text, wf));
+                    self.terminate(format!("br label %{}", l_lbrt));
+                }
+                self.start_block(l_lbrt);
+                self.ensure_extern("declare double @llvm.trunc.f64(double)", "llvm.trunc.f64");
+                let (a, d, t, bul, lo, hi, ok1, ok, c, e, r) = (self.fresh("aql."), self.fresh("aql."), self.fresh("aql."),
+                    self.fresh("aql."), self.fresh("aql."), self.fresh("aql."), self.fresh("aql."), self.fresh("aql."),
+                    self.fresh("aql."), self.fresh("aql."), self.fresh("aql."));
+                self.emit(format!("{} = load i128, ptr {}", a, wi));
+                self.emit(format!("{} = load double, ptr {}", d, wf));
+                self.emit(format!("{} = call double @llvm.trunc.f64(double {})", t, d));
+                self.emit(format!("{} = fcmp oeq double {}, {}", bul, t, d));
+                self.emit(format!("{} = fcmp oge double {}, -1.7014118346046923e38", lo, d));
+                self.emit(format!("{} = fcmp olt double {}, 1.7014118346046923e38", hi, d));
+                self.emit(format!("{} = and i1 {}, {}", ok1, bul, lo));
+                self.emit(format!("{} = and i1 {}, {}", ok, ok1, hi));
+                self.emit(format!("{} = fptosi double {} to i128", c, d));
+                self.emit(format!("{} = icmp eq i128 {}, {}", e, a, c));
+                self.emit(format!("{} = select i1 {}, i1 {}, i1 false", r, ok, e));
+                let r8 = self.from_i1(&r);
+                self.dan_ke_slot(slot, &r8);
+                self.terminate(format!("br label %{}", l_gab));
+                self.start_block(l_cek);
                 let (l_camp, l_biasa) = (self.fresh_label("anyeq.camp."), self.fresh_label("anyeq.biasa."));
                 self.terminate(format!("br i1 {}, label %{}, label %{}", campur, l_camp, l_biasa));
                 self.start_block(l_camp);
-                let fs = self.fresh("aqs.");
-                self.emit(format!("{} = fcmp oeq double {}, {}", fs, angka[0].2, angka[1].2));
+                // Tepat, bukan lewat `sitofp` yang membulatkan di atas 2^53 (AGI-20261202-03).
+                let (iv, fv, r, fs) = (self.fresh("aqi."), self.fresh("aqf."), self.fresh("aqr."), self.fresh("aqs."));
+                self.emit(format!("{} = select i1 {}, i64 {}, i64 {}", iv, c1, angka[0].3, angka[1].3));
+                self.emit(format!("{} = select i1 {}, double {}, double {}", fv, c1, angka[1].4, angka[0].4));
+                self.ensure_extern("declare i32 @jrg_banding_if(i64, double)", "jrg_banding_if");
+                self.emit(format!("{} = call i32 @jrg_banding_if(i64 {}, double {})", r, iv, fv));
+                self.emit(format!("{} = icmp eq i32 {}, 0", fs, r));
                 let fs8 = self.from_i1(&fs);
                 self.dan_ke_slot(slot, &fs8);
                 self.terminate(format!("br label %{}", l_gab));
                 self.start_block(l_biasa);
+                let l_flt = self.fresh_label("anyeq.flt.");
+                if crate::interpreter::konversi::f32_sungguhan() {
+                    // Dua pecahan beda lebar (`f32` lawan `float`): nilainya yang dibandingkan, bukan tagnya.
+                    let (dua, lanjut) = (self.fresh("aqdp."), self.fresh_label("anyeq.bkndp."));
+                    self.emit(format!("{} = and i1 {}, {}", dua, angka[0].1, angka[1].1));
+                    self.terminate(format!("br i1 {}, label %{}, label %{}", dua, l_flt, lanjut));
+                    self.start_block(lanjut);
+                }
                 let sama_tag = self.fresh("anyeqt.");
                 self.emit(format!("{} = icmp eq i32 {}, {}", sama_tag, lt.text, rt.text));
                 let st8 = self.from_i1(&sama_tag);
@@ -379,16 +523,38 @@ impl Codegen {
                 let l_bur = self.fresh_label("anyeq.bur.");
                 let l_str = self.fresh_label("anyeq.str.");
                 let l_num = self.fresh_label("anyeq.num.");
-                let l_flt = self.fresh_label("anyeq.flt.");
                 let l_tolak = self.fresh_label("anyeq.tolak.");
+                let l_tit = self.fresh_label("anyeq.tit.");
                 self.terminate(format!(
                     "switch i32 {}, label %{} [ i32 {}, label %{} i32 {}, label %{} \
-                     i32 {}, label %{} i32 {}, label %{} i32 {}, label %{} ]",
+                     i32 {}, label %{} i32 {}, label %{} i32 {}, label %{} i32 9, label %{} ]",
                     lt.text, l_num, TAG_STR, l_str, TAG_FLOAT, l_flt,
-                    TAG_SLICE, l_tolak, TAG_DICT, l_tolak, TAG_BURAM, l_bur));
+                    TAG_SLICE, l_tolak, TAG_DICT, l_tolak, TAG_BURAM, l_bur, l_tit));
 
                 let lv = Val { text: lval.to_string(), ty: JrgType::Any };
                 let rv = Val { text: rval.to_string(), ty: JrgType::Any };
+
+                // Titipan `jrgc` (tag 9): dibandingkan isinya oleh jembatan, bukan alamat kotaknya (AGI-20261120-20).
+                self.start_block(l_tit);
+                let pasangan = self.alloca_raw("anyeqtp.", "[2 x %JrgAny]", None);
+                for (i, v) in [&lv, &rv].iter().enumerate() {
+                    let p = self.fresh("anyeqtq.");
+                    self.emit(format!("{} = getelementptr [2 x %JrgAny], ptr {}, i64 0, i64 {}", p, pasangan, i));
+                    self.emit(format!("store %JrgAny {}, ptr {}", v.text, p));
+                }
+                let keluar = self.alloca_typed("anyeqto.", &JrgType::Any);
+                let teks = self.intern_string("::sama");
+                let (np, nl) = self.split_str(&teks);
+                self.ensure_extern("declare i32 @jrg_jembatan_titipan(ptr, i64, ptr, i64, ptr)", "jrg_jembatan_titipan");
+                let r = self.fresh("anyeqtr.");
+                self.emit(format!("{} = call i32 @jrg_jembatan_titipan(ptr {}, i64 {}, ptr {}, i64 2, ptr {})", r, np, nl, pasangan, keluar));
+                let mp = self.fresh("anyeqtm.");
+                self.emit(format!("{} = getelementptr %JrgAny, ptr {}, i32 0, i32 1, i64 0", mp, keluar));
+                let hasil = self.load_place(&mp, &JrgType::lebar_mesin());
+                let bit = self.fresh("anyeqtb.");
+                self.emit(format!("{} = and i64 {}, 255", bit, hasil.text));
+                self.kumpul_sama(slot, &JrgType::lebar_mesin(), &bit, "1", span)?;
+                self.terminate(format!("br label %{}", l_gab));
 
                 self.start_block(l_str);
                 let ls = self.buka_any(&lv, &JrgType::Str, span)?;
@@ -403,9 +569,9 @@ impl Codegen {
                 self.terminate(format!("br label %{}", l_gab));
 
                 self.start_block(l_num);
-                let li = self.buka_any(&lv, &JrgType::I64, span)?;
-                let ri = self.buka_any(&rv, &JrgType::I64, span)?;
-                self.kumpul_sama(slot, &JrgType::I64, &li.text, &ri.text, span)?;
+                let li = self.buka_any(&lv, &JrgType::int_bawaan(), span)?;
+                let ri = self.buka_any(&rv, &JrgType::int_bawaan(), span)?;
+                self.kumpul_sama(slot, &JrgType::int_bawaan(), &li.text, &ri.text, span)?;
                 self.terminate(format!("br label %{}", l_gab));
 
                 // Tipe buram: kata-tag penuhnya harus sama, lalu isinya lewat pembanding tipenya.
@@ -429,12 +595,32 @@ impl Codegen {
                 self.emit(format!("{} = call i32 @jrg_buram_aritas(i32 {})", la, lw));
                 self.emit(format!("{} = call i32 @jrg_buram_aritas(i32 {})", ra, rw));
                 self.emit(format!("{} = icmp eq i32 {}, {}", sp, la, ra));
-                self.emit(format!("{} = icmp ne i32 {}, 0", ad, la));
+                self.emit(format!("{} = icmp sgt i32 {}, 0", ad, la));
                 self.emit(format!("{} = and i1 {}, {}", dua, sp, ad));
                 let (l_tup, l_lain) = (self.fresh_label("anyeq.tup."), self.fresh_label("anyeq.lain."));
                 self.terminate(format!("br i1 {}, label %{}, label %{}, !prof !0", dua, l_tup, l_lain));
+                // Keduanya dibuka jadi larik bertag berisi elemennya, lalu dibandingkan seperti larik (AGI-20261120-23).
                 self.start_block(l_tup);
-                self.panik("membandingkan dua tuple yang tipe elemennya berbeda di tempat campur tipe belum didukung backend --emit-llvm");
+                self.pakai_tup_larik = true;
+                if !self.is_fn_emitted_or_queued("jrg_sama_daun") {
+                    self.tandai_fn_terpakai("jrg_sama_daun");
+                    self.antre_fn(super::codegen::KerjaFn::SamaDaun);
+                }
+                let (xa, xb) = (self.fresh("aqt."), self.fresh("aqt."));
+                self.emit(format!("{} = call %JrgAny @jrg_tuple_ke_larik(i32 {}, ptr {})", xa, lw, lp));
+                self.emit(format!("{} = call %JrgAny @jrg_tuple_ke_larik(i32 {}, ptr {})", xb, rw, rp));
+                let (ta, tb) = (self.alloca_typed("aqta.", &JrgType::Any), self.alloca_typed("aqtb.", &JrgType::Any));
+                self.emit(format!("store %JrgAny {}, ptr {}", xa, ta));
+                self.emit(format!("store %JrgAny {}, ptr {}", xb, tb));
+                self.ensure_extern("declare i8 @jrg_sama_lukis(ptr, ptr, ptr, ptr, i64)", "jrg_sama_lukis");
+                let pesan = self.intern_string(
+                    "membandingkan array/dict berisi nilai buram dari tempat campur tipe belum didukung backend --emit-llvm");
+                let (pp, pl) = self.split_str(&pesan);
+                let r = self.fresh("aqtr.");
+                self.emit(format!("{} = call i8 @jrg_sama_lukis(ptr {}, ptr {}, ptr @jrg_sama_daun, ptr {}, i64 {})",
+                                  r, ta, tb, pp, pl));
+                self.dan_ke_slot(slot, &Val { text: r, ty: JrgType::Bool });
+                self.terminate(format!("br label %{}", l_gab));
                 self.start_block(l_lain);
                 self.emit(format!("store i8 0, ptr {}", slot));
                 self.terminate(format!("br label %{}", l_gab));
@@ -636,5 +822,46 @@ impl Codegen {
 
         self.start_block(end_lbl);
         Ok(())
+    }
+
+    /// `@tup.larik.N(ptr) -> %JrgAny`: tuple buram ke-N sebagai larik bertag berisi elemennya; yang bukan tuple nil.
+    pub(crate) fn pancarkan_tup_larik(&mut self, no: usize) -> Result<(), String> {
+        let t = self.tipe_buram[no].clone();
+        let nol = Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 };
+        self.mulai_fungsi_kosong(JrgType::Any);
+        let k = match &t {
+            JrgType::Tuple(ts) if !ts.is_empty() => {
+                let n = ts.len().to_string();
+                let buf = self.buffer_baru(&n, &JrgType::Any);
+                for (i, et) in ts.iter().enumerate() {
+                    let gp = self.fresh("tupl.");
+                    self.emit(format!("{} = getelementptr {}, ptr %p, i32 0, i32 {}", gp, t.llvm_ty(), i));
+                    let x = self.load_place(&gp, et);
+                    let x = self.kotak_any(&x, nol)?;
+                    let dp = self.fresh("tupl.");
+                    self.emit(format!("{} = getelementptr %JrgAny, ptr {}, i64 {}", dp, buf, i));
+                    self.emit(format!("store %JrgAny {}, ptr {}", x.text, dp));
+                }
+                let sl = self.rakit_slice(&buf, &n, &JrgType::Any);
+                self.kotak_any(&sl, nol)?
+            }
+            _ => Val { text: "zeroinitializer".into(), ty: JrgType::Any },
+        };
+        self.terminate(format!("ret %JrgAny {}", k.text));
+        let badan = self.take_function_body();
+        self.tambah_definisi(format!("define internal %JrgAny @tup.larik.{}(ptr %p) {{\n{}}}\n", no + 1, badan));
+        self.selesai_fungsi_kosong();
+        Ok(())
+    }
+
+    /// `@jrg_tuple_ke_larik(kata, p)`: pemilih `@tup.larik.N` menurut kata-tag buramnya.
+    pub(crate) fn definisi_tup_larik(&self) -> String {
+        let mut s = String::from("define internal %JrgAny @jrg_tuple_ke_larik(i32 %w, ptr %p) {\nentry:\n  switch i32 %w, label %lain [");
+        let mut badan = String::new();
+        for i in 0..self.tup_terpancar {
+            s.push_str(&format!(" i32 {}, label %b{}", super::codegen_any::TAG_BURAM | ((i as i32 + 1) << 8), i + 1));
+            badan.push_str(&format!("b{0}:\n  %r{0} = call %JrgAny @tup.larik.{0}(ptr %p)\n  ret %JrgAny %r{0}\n", i + 1));
+        }
+        format!("{} ]\n{}lain:\n  ret %JrgAny zeroinitializer\n}}\n", s, badan)
     }
 }

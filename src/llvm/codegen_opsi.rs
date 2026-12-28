@@ -95,8 +95,36 @@ impl Codegen {
         Some(self.load_place(&slot, &tuju_ty))
     }
 
+    /// `Result<T, E>` → `Result<T', E'>` yang paruhnya sama atau bertag: paruh yang beda dikotakkan.
+    pub(crate) fn kotak_isi_hasil(&mut self, v: &Val, asal: (&JrgType, &JrgType), tuju: (&JrgType, &JrgType), sasaran: &str)
+        -> Option<Val> {
+        let asal_l = self.types.enums.get(match &v.ty { JrgType::Enum(n) => n, _ => return None })?.clone();
+        let tuju_l = self.types.enums.get(sasaran)?.clone();
+        let tuju_ty = JrgType::Enum(sasaran.to_string());
+        let tempat = self.spill_to_place(v);
+        let slot = self.alloca_typed("kih.", &tuju_ty);
+        let tag = self.get_tag(&tempat, &v.ty);
+        let (va_ok, vt_ok) = (asal_l.variant("Ok")?.clone(), tuju_l.variant("Ok")?.clone());
+        let (va_err, vt_err) = (asal_l.variant("Err")?.clone(), tuju_l.variant("Err")?.clone());
+        let ok = self.fresh("kiho.");
+        self.emit(format!("{} = icmp eq i32 {}, {}", ok, tag, va_ok.tag));
+        let (l_ok, l_err, l_end) = (self.fresh_label("kih.ok."), self.fresh_label("kih.err."), self.fresh_label("kih.end."));
+        self.terminate(format!("br i1 {}, label %{}, label %{}", ok, l_ok, l_err));
+        let nol = Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 };
+        for (lbl, va, vt, dari, ke) in [(l_ok, &va_ok, &vt_ok, asal.0, tuju.0), (l_err, &va_err, &vt_err, asal.1, tuju.1)] {
+            self.start_block(lbl);
+            let x = self.get_payload_field(&tempat, &v.ty, &va.payload.as_llvm_struct(), 0, dari);
+            let x = if dari != ke { self.kotak_any(&x, nol).ok()? } else { x };
+            let baru = self.build_enum_value(sasaran, &tuju_l, vt, &[x]).ok()?;
+            self.emit(format!("store {} {}, ptr {}", tuju_ty.llvm_ty(), baru.text, slot));
+            self.terminate(format!("br label %{}", l_end));
+        }
+        self.start_block(l_end);
+        Some(self.load_place(&slot, &tuju_ty))
+    }
+
     /// `Option<nilai bertag>` → `Option<T>`: `Some(kotak)` jadi `Some(isi)` (tag diperiksa saat jalan).
-    pub(crate) fn buka_isi_opsi(&mut self, v: &Val, isi: &JrgType, sasaran: &str) -> Option<Val> {
+    pub(crate) fn buka_isi_opsi(&mut self, v: &Val, asal: &JrgType, isi: &JrgType, sasaran: &str) -> Option<Val> {
         let asal_l = self.types.enums.get(match &v.ty { JrgType::Enum(n) => n, _ => return None })?.clone();
         let tuju_l = self.types.enums.get(sasaran)?.clone();
         let (vs_asal, vs_tuju) = (asal_l.variant("Some")?.clone(), tuju_l.variant("Some")?.clone());
@@ -109,8 +137,8 @@ impl Codegen {
         let (l_ada, l_tidak, l_end) = (self.fresh_label("bio.ada."), self.fresh_label("bio.tidak."), self.fresh_label("bio.end."));
         self.terminate(format!("br i1 {}, label %{}, label %{}", ada, l_ada, l_tidak));
         self.start_block(l_ada);
-        let k = self.get_payload_field(&tempat, &v.ty, &vs_asal.payload.as_llvm_struct(), 0, &JrgType::Any);
-        let x = self.buka_terperiksa(&k, isi)?;
+        let k = self.get_payload_field(&tempat, &v.ty, &vs_asal.payload.as_llvm_struct(), 0, asal);
+        let x = if *asal == JrgType::Any { self.buka_terperiksa(&k, isi)? } else { self.coerce(&k, isi) };
         let some = self.build_enum_value(sasaran, &tuju_l, &vs_tuju, &[x]).ok()?;
         self.emit(format!("store {} {}, ptr {}", tuju_ty.llvm_ty(), some.text, slot));
         self.terminate(format!("br label %{}", l_end));
@@ -142,8 +170,40 @@ impl Codegen {
     fn pesan_opsi_tak_punya(tipe: &str, method: &str) -> Option<String> {
         let calon = crate::interpreter::calon_method_enum(tipe);
         if calon.contains(&method) { return None; }
-        let saran = crate::diag::saran_nama_terdekat(method, calon.iter().copied());
+        let prelude = crate::opsi::method_milik(tipe);
+        let saran = crate::diag::saran_nama_terdekat(method, calon.iter().copied().chain(prelude.iter().map(|s| s.as_str())));
         Some(crate::interpreter::pesan_method_tak_ada(&format!("enum:{}", tipe), method, "", saran.as_deref()))
+    }
+
+    /// `o.unwrap_or(d)` / `r.unwrap_or(d)` (tag 0 = `Some`/`Ok`). Penerima dibaca SEBELUM argumennya, seperti acuan:
+    /// argumen yang menulis lokal tertangkap (`o.unwrap_or(ubah())`) dulu membuat payload terbaca basi atau berjenis
+    /// lain (AGI-20261203-02). Isinya disalin kalau argumennya bisa memanggil sesuatu.
+    fn atau_bawaan(&mut self, optr: &str, ety: &JrgType, payload: &str, t: &JrgType, arg: &Expr) -> Result<Val, String> {
+        let tagv = self.get_tag(optr, ety);
+        let cmp = self.fresh("opuo.");
+        self.emit(format!("{} = icmp eq i32 {}, 0", cmp, tagv));
+        let slot = self.alloca_typed("uoslot.", t);
+        let (ada, lewat, sambung) = (self.fresh_label("uoada."), self.fresh_label("uolewat."), self.fresh_label("uoarg."));
+        self.terminate(format!("br i1 {}, label %{}, label %{}", cmp, ada, lewat));
+        self.start_block(ada);
+        let sv = self.get_payload_field(optr, ety, payload, 0, t);
+        let sv = if crate::interpreter::capture::ada_panggilan(arg)
+            && (Self::punya_penunjuk(t) || self.isi_dalam_perlu_salin(t)) { self.salin_dalam(&sv) } else { sv };
+        self.emit(format!("store {} {}, ptr {}", t.llvm_ty(), sv.text, slot));
+        self.terminate(format!("br label %{}", sambung));
+        self.start_block(lewat);
+        self.terminate(format!("br label %{}", sambung));
+        self.start_block(sambung);
+        // Argumennya dievaluasi tanpa kecuali (argumen pemanggilan method), sesudah penerimanya.
+        let dv = self.codegen_expr(arg, Some(t))?;
+        let dv = self.coerce(&dv, t);
+        let (pakai, akhir) = (self.fresh_label("uobawaan."), self.fresh_label("uoend."));
+        self.terminate(format!("br i1 {}, label %{}, label %{}", cmp, akhir, pakai));
+        self.start_block(pakai);
+        self.emit(format!("store {} {}, ptr {}", t.llvm_ty(), dv.text, slot));
+        self.terminate(format!("br label %{}", akhir));
+        self.start_block(akhir);
+        Ok(self.load_place(&slot, t))
     }
 
     pub(crate) fn codegen_option_method(&mut self, optr: &str, ename: &str, t: &JrgType, method: &str, args: &[Expr], span: Span, harap: Option<&JrgType>) -> Result<Val, String> {
@@ -182,6 +242,8 @@ impl Codegen {
             "expect" => {
                 if args.len() != 1 { return Err(format!("[{}:{}] `expect` butuh 1 argumen (pesan)", span.lo.0, span.hi.0)); }
                 let msg = self.codegen_expr(&args[0], Some(&JrgType::Str))?;
+                // Pesan bukan teks ditampilkan, seperti acuan — dulu IR-nya rusak dan `clang` gagal (AGI-20261120-07).
+                let msg = if msg.ty == JrgType::Str { msg } else { self.val_to_str(&msg)? };
                 let tagv = self.get_tag(optr, &ety);
                 let cmp = self.fresh("ope.");
                 self.emit(format!("{} = icmp eq i32 {}, 1", cmp, tagv));
@@ -201,26 +263,7 @@ impl Codegen {
             }
             "unwrap_or" => {
                 if args.len() != 1 { return Err(format!("[{}:{}] `unwrap_or` butuh 1 argumen", span.lo.0, span.hi.0)); }
-                let tagv = self.get_tag(optr, &ety);
-                let cmp = self.fresh("opuo.");
-                self.emit(format!("{} = icmp eq i32 {}, 0", cmp, tagv));
-                let some_lbl = self.fresh_label("uosome.");
-                let none_lbl = self.fresh_label("uonone.");
-                let merge_lbl = self.fresh_label("uoend.");
-                let slot = self.alloca_typed("uoslot.", t);
-                // Argumennya diturunkan SEBELUM percabangan.
-                let dv = self.codegen_expr(&args[0], Some(t))?;
-                let dv = self.coerce(&dv, t);
-                self.terminate(format!("br i1 {}, label %{}, label %{}", cmp, some_lbl, none_lbl));
-                self.start_block(some_lbl);
-                let sv = self.get_payload_field(optr, &ety, &payload_struct, 0, t);
-                self.emit(format!("store {} {}, ptr {}", t.llvm_ty(), sv.text, slot));
-                self.terminate(format!("br label %{}", merge_lbl));
-                self.start_block(none_lbl);
-                self.emit(format!("store {} {}, ptr {}", t.llvm_ty(), dv.text, slot));
-                self.terminate(format!("br label %{}", merge_lbl));
-                self.start_block(merge_lbl);
-                Ok(self.load_place(&slot, t))
+                self.atau_bawaan(optr, &ety, &payload_struct, t, &args[0])
             }
             "ok" if args.is_empty() => Ok(self.load_place(optr, &ety)),
             "map" | "and_then" if args.len() == 1 => self.turunkan_peta(optr, ety, method, &args[0], true, span, harap),
@@ -290,6 +333,8 @@ impl Codegen {
             "expect" => {
                 if args.len() != 1 { return Err(format!("[{}:{}] `expect` butuh 1 argumen (pesan)", span.lo.0, span.hi.0)); }
                 let msg = self.codegen_expr(&args[0], Some(&JrgType::Str))?;
+                // Pesan bukan teks ditampilkan, seperti acuan — dulu IR-nya rusak dan `clang` gagal (AGI-20261120-07).
+                let msg = if msg.ty == JrgType::Str { msg } else { self.val_to_str(&msg)? };
                 let tagv = self.get_tag(optr, &ety);
                 let cmp = self.fresh("ree.");
                 self.emit(format!("{} = icmp eq i32 {}, 1", cmp, tagv));
@@ -309,28 +354,7 @@ impl Codegen {
             }
             "unwrap_or" => {
                 if args.len() != 1 { return Err(format!("[{}:{}] `unwrap_or` butuh 1 argumen", span.lo.0, span.hi.0)); }
-                let tagv = self.get_tag(optr, &ety);
-                let cmp = self.fresh("reuo.");
-                self.emit(format!("{} = icmp eq i32 {}, 0", cmp, tagv));
-                let ok_lbl = self.fresh_label("ruook.");
-                let err_lbl = self.fresh_label("ruoerr.");
-                let merge_lbl = self.fresh_label("ruoend.");
-                let slot = self.alloca_typed("ruoslot.", t);
-                // Sama seperti `unwrap_or` pada Option: argumen sebuah
-                // pemanggilan method dievaluasi tanpa kecuali, jadi ia
-                // diturunkan SEBELUM percabangan.
-                let dv = self.codegen_expr(&args[0], Some(t))?;
-                let dv = self.coerce(&dv, t);
-                self.terminate(format!("br i1 {}, label %{}, label %{}", cmp, ok_lbl, err_lbl));
-                self.start_block(ok_lbl);
-                let sv = self.get_payload_field(optr, &ety, &ok_struct, 0, t);
-                self.emit(format!("store {} {}, ptr {}", t.llvm_ty(), sv.text, slot));
-                self.terminate(format!("br label %{}", merge_lbl));
-                self.start_block(err_lbl);
-                self.emit(format!("store {} {}, ptr {}", t.llvm_ty(), dv.text, slot));
-                self.terminate(format!("br label %{}", merge_lbl));
-                self.start_block(merge_lbl);
-                Ok(self.load_place(&slot, t))
+                self.atau_bawaan(optr, &ety, &ok_struct, t, &args[0])
             }
             // `r.ok()` / `r.err()`: paruh yang diminta sebagai `Option`.
             "ok" | "err" if args.is_empty() => {
@@ -382,6 +406,8 @@ impl Codegen {
             let (sp, sl) = self.split_str(&sv);
             let av = self.codegen_expr(&args[0], Some(&JrgType::Str))?;
             let av = if av.ty == JrgType::Rune { self.teks_atau_rune(&av) } else { av };
+            // Bertag (`str::find(s, p)` dengan `p` dari fungsi tanpa anotasi, editor): dibuka sebagai teks saat jalan.
+            let av = if av.ty == JrgType::Any { self.buka_terperiksa(&av, &JrgType::Str).unwrap_or(av) } else { av };
             if av.ty != JrgType::Str {
                 return Err(super::galat::tandai(span, format!(
                     "`{}` pada string butuh argumen string, diberi `{}`",
@@ -443,13 +469,11 @@ impl Codegen {
                             bv.ty.display_name())));
                     }
                     let (bp, bl) = self.split_str(&bv);
-                    self.ensure_extern(
-                        "declare void @jrg_str_replace(ptr, i64, ptr, i64, ptr, i64, ptr, ptr)",
-                        "jrg_str_replace");
+                    self.pastikan_ganti_teks();
                     let op = self.alloca_raw("msrp.", "ptr", Some(8));
                     let ol = self.alloca_raw("msrl.", "i64", Some(8));
                     self.emit(format!(
-                        "call void @jrg_str_replace(ptr {}, i64 {}, ptr {}, i64 {}, ptr {}, i64 {}, ptr {}, ptr {})",
+                        "call void @jrg_ganti_teks(ptr {}, i64 {}, ptr {}, i64 {}, ptr {}, i64 {}, ptr {}, ptr {})",
                         sp, sl, ap, al, bp, bl, op, ol));
                     self.join_str(&op, &ol)
                 }
@@ -471,7 +495,7 @@ impl Codegen {
                 let (p, l) = self.split_str(&sv);
                 let r = self.fresh("mslen.");
                 self.emit(format!("{} = call i64 @jrg_str_char_count(ptr {}, i64 {})", r, p, l));
-                return Some(Ok(Val { text: r, ty: JrgType::I64 }));
+                return Some(Ok(Val { text: r, ty: JrgType::lebar_mesin() }));
             }
             _ => return None,
         };

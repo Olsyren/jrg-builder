@@ -2,6 +2,9 @@
 # Penyapu sanitizer runtime C backend LLVM: `sh perkakas/sapu_sanitasi.sh ubsan|asan [--suite]`.
 # Tiap program `--emit-llvm` dikompilasi lewat pembungkus `JRGC_CLANG` ber-`-fsanitize`; korpusnya diadu dengan
 # interpreter, dan laporan sanitizer apa pun (`runtime error:`, `AddressSanitizer`) adalah kegagalan.
+
+# Keluaran dibandingkan dengan teks Indonesia (pesan bawaan Inggris sejak DWIBAHASA).
+export JRG_BAHASA="${JRG_BAHASA:-id}"
 set -u
 mode=${1:-}
 case $mode in
@@ -69,8 +72,25 @@ for f in "$akar"/examples_llvm/*.jrg; do
   grep -q 'time::' "$f" && continue
   periksa "$f"
 done
-for f in "$akar"/stdlib/uji/*.jrg; do periksa "$f" --uji; done
+for f in "$akar"/stdlib/uji/*.jrg; do
+  # Yang belum terkompilasi di LLVM tidak bisa disapu sanitizer; daftarnya satu dengan sapu_penuh.sh.
+  m=$(basename "$f" .jrg); grep -q "^${m#uji_} " "$akar/perkakas/belum_llvm_std.txt" && continue
+  periksa "$f" --uji
+done
 echo "  selesai, $gagal gagal"
+
+# Arena diracun (`JRG_ARENA_RACUN=1`), alokasi sebaris IR (`@jrg.alok`) hidup lalu mati: dua jalur alokasi tetap disapu.
+for sebaris in hidup mati; do
+  echo "== $mode: arena diracun, alokasi sebaris $sebaris"
+  export JRG_ARENA_RACUN=1
+  if [ $sebaris = mati ]; then export JRGC_TANPA_ALOK_SEBARIS=1; fi
+  for f in "$akar"/tests/conformance/*.jrg "$akar"/examples_llvm/*.jrg; do
+    grep -q 'time::' "$f" && continue
+    periksa "$f"
+  done
+  unset JRG_ARENA_RACUN JRGC_TANPA_ALOK_SEBARIS
+  echo "  selesai, $gagal gagal"
+done
 
 if [ "$suite" = --suite ]; then
   # Biner tes LLVM yang sama dengan suite, tiap program lewat pembungkus. Di bawah ASan dua tes dilewati karena
