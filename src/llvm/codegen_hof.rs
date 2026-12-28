@@ -69,6 +69,24 @@ impl Codegen {
         t
     }
 
+    /// Tipe parameter pertama fungsi `reduce`/`fold` yang bukan closure polos; `Any` untuk yang tanpa anotasi dan bawaan (#1630).
+    fn param_akumulator(&mut self, fungsi: &Expr) -> Option<JrgType> {
+        let ty = match fungsi {
+            Expr::Closure { params, .. } => match &params.first()?.ty { TypeExpr::Inferred => return None, t => t.clone() },
+            Expr::Ident(n, _) => match self.lookup_local(n) {
+                Some((_, JrgType::Fn(ps, _))) => return ps.first().cloned(),
+                Some(_) => return Some(JrgType::Any),
+                None => {
+                    let d = self.cari_fn_bersarang(n).map(|(_, d)| d).or_else(|| self.tables.functions.get(&self.k(n)).cloned());
+                    match d { Some(d) => d.params.first()?.ty.clone(), None => return Some(JrgType::Any) }
+                }
+            },
+            _ => return Some(JrgType::Any),
+        };
+        if matches!(ty, TypeExpr::Inferred) { return Some(JrgType::Any); }
+        self.resolve_type_pub(&ty).ok()
+    }
+
     fn hof(&mut self, obj: &Val, elem: &JrgType, method: &str, args: &[Expr], span: Span)
         -> Result<Val, String>
     {
@@ -78,9 +96,13 @@ impl Codegen {
         let (i_fungsi, i_awal) = if method == "fold" { (1, 0) } else { (0, 1) };
         let awal = if matches!(method, "reduce" | "fold") {
             let lebar = self.tipe_akumulator(&args[i_awal], &args[i_fungsi], elem, span);
+            let param = if lebar.is_none() { self.param_akumulator(&args[i_fungsi]) } else { None };
+            let bertag = param == Some(JrgType::Any);
+            let lebar = lebar.or(param.filter(|_| !bertag));
             let a = self.codegen_expr(&args[i_awal], lebar.as_ref())?;
             // Larik di dalam tuple tumbuh seperti di `var a = (0, [])` (`codegen_var`): dari tipe nilainya, `[]` tak tersimpul.
             let lebar = lebar.or_else(|| match &a.ty {
+                JrgType::Array(..) | JrgType::Slice(_) | JrgType::Dict(_) | JrgType::DictCampur(_) | JrgType::Tuple(_) if bertag => Some(JrgType::Any),
                 JrgType::Tuple(ts) if ts.iter().any(|t| matches!(t, JrgType::Array(..))) =>
                     Some(JrgType::Tuple(ts.iter().map(super::codegen_any::luruh).collect())),
                 _ => None,

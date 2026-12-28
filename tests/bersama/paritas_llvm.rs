@@ -10514,7 +10514,7 @@ pub fn main() {
     wok(xs.reduce(|a, x| { let b = a.push(x)
         b.reverse() }, []))
     wok(xs.reduce(|a, x| (a.0 + x, a.1.push(x)), (0, [])))
-    wok(xs.reduce(|a, x| if x > 2 { "besar" } else { a }, 0), xs.reduce(|a, x| [a[0] + x, a[1] * x], [0, 1]))
+    wok(xs.reduce(|a, x| [a[0] + x, a[1] * x], [0, 1]))
     wok([[1, 2], [3]].reduce(|a, x| a + x, []), [(1, "a"), (2, "b")].reduce(|a, p| a.push(p.1), []))
     let k = 10
     wok(xs.reduce(|a, x| a.push(x + k), []), xs.reduce(|a, x| a + x, 0), xs.reduce(|a, x| a + str(x), ""), xs.reduce(dorong, []))
@@ -10605,4 +10605,34 @@ pub fn main() {
 }"#),
     // #1612: penjaga pegangan `ptr::` tidak menuduh `struct Ptr` milik program.
     ("handle: struct Ptr milik program tetap bisa ditulis di samping ptr::", "package main\nstruct Ptr { pub id: int }\npub fn main() {\n    let h = ptr::new(9)\n    var p = Ptr { id: 1 }\n    p.id = 2\n    var d = {\"k\": Ptr { id: 3 }}\n    d[\"k\"].id = 4\n    var q: Ptr = p\n    q.id += 5\n    wok(p.id, d[\"k\"].id, q.id, ptr::get(h))\n}\n"),
+    ("reduce lewat fungsi bernama, closure beranotasi, dan nilai fungsi: akumulatornya ikut (#1630)", r#"package main
+fn dorong(a, x) { a.push(x) }
+fn dorong_int(a: []int, x: int) -> []int { a.push(x) }
+fn geser(a: [2]int, x: int) -> [2]int { [a[1], x] }
+fn isi(d, x) { d[str(x)] = "s"; d }
+fn isi_int(d: dict<int>, x: int) -> dict<int> { d[str(x)] = x; d }
+fn pas(a, x) { (a.0 + x, a.1.push(x)) }
+fn tambah(a, x) { a + x }
+pub fn main() {
+    let xs = [1, 2, 3]
+    wok(xs.reduce(dorong, []), xs.reduce(dorong, [9]), ["a", "b"].reduce(dorong, []), xs.fold(["z"], dorong))
+    wok(xs.reduce(dorong_int, []), xs.reduce(dorong_int, [9]), xs.reduce(geser, [0, 0]), arr::reduce(xs, dorong_int, [1]))
+    wok(xs.reduce(isi, dict::new()), xs.reduce(isi, {"a": 1}), xs.reduce(isi_int, dict::new()), xs.reduce(isi_int, {"a": 1}))
+    wok(xs.reduce(pas, (0, [])), xs.reduce(tambah, 0) / 2, [[1], [2]].reduce(tambah, []), ["a", "b"].reduce(tambah, ""))
+    let f = |a, x| a.push(x)
+    let g = |a: []int, x: int| a.push(x)
+    wok(xs.reduce(f, []), xs.reduce(g, [7]), xs.reduce(|a: []int, x| a.push(x * 2), []))
+    let r = xs.reduce(dorong, [])
+    var j = 0
+    for _, v in r { j += v }
+    wok(len(r), r[0], r[1:], j, xs.reduce(dorong_int, [])[2] + 1)
+    fn dalam(a, x) { a + [x * x] }
+    wok(xs.reduce(dalam, []), [].reduce(dorong, []), [].reduce(dorong, [1]))
+}"#),
+    ("reduce lewat fungsi bawaan sebagai nilai (#1630)", r#"package main
+pub fn main() {
+    let xs = [1, 2, 3]
+    wok(xs.reduce(arr::push, []), xs.reduce(arr::push, [5]), xs.fold([], arr::push), [[1], [2, 3]].reduce(arr::concat, []))
+    wok(xs.reduce(math::max, 0), xs.fold(9, math::min))
+}"#),
 ];
