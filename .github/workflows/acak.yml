@@ -23,8 +23,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: ['polos', 'bayang', 'urut', 'debug']
-        bagian: [0, 1, 2, 3]
+        mode: ['serentak', 'campur']
+        bagian: [0, 1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
       - name: Ambil biner
@@ -38,16 +38,10 @@ jobs:
         run: |
           set +e
           case ${{ matrix.mode }} in
-            polos) b="" ;; bayang) b="--bayang 0.5" ;; urut) b="--urut 0.3 --bayang 0.2" ;; debug) b="--bendera=-g --urut 0.1" ;;
+            serentak) b="--serentak 0.35" ;; campur) b="--serentak 0.2 --urut 0.15 --bayang 0.3" ;;
           esac
           rc=0
-          if [ ${{ matrix.bagian }} = 0 ]; then
-            for x in "172085 1" "172243 1" "172281 1" "161002 19"; do
-              set -- $x; echo "== benih lama $1 (+$2) $b"
-              python3 perkakas/acak/acak.py --jrgc bin/jrgc --kerja 4 --benih $1 --banyak $2 $b --simpan temuan || rc=1
-            done
-          fi
-          python3 perkakas/acak/acak.py --jrgc bin/jrgc --kerja 4 --benih $((1000000 + ${{ matrix.bagian }} * 100000)) --banyak 60000 --detik 1200 $b --simpan temuan || rc=1
+          python3 perkakas/acak/acak.py --jrgc bin/jrgc --kerja 4 --benih $((3000000 + ${{ matrix.bagian }} * 100000)) --banyak 60000 --detik 420 $b --simpan temuan || rc=1
           exit $rc
         shell: bash
       - name: Simpan temuan
