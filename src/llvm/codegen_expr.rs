@@ -2744,7 +2744,7 @@ pub(crate) fn petunjuk_tanpa_panjang(t: &JrgType, e: &Expr) -> JrgType {
                 _ => JrgType::Slice(Box::new(super::codegen_any::luruh(&isi))),
             }
         }
-        (_, JrgType::Array(..) | JrgType::Tuple(_)) => luruh_tuple(t),
+        (_, JrgType::Array(..) | JrgType::Slice(_) | JrgType::Tuple(_)) => luruh_tuple(t),
         _ => t.clone(),
     }
 }

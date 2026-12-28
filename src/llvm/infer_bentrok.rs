@@ -420,8 +420,9 @@ fn tabel_literal_campur(cg: &Codegen, e: &crate::parser::Expr, lokal: &Lokal, su
 fn diganti_utuh(cg: &Codegen, n: &str, ty: &JrgType, e: &crate::parser::Expr, lokal: &Lokal, subst: &TypeSubst) -> Option<JrgType> {
     use crate::parser::Expr;
     let JrgType::DictCampur(tabel) = ty else { return None };
-    // `d = dict::set(d, ..)` sudah tercatat sebagai tulisan kedalaman 1.
-    if matches!(e, Expr::Call { args, .. } if matches!(args.first(), Some(Expr::Ident(m, _)) if m == n)) { return None; }
+    // `d = dict::set(d, ..)` sudah tercatat sebagai tulisan kedalaman 1; `dict::remove(d, ..)` membuang susunan kuncinya (#1622).
+    if matches!(e, Expr::Call { func, args, .. } if matches!(args.first(), Some(Expr::Ident(m, _)) if m == n)
+        && matches!(&**func, Expr::PathExpr { segments, .. } if segments.iter().map(String::as_str).eq(["dict", "set"]))) { return None; }
     let luruh = |t: &[(String, JrgType)]| {
         let mut v: Vec<(String, JrgType)> = t.iter().map(|(k, t)| (k.clone(), super::codegen_any::luruh(t))).collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -474,6 +475,10 @@ fn isi_berganti(t: &JrgType, d: usize, kunci: Option<&str>, v: &JrgType) -> Opti
         JrgType::Array(i, _) | JrgType::Slice(i) => (i, |x, _| JrgType::Slice(Box::new(x))),
         _ => return None,
     };
+    // Beda panjang larik saja bukan ganti jenis: `h["q"] = h["q"].push(5)` atas `{"q": [0]}` dulu membuat `h` bertag, jadi
+    // tiap dorongan menyalin seluruh lariknya (#1622).
+    let datar = super::codegen_any::luruh(isi);
+    if d <= 1 && datar == super::codegen_any::luruh(v) { return (datar != *isi && isi != v).then(|| bungkus(datar, t)); }
     if d <= 1 { return super::codegen_any::ganti_jenis_isi(isi, v).then(|| bungkus(JrgType::Any, t)); }
     isi_berganti(isi, d - 1, None, v).map(|x| bungkus(x, t))
 }

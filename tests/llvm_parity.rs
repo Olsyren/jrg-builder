@@ -3768,6 +3768,20 @@ pub fn main() {
     ]);
 }
 
+/// #1626: `arr::sort_by_key(xs, |x| ..)` dan method atas `var` modul dulu tidak dikenal penjaga, jadi loopnya menumpuk.
+#[test]
+fn loop_hof_bernamespace_dipulihkan() {
+    const ISI: &str = "package main\nvar D: []int = []\nfn siap() { for i in 0..1000 { D = D + [1000 - i] } }\n";
+    let kasus: Vec<(&str, bool, usize, String)> = [
+        ("kelompok", 600, "s += len(arr::group_by(D, |x| x % 10))"),
+        ("urut_kunci", 3000, "s += D.sort_by_key(|x| x % 7)[i % 1000]"),
+        ("ratakan", 3000, "s += len(arr::flat_map(D, |x| [x, i]))"),
+        ("tiap", 6000, "var n = 0\n arr::each(D.map(|x| x + i), |x| { n = n + x })\n s = (s + n) % 1000003"),
+    ].iter().map(|(n, b, isi)| (*n, true, *b, format!("{}pub fn main() {{ siap()\n var s = 0\n for i in 0..N {{ {} }}\n wok(s) }}\n", ISI, isi))).collect();
+    let kasus: Vec<(&str, bool, usize, &str)> = kasus.iter().map(|(n, d, b, s)| (*n, *d, *b, s.as_str())).collect();
+    uji_memori_putaran("loop_hof_bernamespace_dipulihkan", "JRGC_TANPA_PULIH_ARENA", &kasus);
+}
+
 /// #1617: `Chan::new` (isinya bertag) dan method `Option`/`Result` yang belum dikenal penjaga (`unwrap_err`, `expect`, `ok`, `err`,
 /// `map_err`, `and_then`) membuat loop pemanggilnya tidak pernah dipulihkan. Isi yang tak bisa disalin tetap utuh sampai diterima.
 #[test]

@@ -121,6 +121,8 @@ impl Codegen {
     fn tipe_penerima(&mut self, obj: &Expr) -> Option<JrgType> {
         if let Some(t) = self.peek_badan(obj) { return Some(t); }
         match obj {
+            // `var` modul (#1626); nama yang diikat badan yang diperiksa membayanginya.
+            Expr::Ident(n, _) if !self.tipe_lokal_badan.contains_key(n) => self.tipe_luar(n),
             // Literal larik selalu wadah, walau jenis elemennya (struct) tak terbaca penebak tipe.
             Expr::Array { .. } | Expr::ArrayRepeat { .. } => Some(JrgType::Slice(Box::new(JrgType::Any))),
             Expr::Method { obj: o, method: m, .. } if matches!(m.as_str(), "map" | "filter" | "flat_map" | "sort_by"
@@ -633,6 +635,10 @@ impl Codegen {
             && !self.tipe_lokal_badan.contains_key(n) && !self.tangkap_milik_program()) {
             self.pakai_ko = true;
             return args.iter().all(|a| self.arg_hof_bersih(a)) && self.penjaga_program();
+        }
+        // `arr::map(xs, |x| ..)`: aturan yang sama dengan `xs.map(|x| ..)` (#1626).
+        if super::codegen_arena_penjaga::hof_larik(func).is_some() && self.arr_bawaan() {
+            return !self.ada_hook() && args.iter().all(|a| self.arg_hof_bersih(a));
         }
         if !args.iter().all(|a| self.expr_bersih(a)) { return false; }
         match func {

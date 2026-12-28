@@ -301,6 +301,15 @@ impl Pindai {
                         self.hof.push((n.clone(), params.clone(), (**body).clone()));
                         self.isi_closure(params, body);
                     }
+                    (f, _) if hof_larik(f).is_some() => for a in args {
+                        match a {
+                            Expr::Closure { params, body, is_move: false, .. } if self.penulis_lokal(params, body) => {
+                                self.hof.push((hof_larik(f).unwrap_or_default(), params.clone(), (**body).clone()));
+                                self.isi_closure(params, body);
+                            }
+                            _ => self.expr(a, false),
+                        }
+                    },
                     _ => for a in args { self.expr(a, false); },
                 }
             }
@@ -490,6 +499,15 @@ impl Tulisan {
             // Channel dan `await` menyerahkan nilai ke luar putaran: luar.
             Expr::Await { .. } | Expr::MakeChan { .. } | Expr::Send { .. } | Expr::Recv { .. } => self.luar = true,
         }
+    }
+}
+
+/// `arr::map` dan saudaranya yang menerima closure: nama lengkapnya.
+pub(crate) fn hof_larik(func: &Expr) -> Option<String> {
+    let Expr::PathExpr { segments, .. } = func else { return None };
+    match super::infer::tanpa_awalan_bawaan(segments) {
+        [ns, item] if ns == "arr" && super::codegen_arena::HOF_WADAH.contains(&item.as_str()) => Some(format!("arr::{}", item)),
+        _ => None,
     }
 }
 
@@ -695,6 +713,11 @@ impl Codegen {
         p.closure_langsung(s, sisa, ekor)
     }
 
+    /// `arr::` di unit ini milik bahasa, bukan modul, enum, atau tipe milik program yang bernama sama.
+    pub(crate) fn arr_bawaan(&self) -> bool {
+        self.unit_alias("arr").is_none() && !self.tables.enums.contains_key("arr") && !self.tables.impls.contains_key("arr")
+    }
+
     /// Argumen method HOF bawaan. Closure yang menulis lokal di luar badan ini diperiksa seperti ditulis di tempat: ia dibuat,
     /// dipanggil dan mati di pernyataan ini, jadi lokal yang ditulisnya ikut dibawa loop ini.
     pub(crate) fn arg_hof_bersih(&mut self, a: &Expr) -> bool {
@@ -769,7 +792,8 @@ impl Codegen {
                     && p.langsung.iter().all(|(ps, b)| cg.badan_closure_bersih(ps, b))
                     // Method atau `fn tangkap` program yang senama bisa MENYIMPAN closure-nya: di program itu ia nilai biasa.
                     && p.hof.iter().all(|(m, ps, b)| !cg.tables.impls.values().any(|t| t.contains_key(m))
-                        && !(m == "tangkap" && cg.tangkap_milik_program()) && cg.badan_closure_bersih(ps, b))
+                        && !(m == "tangkap" && cg.tangkap_milik_program()) && (!m.starts_with("arr::") || cg.arr_bawaan())
+                        && cg.badan_closure_bersih(ps, b))
             });
             if !ok { return false; }
         }

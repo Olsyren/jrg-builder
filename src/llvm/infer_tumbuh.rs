@@ -39,7 +39,11 @@ impl Codegen {
 
     /// Lokal skalar yang berganti jenis dan dict yang ditulisi jenis lain masuk `lokal_tumbuh` (fungsi dan closure).
     pub(crate) fn tandai_lokal_berganti(&mut self, b: &Block, subst: &TypeSubst, awal: &Lokal) {
-        for (n, t) in self.lokal_berganti(b, subst, awal) { self.lokal_tumbuh.insert(n, t); }
+        for (n, t) in self.lokal_berganti(b, subst, awal) {
+            // Elemen yang sudah disimpulkan bertag tidak disempitkan lagi.
+            let bertag = |t: &JrgType| matches!(t, JrgType::Slice(e) | JrgType::Dict(e) if **e == JrgType::Any);
+            if t == JrgType::Any || !self.lokal_tumbuh.get(&n).is_some_and(bertag) { self.lokal_tumbuh.insert(n, t); }
+        }
     }
 
     /// Satu jawaban untuk penurun badan dan penyimpul kembaliannya: dulu yang kedua membaca `var s = 1; s = "x"; s`
