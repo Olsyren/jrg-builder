@@ -148,11 +148,13 @@ impl Interpreter {
         // ke frame bekas clone-an dan tidak pernah jalan.
         interp.defer_frames.push(Vec::new());
 
+        let aktor = crate::antrean::buntu::lahir();
         let hasil = std::thread::Builder::new()
             .name("jrg-future".to_string())
             // Stack sebesar utas utama: dengan bawaan 2 MB rekursi ±150 tingkat sudah mematikan proses.
             .stack_size(super::Interpreter::INTERPRETER_STACK_SIZE)
             .spawn(move || {
+                let _aktor = aktor;
                 super::catat_puncak_stack();
                 // Kegagalan IKUT dibawa, tidak ditelan.
                 let v = match interp.call_fn(f, sisa) {
@@ -187,7 +189,7 @@ impl Interpreter {
         if !klaim(&serah) {
             return Err(pesan_sudah_diserahkan(siapa));
         }
-        let hasil = channel_recv(&ch).map_err(|e| format!("{}: {}", siapa, e))?;
+        let hasil = channel_recv(&ch).map_err(|e| sebut_siapa(siapa, e))?;
         cek_gagal(hasil)
     }
 
@@ -221,7 +223,7 @@ impl Interpreter {
             if !klaim(serah) {
                 return Err(pesan_sudah_diserahkan(&format!("{}: elemen ke-{}", siapa, i)));
             }
-            let v = channel_recv(ch).map_err(|e| format!("{}: {}", siapa, e))?;
+            let v = channel_recv(ch).map_err(|e| sebut_siapa(siapa, e))?;
             hasil.push(cek_gagal(v)?);
         }
         Ok(Value::Array(hasil.into()))
@@ -245,14 +247,28 @@ impl Interpreter {
                 return Err(pesan_sudah_diserahkan(&format!("{}: elemen ke-{}", siapa, i)));
             }
         }
+        // Menunggu yang terlihat detektor kebuntuan, seperti `await`: dulu `race` atas tugas yang tak pernah selesai
+        // berputar selamanya tanpa laporan (AGI-20261120-24).
+        use crate::antrean::buntu;
+        let mut jaga = buntu::aktif().then(buntu::Blokir::mulai);
+        let mut sejak = std::time::Instant::now();
         loop {
             for (ch, serah) in &chans {
+                // Diintip dulu: `coba_terima` menggeser generasi, jadi memanggilnya tiap putaran menyembunyikan buntu.
+                if !crate::interpreter::value::channel_ada_isi(ch) { continue; }
                 if let Some(v) = channel_coba_ambil(ch) {
+                    drop(jaga);
                     klaim(serah);
                     return cek_gagal(v);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
+            if let Some(b) = jaga.as_mut() {
+                if sejak.elapsed() >= buntu::TIAP {
+                    sejak = std::time::Instant::now();
+                    if b.buntu() && buntu::utama() { return Err(crate::antrean::PESAN_BUNTU.to_string()); }
+                }
+            }
         }
     }
 
@@ -278,6 +294,10 @@ impl Interpreter {
             if let Some(v) = channel_coba_ambil(&ch) {
                 klaim(&serah);
                 return Ok(crate::interpreter::some_value(cek_gagal(v)?));
+            }
+            // Diambil penunggu lain selama menunggu: galat, bukan `None` sesudah tenggat (AGI-20261119-38).
+            if !masih_boleh(&serah) {
+                return Err(pesan_sudah_diserahkan(siapa));
             }
             if lewat(batas) {
                 return Ok(crate::interpreter::none_value());
@@ -327,4 +347,9 @@ pub fn batas_tunggu(ms: i128) -> Option<std::time::Instant> {
 
 pub fn lewat(batas: Option<std::time::Instant>) -> bool {
     batas.map_or(false, |b| std::time::Instant::now() >= b)
+}
+
+/// Galat penerimaan diberi nama pintunya — kecuali kebuntuan, yang milik seluruh program, bukan pintu itu.
+pub(crate) fn sebut_siapa(siapa: &str, e: String) -> String {
+    if e == crate::antrean::PESAN_BUNTU { e } else { format!("{}: {}", siapa, e) }
 }

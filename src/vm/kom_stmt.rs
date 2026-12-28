@@ -18,19 +18,19 @@ impl Compiler {
                 match &ls.pattern {
                     // Bentuk biasa: satu nama.
                     Pattern::Ident { name, .. } if ident_varian_unit(name).is_none() => {
-                        self.compile_value_expr(&ls.init)?;
+                        self.compile_value_dgn_bentuk(&ls.init, ls.ty.as_ref())?;
                         let name = pat_name(&ls.pattern);
                         self.define_local(&name);
                     }
                     Pattern::Wildcard(_) => {
-                        self.compile_value_expr(&ls.init)?;
+                        self.compile_value_dgn_bentuk(&ls.init, ls.ty.as_ref())?;
                         let name = pat_name(&ls.pattern);
                         self.define_local(&name);
                     }
                     // Destructuring: `let (a, b) = ...`, `let [x, ...sisa] = ...`, `let Titik {
                     // x, y } = ...`.
                     pat => {
-                        self.compile_value_expr(&ls.init)?;
+                        self.compile_value_dgn_bentuk(&ls.init, ls.ty.as_ref())?;
                         let slot = self.slot_berikutnya();
                         self.define_local("__destructure__");
 
@@ -60,20 +60,30 @@ impl Compiler {
             // var name = expr?
             Stmt::Var(vs) => {
                 let nol = vs.ty.as_ref().and_then(|t| crate::parser::nilai_nol(t, vs.span));
-                if let Some(init) = vs.init.as_deref().or(nol.as_ref()) { self.compile_value_expr(init)?; }
-                else { self.chunk.emit(OpCode::Nil); }
+                if let Some(init) = vs.init.as_deref() { self.compile_value_dgn_bentuk(init, vs.ty.as_ref())?; }
+                else if let Some(init) = nol.as_ref() { self.compile_value_expr(init)?; }
+                else if let Some(p) = super::compiler::penanda_belum_isi(vs.ty.as_ref(), vs.span) {
+                    // Bacaan sebelum diisi ditolak (`PeriksaIsi`), seperti interpreter.
+                    super::compiler::catat_belum_isi(&vs.name);
+                    let ci = self.chunk.add_constant(p);
+                    self.chunk.emit_arg(OpCode::Const, ci);
+                } else { self.chunk.emit(OpCode::Nil); }
                 self.define_local(&vs.name);
             }
 
             // const (inner scope)
             Stmt::Const(cd) => {
-                self.compile_value_expr(&cd.value)?;
+                self.compile_value_dgn_bentuk(&cd.value, cd.ty.as_ref())?;
                 self.define_local(&cd.name);
             }
 
             // name, name2 := expr, expr2
             Stmt::ShortDecl(sd) => {
-                for v in &sd.values { self.compile_value_expr(v)?; }
+                // Nilai sebelumnya sudah di stack: hitung sebagai temp, atau slot lokal berikutnya
+                // (`match`, pola) menimpa mereka (AGI-20261119-53).
+                for (i, v) in sd.values.iter().enumerate() {
+                    self.dgn_temp(i, |c| c.compile_value_expr(v))?;
+                }
                 // Jika lebih banyak names dari values, pad dengan Nil
                 for _ in sd.values.len()..sd.names.len() {
                     self.chunk.emit(OpCode::Nil);
@@ -120,7 +130,7 @@ impl Compiler {
                 if rs.values.is_empty() {
                     self.chunk.emit(OpCode::ReturnNil);
                 } else if rs.values.len() == 1 {
-                    self.compile_value_expr(&rs.values[0])?;
+                    self.compile_kembali_bentuk(&rs.values[0])?;
                     self.chunk.emit(OpCode::Return);
                 } else {
                     // Tiap nilai menumpuk di stack sampai `BuildTuple`,
@@ -406,7 +416,8 @@ impl Compiler {
             // spawn { body } — jalankan block sebagai goroutine OS thread
             // ── Spawn goroutine ──────────────────────────────────────
             Stmt::Spawn(ss) => {
-                let captures: Vec<(String, usize)> = if let Some(params) = &ss.params {
+                // Sumber tangkapan: `Ok(slot)` lokal, `Err(i)` upvalue closure pembungkus (AGI-20261120-18).
+                let captures: Vec<(String, Result<usize, usize>)> = if let Some(params) = &ss.params {
                     let mut captures = Vec::with_capacity(params.len());
                     for param in params {
                         let name = param_name(param);
@@ -415,12 +426,15 @@ impl Compiler {
                                 "parameter capture spawn harus identifier",
                             ));
                         }
-                        let slot = self.resolve_local(&name).ok_or_else(|| {
-                            CompileError::new(format!(
-                                "spawn tidak bisa menangkap local `{}` yang belum didefinisikan",
-                                name,
-                            ))
-                        })?;
+                        let slot = match self.resolve_local(&name) {
+                            Some(slot) => Ok(slot),
+                            None => Err(self.resolve_upval(&name).ok_or_else(|| {
+                                CompileError::new(format!(
+                                    "spawn tidak bisa menangkap local `{}` yang belum didefinisikan",
+                                    name,
+                                ))
+                            })?),
+                        };
                         captures.push((name, slot));
                     }
                     captures
@@ -429,13 +443,21 @@ impl Compiler {
                         .iter()
                         .enumerate()
                         .filter(|(slot, local)| self.resolve_local(&local.name) == Some(*slot))
-                        .map(|(slot, local)| (local.name.clone(), slot))
+                        .map(|(slot, local)| (local.name.clone(), Ok(slot)))
+                        .chain(
+                            self.upvals
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, u)| self.resolve_local(&u.name).is_none())
+                                .map(|(i, u)| (u.name.clone(), Err(i))),
+                        )
                         .collect()
                 };
                 let arity = u8::try_from(captures.len()).map_err(|_| {
                     CompileError::new("spawn menangkap lebih dari 255 local")
                 })?;
                 let mut c = Compiler::new("<goroutine>", arity);
+                c.saudara = self.saudara.clone();
                 c.scope_depth = 1;
                 for (name, _) in &captures {
                     let slot = c.locals.len();
@@ -447,10 +469,16 @@ impl Compiler {
                 let fn_val = VmFunction::new("<goroutine>", arity, c.chunk);
                 let ci = self.chunk.add_constant(VmValue::Function(std::sync::Arc::new(fn_val)));
                 self.chunk.emit_arg(OpCode::Const, ci);
-                for (_, slot) in &captures {
-                    self.chunk.emit_arg(OpCode::LoadLocal, *slot as u32);
+                for (_, sumber) in &captures {
+                    match sumber {
+                        Ok(slot) => { self.chunk.emit_arg(OpCode::LoadLocal, *slot as u32); }
+                        Err(ui) => { self.chunk.emit_arg(OpCode::LoadUpval, *ui as u32); }
+                    }
                 }
+                // Galat `Spawn` (thread tak bisa dibuat, misalnya di peramban) menunjuk pernyataan `spawn`-nya.
+                let lama = self.chunk.masuk_span(ss.span);
                 self.chunk.emit_arg(OpCode::Spawn, captures.len() as u32);
+                self.chunk.pulih_span(lama);
                 self.chunk.emit(OpCode::Pop);
             }
 
@@ -530,6 +558,19 @@ impl Compiler {
                     }
                 }
 
+                // Lengan yang siap dicoba mulai dari lengan ACAK (aturan Go, `rand::int` seperti acuan):
+                // `k` titik mulai, `j` hitungan coba, `idx` lengan berikutnya — dipasang sebelum `poll_start`.
+                let m = captured.len();
+                let acak = m > 1;
+                let mut gilir = (0, 0, 0);
+                if acak {
+                    for nama in ["__select_k__", "__select_j__", "__select_idx__"] {
+                        self.chunk.emit_arg(OpCode::IntImm, 0);
+                        let slot = self.slot_berikutnya();
+                        self.define_local(nama);
+                        if nama == "__select_k__" { gilir.0 = slot } else if nama == "__select_j__" { gilir.1 = slot } else { gilir.2 = slot }
+                    }
+                }
                 let n = ss.cases.len() + if ss.default.is_some() { 1 } else { 0 };
                 let poll_start = self.chunk.code.len();
                 self.chunk.emit_arg(OpCode::SelectBegin, n as u32);
@@ -542,8 +583,46 @@ impl Compiler {
                     self.chunk.emit_arg(OpCode::CekTutupSelect, jenis);
                 }
                 let mut end_jumps: Vec<usize> = Vec::new();
+                let (mut ke_lengan, mut uji, mut habis) = (Vec::new(), 0usize, None);
+                if acak {
+                    let (k, j, idx) = gilir;
+                    self.emit_bawaan("rand::int")?;
+                    self.chunk.emit_arg(OpCode::IntImm, 0);
+                    self.chunk.emit_arg(OpCode::IntImm, (m - 1) as u32);
+                    self.chunk.emit_arg(OpCode::Call, 2);
+                    self.chunk.emit_arg(OpCode::SimpanBuang, k as u32);
+                    self.chunk.emit_arg(OpCode::IntImm, 0);
+                    self.chunk.emit_arg(OpCode::SimpanBuang, j as u32);
+                    uji = self.chunk.code.len();
+                    self.chunk.emit_arg(OpCode::LoadLocal, j as u32);
+                    self.chunk.emit_arg(OpCode::IntImm, m as u32);
+                    self.chunk.emit(OpCode::Lt);
+                    habis = Some(self.chunk.emit_jump(OpCode::JumpFalse));
+                    self.chunk.emit_arg(OpCode::LoadLocal, k as u32);
+                    self.chunk.emit_arg(OpCode::LoadLocal, j as u32);
+                    self.chunk.emit(OpCode::Add);
+                    self.chunk.emit_arg(OpCode::IntImm, m as u32);
+                    self.chunk.emit(OpCode::Mod);
+                    self.chunk.emit_arg(OpCode::SimpanBuang, idx as u32);
+                    self.chunk.emit_arg(OpCode::LoadLocal, j as u32);
+                    self.chunk.emit_arg(OpCode::IntImm, 1);
+                    self.chunk.emit(OpCode::Add);
+                    self.chunk.emit_arg(OpCode::SimpanBuang, j as u32);
+                    for i in 0..m - 1 {
+                        self.chunk.emit_arg(OpCode::LoadLocal, idx as u32);
+                        self.chunk.emit_arg(OpCode::IntImm, i as u32);
+                        self.chunk.emit(OpCode::Eq);
+                        ke_lengan.push(self.chunk.emit_jump(OpCode::JumpTrue));
+                    }
+                    ke_lengan.push(self.chunk.emit_jump(OpCode::Jump));
+                }
+                // Lengan yang tidak siap kembali ke `uji` (bukan ke lengan sesudahnya) bila urutannya diputar.
+                let lewati = |c: &mut crate::vm::chunk::Chunk, skip: usize| {
+                    if acak { c.code[skip].arg = uji as u32 } else { c.patch_jump(skip) }
+                };
 
-                for case in captured {
+                for (ke, case) in captured.into_iter().enumerate() {
+                    if acak { self.chunk.patch_jump(ke_lengan[ke]); }
                     match case {
                         CapturedSelectCase::Recv {
                             names,
@@ -584,7 +663,7 @@ impl Compiler {
                                 self.chunk.emit(OpCode::Pop);
                             }
                             end_jumps.push(self.chunk.emit_jump(OpCode::Jump));
-                            self.chunk.patch_jump(skip);
+                            lewati(&mut self.chunk, skip);
                         }
                         CapturedSelectCase::Send { chan_slot, val_slot, body } => {
                             self.chunk.emit_arg(OpCode::LoadLocal, chan_slot as u32);
@@ -594,13 +673,20 @@ impl Compiler {
                             self.compile_block_stmts(body)?;
                             self.end_scope();
                             end_jumps.push(self.chunk.emit_jump(OpCode::Jump));
-                            self.chunk.patch_jump(skip);
+                            lewati(&mut self.chunk, skip);
                         }
                         CapturedSelectCase::Let { pattern, chan_slot, body } => {
                             self.chunk.emit_arg(OpCode::LoadLocal, chan_slot as u32);
                             let skip = self.chunk.emit_jump(OpCode::SelectRecvArm);
                             let value_slot = self.slot_berikutnya();
                             self.define_local("__select_recv_value__");
+                            // Aturan `let` seperti interpreter: pola yang tidak cocok gagal, bukan diikat paksa.
+                            let mut gagal = Vec::new();
+                            self.compile_pattern_conditions(pattern, &PatternSource::Local(value_slot), &mut gagal)?;
+                            let cocok = self.chunk.emit_jump(OpCode::Jump);
+                            for j in gagal { self.chunk.patch_jump(j); }
+                            self.chunk.emit_arg(OpCode::GagalCocok, 2);
+                            self.chunk.patch_jump(cocok);
                             let mut bindings = Vec::new();
                             self.bind_pattern(pattern, value_slot, &mut bindings)?;
                             self.begin_scope();
@@ -613,10 +699,11 @@ impl Compiler {
                             self.locals.pop();
                             self.chunk.emit(OpCode::Pop);
                             end_jumps.push(self.chunk.emit_jump(OpCode::Jump));
-                            self.chunk.patch_jump(skip);
+                            lewati(&mut self.chunk, skip);
                         }
                     }
                 }
+                if let Some(h) = habis { self.chunk.patch_jump(h); }
                 if let Some(default_body) = &ss.default {
                     self.chunk.emit(OpCode::SelectDefault);
                     self.begin_scope();

@@ -18,7 +18,7 @@ berkas .jrg
  └─────────────────┴──────────────────────┴──────────────────────────┘
 ```
 
-Ketiga mesin memakai pemindai dan pengurai yang sama, jadi galat sintaks dan aturan yang diperiksa parser (misalnya
+Semua mesin memakai pemindai dan pengurai yang sama, jadi galat sintaks dan aturan yang diperiksa parser (misalnya
 `let` yang tidak bisa ditugasi ulang) berlaku sama di semuanya. `src/pipa.rs` adalah pintu bersama untuk mengurai
 berkas beserta pesan galatnya.
 
@@ -32,6 +32,9 @@ berkas beserta pesan galatnya.
 - **LLVM** (`src/llvm/`): menulis LLVM IR sebagai teks lalu memanggil `clang`. Programnya ditautkan ke `runtime/`
   (pustaka statis Rust tanpa `std`) dan, untuk `dok::`/`crypto::`/`re::`/`ptr::`, ke `jembatan/`. Rinciannya di
   [backend-llvm.md](backend-llvm.md).
+- **JIT** (`--jit`): VM yang mengompilasi bagian panas jadi kode mesin lewat Cranelift.
+- **WebAssembly** (`--emit-wasm`) dan **bare metal** (`--bebas`, `src/bebas/`, kernel tanpa sistem operasi): LLVM IR yang sama
+  dengan sasaran lain.
 
 Aturan yang dipakai lebih dari satu mesin (pesan galat, konversi, urutan nilai, batas aritas) ditulis sekali, biasanya
 di `src/interpreter/`, lalu dipanggil dari mesin lain.
@@ -53,14 +56,15 @@ di `src/interpreter/`, lalu dipanggil dari mesin lain.
 | Folder | Isi |
 |---|---|
 | `src/jrgm/` | `jrgm`: proyek, dependensi, tes, format, lint, rilis, APK |
+| `src/jrgi/` | `jrgi`: melihat isi biner dan program JRG tanpa mengubahnya; belum ikut paket rilis |
 | `src/lsp/` | server bahasa |
 | `src/repl.rs`, `src/term.rs` | REPL dan kendali terminal (mode mentah, pembaca tombol) |
 | `editor/` | penyunting `jrgc --sunting`, ditulis dalam JRG dan tertanam di biner |
 | `src/host.rs` | satu pintu ke lingkungan: keluaran, masukan, jam, acak, keluar |
-| `web/` | mesin JRG untuk peramban (WebAssembly), dipakai tombol Jalankan di situs |
-| `ide/` | JRG IDE: pelayan dalam JRG, halaman web, dan pembungkus APK Android |
 | `rilis/` | pemasang dan pembungkus rilis |
-| `perkakas/` | skrip pemeriksa: sapuan penuh, pembangun situs, uji pemasang |
+| `perkakas/` | skrip pembantu tes: panjang komentar, tabel Unicode, sesi terminal |
+
+JRG IDE++ punya repo sendiri: [Olsyren/jrg-ide](https://github.com/Olsyren/jrg-ide).
 
 ## Tes
 
@@ -68,7 +72,7 @@ di `src/interpreter/`, lalu dipanggil dari mesin lain.
 |---|---|
 | `tests/backend_parity.rs` | program yang sama harus mencetak hal yang sama di interpreter dan VM, atau ditolak keduanya |
 | `tests/llvm_parity.rs` | hal yang sama antara interpreter dan LLVM, plus daftar yang memang belum didukung LLVM |
-| `tests/conformance/` | berkas uji semantik lengkap yang dijalankan di ketiga mesin |
+| `tests/conformance/` | berkas uji semantik lengkap yang dijalankan di semua mesin selain `--bebas` |
 | `tests/memory_model.rs`, `tests/vm_complexity.rs` | biaya: penyalinan dan pertumbuhan koleksi tetap linear |
 | `tests/error_behavior.rs` | isi pesan galat |
 | `tests/lsp.rs`, `tests/fmt.rs`, `tests/nada.rs` | server bahasa, formatter, nada pesan galat |

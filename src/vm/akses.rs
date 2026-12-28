@@ -79,7 +79,7 @@ impl Vm {
             VmValue::Sinkron(p) => p.ns_metode()?,
             VmValue::Map(m) => match &m.label {
                 Label::Dict => "dict",
-                Label::Enum { tipe, .. } if matches!(tipe.as_ref(), "Option" | "Result") => tipe.as_ref(),
+                Label::Enum { nama, .. } if matches!(nama.tipe.as_ref(), "Option" | "Result") => nama.tipe.as_ref(),
                 _ => return None,
             },
             _ => return None,
@@ -104,6 +104,9 @@ impl Vm {
             VmValue::Float(_) if MATEMATIKA.contains(&name) => Some(format!("math::{}", name)),
             // Int cuma `abs` di acuan — `5.sqrt()` ditolak di sana.
             VmValue::Int(_) if name == "abs" => Some("math::abs".to_string()),
+            VmValue::Vektor(_) if crate::simd::METODE.contains(&name) || crate::simd::METODE_P3C.contains(&name)
+                || crate::simd::METODE_LARIK.contains(&name) =>
+                Some(format!("simd::{}", name)),
             _ => None,
         }
     }
@@ -119,6 +122,10 @@ impl Vm {
     /// field menyerahkan methodnya sebagai nilai, sementara acuan memanggilnya.
     pub(crate) fn get_field_pintu(&self, obj: &VmValue, name: &str, sp: Option<crate::lexer::Span>,
                                   pintu_metode: bool) -> VmResult<VmValue> {
+        // Field yang ada di struct/dict selalu menang di dua pintu (langkah 1 `get_field_khusus`).
+        if let VmValue::Map(m) = obj {
+            if let Some(v) = m.lock().unwrap().get(name) { return Ok(v.clone()); }
+        }
         if !pintu_metode {
             let tn = obj.type_name();
             if matches!(obj, VmValue::Asing(_)) {
@@ -149,7 +156,7 @@ impl Vm {
             Label::Struct(n) => format!("struct {}", n),
             _ => "dict".to_string(),
         };
-        let mut punya: Vec<String> = m.lock().unwrap().keys().cloned().collect();
+        let mut punya: Vec<String> = m.lock().unwrap().keys().map(|k| k.to_string()).collect();
         punya.sort();
         let tambahan = if punya.is_empty() { String::new() } else {
             format!(" (kalau maksudnya field/key, yang ada: {})", punya.join(", "))
@@ -174,10 +181,12 @@ impl Vm {
                         crate::interpreter::galat_index::metode_tanpa_kurung(ns, name), sp));
                 }
                 // Tidak ada langkah ketiga.
-                if let Label::Enum { tipe, .. } = &m.label {
+                if let Label::Enum { nama, .. } = &m.label {
+                    let tipe = &nama.tipe;
                     let mut calon: Vec<String> = crate::interpreter::calon_method_enum(tipe)
                         .iter().map(|s| s.to_string()).collect();
                     calon.extend(self.nama_metode_tipe(tipe));
+                    calon.extend(crate::opsi::method_milik(tipe));
                     let saran = crate::diag::saran_nama_terdekat(
                         name, calon.iter().map(|s| s.as_str()));
                     return Err(VmError::at(crate::interpreter::pesan_method_tak_ada(
@@ -216,7 +225,7 @@ impl Vm {
                         .ok_or_else(|| VmError::at(self.pesan_method_hilang("array", "arr", name), sp)),
             }
             VmValue::Str(s) => match name {
-                "len"  => Ok(VmValue::Int(s.chars().count() as i128)),
+                "len"  => Ok(VmValue::Int(crate::vm::value::jumlah_karakter(s) as i128)),
                 "is_empty" => Ok(VmValue::Bool(s.is_empty())),
                 // Ejaan kedua yang ada di acuan sebagai method dan tidak punya
                 // bentuk `str::` sama sekali.
@@ -335,8 +344,16 @@ impl Vm {
                             }
                         }
                     }
+                    // N5: field beranotasi `f32` menyempit saat ditulis.
+                    if crate::interpreter::konversi::ada_struct_f32() {
+                        if let Some(t) = crate::interpreter::konversi::tipe_field_struct_f32(tipe, name) {
+                            let v = crate::vm::value::sempitkan_vm(val, &t).map_err(|g| VmError::at(g, sp))?;
+                            m.sisip(name.to_string(), v);
+                            return Ok(());
+                        }
+                    }
                 }
-                m.lock().unwrap().insert(name.to_string(), val);
+                m.sisip(name.to_string(), val);
                 Ok(())
             }
             _ => Err(VmError::at(
@@ -345,8 +362,8 @@ impl Vm {
     }
 
 /// Kalimat untuk key/field yang tidak ada di sebuah dict atau struct.
-fn pesan_map_hilang(label: &Label, g: &std::collections::HashMap<String, VmValue>, k: &str) -> String {
-    let ada: Vec<String> = g.keys().cloned().collect();
+fn pesan_map_hilang(label: &Label, g: &crate::vm::value::IsiPeta, k: &str) -> String {
+    let ada: Vec<String> = g.keys().map(|k| k.to_string()).collect();
     match label {
         Label::Struct(t) => crate::interpreter::galat_index::field_hilang(t, k, &ada),
         _ => crate::interpreter::galat_index::key_hilang(k, &ada),
@@ -355,6 +372,12 @@ fn pesan_map_hilang(label: &Label, g: &std::collections::HashMap<String, VmValue
 
     pub(crate) fn get_index(&self, obj: &VmValue, idx: &VmValue, sp: Option<crate::lexer::Span>) -> VmResult<VmValue> {
         match (obj, idx) {
+            (VmValue::Vektor(v), VmValue::Int(i)) => {
+                let v = v.lock().unwrap_or_else(|p| p.into_inner());
+                crate::simd::indeks(v.jenis, *i).map(|k| crate::vm::value::skalar_vm(v.baca(k))).map_err(|m| VmError::at(m, sp))
+            }
+            (VmValue::Vektor(v), lain) => Err(VmError::at(crate::interpreter::galat_index::tipe_index_salah(
+                v.lock().unwrap_or_else(|p| p.into_inner()).jenis.nama(), &lain.type_name_penuh()), sp)),
             (VmValue::Array(a), VmValue::Int(i)) => {
                 let v = a.lock().unwrap();
                 let i = norm_idx(*i, v.len(), "array", "elemen", sp)?;
@@ -489,6 +512,15 @@ fn pesan_map_hilang(label: &Label, g: &std::collections::HashMap<String, VmValue
 
     pub(crate) fn set_index(&self, obj: &VmValue, idx: &VmValue, val: VmValue, sp: Option<crate::lexer::Span>) -> VmResult<()> {
         match (obj, idx) {
+            // Tulis lajur vektor SIMD (P3): aturan lajur di `simd::Lajur::tulis`, satu definisi dengan interpreter.
+            (VmValue::Vektor(v), VmValue::Int(i)) => {
+                let mut v = v.lock().unwrap_or_else(|p| p.into_inner());
+                let k = crate::simd::indeks(v.jenis, *i).map_err(|m| VmError::at(m, sp))?;
+                let s = crate::stdlib::simd::skalar(&val).map_err(|m| VmError::at(m, sp))?;
+                v.tulis(k, s).map_err(|m| VmError::at(m, sp))
+            }
+            (VmValue::Vektor(v), lain) => Err(VmError::at(crate::interpreter::galat_index::tipe_index_salah(
+                v.lock().unwrap_or_else(|p| p.into_inner()).jenis.nama(), &lain.type_name_penuh()), sp)),
             (VmValue::Array(a), VmValue::Int(i)) => {
                 let mut v = a.lock().unwrap();
                 let i = norm_idx(*i, v.len(), "array", "elemen", sp)?;
@@ -510,7 +542,7 @@ fn pesan_map_hilang(label: &Label, g: &std::collections::HashMap<String, VmValue
                 self.set_field(obj, &k, val, sp)
             }
             (VmValue::Map(m), _) if !matches!(m.label, Label::Enum { .. }) => {
-                m.lock().unwrap().insert(format!("{}", idx), val);
+                m.lock().unwrap().insert(super::value::Kunci::dari_nilai(&idx), val);
                 Ok(())
             }
             // Kalimat yang sama dengan langkah tengah (`pinjam_index`) dan dengan interpreter.
@@ -553,7 +585,7 @@ fn pesan_map_hilang(label: &Label, g: &std::collections::HashMap<String, VmValue
         use crate::interpreter::galat_index as g;
         let panjang = match obj {
             VmValue::Array(a) => a.lock().unwrap_or_else(|p| p.into_inner()).len(),
-            VmValue::Str(s) => s.chars().count(),
+            VmValue::Str(s) => crate::vm::value::jumlah_karakter(s),
             VmValue::Tuple(t) => t.lock().unwrap_or_else(|p| p.into_inner()).len(),
             other => return Err(VmError::at(g::bukan_bisa_dipotong(&other.type_name_penuh()), sp)),
         };
@@ -578,7 +610,7 @@ fn pesan_map_hilang(label: &Label, g: &std::collections::HashMap<String, VmValue
 
     pub(crate) fn vm_len(&self, val: &VmValue, sp: Option<crate::lexer::Span>) -> VmResult<usize> {
         match val {
-            VmValue::Str(s)     => Ok(s.chars().count()),
+            VmValue::Str(s)     => Ok(crate::vm::value::jumlah_karakter(s)),
             VmValue::Array(a)   => Ok(a.lock().unwrap().len()),
             VmValue::Tuple(t)   => Ok(t.lock().unwrap_or_else(|p| p.into_inner()).len()),
             VmValue::Map(m)     => Ok(m.lock().unwrap().len()),

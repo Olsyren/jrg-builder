@@ -19,11 +19,11 @@ pub(crate) fn cmd_build(profile: &str, target: Option<&str>, verbose: bool, skip
         .map_err(|e| format!("tidak bisa get cwd: {}", crate::host::galat_io(&e)))?;
     let manifest = Manifest::load(&cwd)?;
     if verbose {
-        eprintln!("[jrgm] build: {} v{} (profile: {}, target: {})",
+        crate::ecetak_t!("[jrgm] build: {} v{} (profile: {}, target: {})",
             manifest.name, manifest.version,
             profile, target.unwrap_or("host"));
     }
-    resolve_and_ensure_python_deps(&manifest, verbose, skip_python_deps)?;
+    resolve_and_ensure_python_deps(&manifest, verbose, skip_python_deps, false)?;
 
     // Graf dependensi diperiksa di sini, bukan cuma saat dijalankan.
     let mut jalur = vec![cwd.join("src"), cwd.join("tests"), cwd.clone()];
@@ -85,16 +85,16 @@ pub(crate) fn cmd_build(profile: &str, target: Option<&str>, verbose: bool, skip
         // menemukan yang kedua — satu perjalanan bolak-balik per berkas.
         return Err(gagal.join("\n"));
     }
-    eprintln!("[jrgm] {} berkas diperiksa", berkas.len());
-    eprintln!("[jrgm] build selesai (mode: interpreter — tidak ada binary output)");
+    crate::ecetak_t!("[jrgm] {} berkas diperiksa", berkas.len());
+    crate::ecetak_t!("[jrgm] build selesai (mode: interpreter — tidak ada binary output)");
     Ok(())
 }
 
 pub(crate) fn cmd_run(profile: &str, args: &[String], verbose: bool, prof: bool,
-           use_vm: bool, emit_bc: bool, watch: bool, clear: bool, skip_python_deps: bool) -> Result<(), String> {
+           use_vm: bool, use_jit: bool, emit_bc: bool, watch: bool, clear: bool, skip_python_deps: bool) -> Result<(), String> {
     if let Some((m, r, akar)) = super::bahasa::proyek_kini()? {
-        if use_vm || prof || emit_bc {
-            return Err(format!("`--vm`, `--profile` dan `--emit-bc` cuma untuk proyek JRG; ini proyek {}", r.nama));
+        if use_vm || use_jit || prof || emit_bc {
+            return Err(format!("`--vm`, `--jit`, `--profile` dan `--emit-bc` cuma untuk proyek JRG; ini proyek {}", r.nama));
         }
         if watch { return super::bahasa::awasi(&m, r, &akar, args, clear); }
         let kode = super::bahasa::jalan(&m, r, &akar, args)?;
@@ -103,15 +103,17 @@ pub(crate) fn cmd_run(profile: &str, args: &[String], verbose: bool, prof: bool,
     }
     let cwd = std::env::current_dir().map_err(|e| format!("tidak bisa get cwd: {}", crate::host::galat_io(&e)))?;
     let manifest = Manifest::load(&cwd)?;
+    // `--jit` = VM plus kode mesin, persis seperti `jrgc --jit`.
+    let use_vm = jalur_vm(use_vm, use_jit);
 
     if verbose {
-        eprintln!("[jrgm] run: {} v{} [{}{}]",
+        crate::ecetak_t!("[jrgm] run: {} v{} [{}{}]",
             manifest.name, manifest.version,
-            if use_vm { "VM" } else { "interpreter" },
+            if use_jit { "JIT" } else if use_vm { "VM" } else { "interpreter" },
             if watch { "+watch" } else { "" });
     }
 
-    resolve_and_ensure_python_deps(&manifest, verbose, skip_python_deps)?;
+    resolve_and_ensure_python_deps(&manifest, verbose, skip_python_deps, true)?;
 
     if watch {
         // Hot reload mode
@@ -120,9 +122,11 @@ pub(crate) fn cmd_run(profile: &str, args: &[String], verbose: bool, prof: bool,
             .unwrap_or(cwd.clone());
         let mut config = crate::hotreload::ReloadConfig::new(manifest.entry);
         config.use_vm       = use_vm;
+        config.use_jit      = use_jit;
         config.profiling    = prof;
         config.emit_bc      = emit_bc;
         config.clear_screen = clear;
+        config.args         = args.to_vec();
         config.watch_dir    = watch_dir.clone();
         config.search_paths = vec![watch_dir, cwd.clone()];
         tambah_path_dependensi(&cwd, &mut config.search_paths)?;
@@ -131,20 +135,66 @@ pub(crate) fn cmd_run(profile: &str, args: &[String], verbose: bool, prof: bool,
         return Ok(());
     }
 
+    // `env::args()` seperti `jrgc berkas -- a b`; dulu `jrgm run a b` menjawab `[]` (argumennya dibuang diam-diam).
+    crate::argumen::pasang(&manifest.entry.display().to_string(), args);
     run_jrg_file(&manifest.entry, verbose, prof, use_vm, emit_bc)
 }
 
+/// `jrgm run --bebas`: titik masuk proyek disusun jadi kernel (`jrgc --bebas`) dengan dependensinya, lalu di-boot.
+pub(crate) fn cmd_run_bebas() -> Result<(), String> {
+    let cwd = std::env::current_dir().map_err(|e| format!("tidak bisa get cwd: {}", crate::host::galat_io(&e)))?;
+    let manifest = Manifest::load(&cwd)?;
+    let mut inc = vec![cwd.join("src")];
+    tambah_path_dependensi(&cwd, &mut inc)?;
+    inc.dedup();
+    let keluar = cwd.join("target").join(format!("{}.elf", manifest.name));
+    let _ = std::fs::create_dir_all(cwd.join("target"));
+    let mut cmd = process::Command::new(crate::hotreload::biner_jrgc());
+    cmd.arg(&manifest.entry).arg("--bebas").arg("-o").arg(&keluar);
+    // Folder `berkas/` proyek jadi sistem berkas RAM kernel.
+    if cwd.join("berkas").is_dir() { cmd.arg("--berkas").arg(cwd.join("berkas")); }
+    for d in &inc { cmd.arg("-I").arg(d); }
+    let status = cmd.status().map_err(|e| format!("jrgm run --bebas: gagal menjalankan jrgc ({})", crate::host::galat_io(&e)))?;
+    match status.code() { Some(0) => Ok(()), Some(k) => process::exit(k), None => process::exit(1) }
+}
+
+/// `jrgm run --emit-llvm` / `jrgm build --emit-llvm`: titik masuk proyek dengan dependensinya disusun jadi biner native
+/// `target/<nama>` lewat `jrgc --emit-llvm`; `jalankan` menjalankannya dengan argumen program.
+pub(crate) fn cmd_llvm(args: &[String], jalankan: bool, verbose: bool, skip_python_deps: bool, rilis: bool) -> Result<(), String> {
+    if let Some((_, r, _)) = super::bahasa::proyek_kini()? {
+        return Err(format!("`--emit-llvm` cuma untuk proyek JRG; ini proyek {}", r.nama));
+    }
+    let cwd = std::env::current_dir().map_err(|e| format!("tidak bisa get cwd: {}", crate::host::galat_io(&e)))?;
+    let manifest = Manifest::load(&cwd)?;
+    resolve_and_ensure_python_deps(&manifest, verbose, skip_python_deps, jalankan)?;
+    let mut inc = vec![cwd.join("src")];
+    tambah_path_dependensi(&cwd, &mut inc)?;
+    inc.dedup();
+    let keluar = cwd.join("target").join(&manifest.name);
+    let _ = std::fs::create_dir_all(cwd.join("target"));
+    let mut cmd = process::Command::new(crate::hotreload::biner_jrgc());
+    cmd.arg(&manifest.entry).arg("--emit-llvm").arg("-o").arg(&keluar);
+    if !jalankan { cmd.arg("--no-run"); }
+    if rilis { cmd.arg("--release"); }
+    if verbose { cmd.arg("-v"); }
+    for d in &inc { cmd.arg("-I").arg(d); }
+    if jalankan && !args.is_empty() { cmd.arg("--").args(args); }
+    let status = cmd.status().map_err(|e| format!("jrgm --emit-llvm: gagal menjalankan jrgc ({})", crate::host::galat_io(&e)))?;
+    match status.code() { Some(0) => Ok(()), Some(k) => process::exit(k), None => process::exit(1) }
+}
+
 pub(crate) fn cmd_exec(file: &Path, args: &[String], verbose: bool, prof: bool,
-            use_vm: bool, emit_bc: bool, watch: bool, clear: bool) -> Result<(), String> {
+            use_vm: bool, use_jit: bool, emit_bc: bool, watch: bool, clear: bool) -> Result<(), String> {
     if let Some(r) = super::bahasa::resep_berkas(file) {
-        if use_vm || prof || emit_bc || watch {
-            return Err(format!("`--vm`, `--profile`, `--emit-bc` dan `--watch` cuma untuk berkas .jrg; ini berkas {}", r.nama));
+        if use_vm || use_jit || prof || emit_bc || watch {
+            return Err(format!("`--vm`, `--jit`, `--profile`, `--emit-bc` dan `--watch` cuma untuk berkas .jrg; ini berkas {}", r.nama));
         }
         let kode = super::bahasa::exec(file, r, args)?;
         if kode != 0 { process::exit(kode); }
         return Ok(());
     }
-    if verbose { eprintln!("[jrgm] exec: {}", file.display()); }
+    if verbose { crate::ecetak_t!("[jrgm] exec: {}", file.display()); }
+    let use_vm = jalur_vm(use_vm, use_jit);
 
     if watch {
         let watch_dir = file.parent()
@@ -153,9 +203,11 @@ pub(crate) fn cmd_exec(file: &Path, args: &[String], verbose: bool, prof: bool,
         let cwd = std::env::current_dir().unwrap_or_else(|_| watch_dir.clone());
         let mut config = crate::hotreload::ReloadConfig::new(file.to_path_buf());
         config.use_vm       = use_vm;
+        config.use_jit      = use_jit;
         config.profiling    = prof;
         config.emit_bc      = emit_bc;
         config.clear_screen = clear;
+        config.args         = args.to_vec();
         config.watch_dir    = watch_dir.clone();
         config.search_paths = vec![watch_dir, cwd.clone()];
         tambah_path_dependensi(&cwd, &mut config.search_paths)?;
@@ -164,13 +216,22 @@ pub(crate) fn cmd_exec(file: &Path, args: &[String], verbose: bool, prof: bool,
         return Ok(());
     }
 
+    crate::argumen::pasang(&file.display().to_string(), args);
     run_jrg_file(file, verbose, prof, use_vm, emit_bc)
 }
 
+/// `--jit` berarti jalur VM dengan JIT menyala (`jit::aktifkan`), satu aturan dengan `jrgc --jit`.
+fn jalur_vm(use_vm: bool, use_jit: bool) -> bool {
+    if use_jit { crate::jit::aktifkan(); }
+    use_vm || use_jit
+}
+
 /// Jalankan test proyek ini.
-pub(crate) fn cmd_test(filter: Option<&str>, use_vm: bool, batas_detik: u64) -> Result<(), String> {
+pub(crate) fn cmd_test(filter: Option<&str>, use_vm: bool, use_jit: bool, llvm: bool, batas_detik: u64) -> Result<(), String> {
     if let Some((m, r, akar)) = super::bahasa::proyek_kini()? {
-        if use_vm { return Err(format!("`--vm` cuma untuk proyek JRG; ini proyek {}", r.nama)); }
+        if use_vm || use_jit || llvm {
+            return Err(format!("`--vm`, `--jit` dan `--emit-llvm` cuma untuk proyek JRG; ini proyek {}", r.nama));
+        }
         return super::bahasa::uji(&m, r, &akar, filter);
     }
     let akar = std::env::current_dir().map_err(|e| format!("jrgm: {}", crate::host::galat_io(&e)))?;
@@ -232,8 +293,8 @@ pub(crate) fn cmd_test(filter: Option<&str>, use_vm: bool, batas_detik: u64) -> 
     inc.dedup();
 
     let jrgc = crate::hotreload::biner_jrgc();
-    eprintln!("[jrgm] {} test di {} berkas{}", total, rencana.len(),
-        if use_vm { " (VM)" } else { "" });
+    crate::ecetak_t!("[jrgm] {} test di {} berkas{}", total, rencana.len(),
+        if use_jit { " (JIT)" } else if use_vm { " (VM)" } else if llvm { " (LLVM)" } else { "" });
 
     // Path ditulis relatif terhadap akar proyek. Yang absolut benar tapi
     // lebarnya bisa melebihi terminal, dan bagian yang menarik — nama
@@ -242,10 +303,15 @@ pub(crate) fn cmd_test(filter: Option<&str>, use_vm: bool, batas_detik: u64) -> 
 
     let mut gagal: Vec<String> = Vec::new();
     for (f, uji) in &rencana {
-        eprintln!("\n== {} ({} test)", pendek(f), uji.len());
+        crate::ecetak_t!("\n== {} ({} test)", pendek(f), uji.len());
         let mut cmd = std::process::Command::new(&jrgc);
         cmd.arg("--uji").arg(f);
-        if use_vm { cmd.arg("--vm"); }
+        if use_jit { cmd.arg("--jit"); } else if use_vm { cmd.arg("--vm"); }
+        if llvm {
+            let stem = f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let _ = std::fs::create_dir_all(akar.join("target"));
+            cmd.arg("--emit-llvm").arg("-o").arg(akar.join("target").join(format!("uji_{}", stem)));
+        }
         if let Some(s) = filter { cmd.arg("--uji-filter").arg(s); }
         for d in &inc { cmd.arg("-I").arg(d); }
         cmd.current_dir(&akar);
@@ -284,7 +350,7 @@ pub(crate) fn cmd_test(filter: Option<&str>, use_vm: bool, batas_detik: u64) -> 
                 None    => format!("{} (proses dihentikan sinyal)", pendek(f)),
             }),
             None => {
-                eprintln!("  DIBUNUH setelah {} detik — ada test yang tidak selesai", batas_detik);
+                crate::ecetak_t!("  DIBUNUH setelah {} detik — ada test yang tidak selesai", batas_detik);
                 gagal.push(format!("{} (timeout)", pendek(f)));
             }
         }
@@ -292,7 +358,7 @@ pub(crate) fn cmd_test(filter: Option<&str>, use_vm: bool, batas_detik: u64) -> 
 
     eprintln!();
     if gagal.is_empty() {
-        eprintln!("[jrgm] semua {} test lulus", total);
+        crate::ecetak_t!("[jrgm] semua {} test lulus", total);
         return Ok(());
     }
     // Berkas yang gagal disebut namanya lagi di akhir: tiap berkas sudah
@@ -394,7 +460,7 @@ pub(crate) fn cmd_add(name: &str, version: Option<&str>, git: Option<&str>, rev:
     } else {
         format!("{}\n{}\n{}", isi.trim_end(), bagian, baris)
     };
-    std::fs::write(&manifes, baru)
+    super::tulis_utuh(&manifes, baru)
         .map_err(|e| format!("jrgm add: tidak bisa tulis `jrgm.toml`: {}", crate::host::galat_io(&e)))?;
 
     // Graf diperiksa SESUDAH menulis, dan kegagalannya dilaporkan — sebuah
@@ -403,7 +469,7 @@ pub(crate) fn cmd_add(name: &str, version: Option<&str>, git: Option<&str>, rev:
     match graf.and_then(|g| path_dependensi(&g).map(|_| g)) {
         Ok(_) => {
             let asal = path.map(|p| p.display().to_string()).or(git.map(str::to_string)).unwrap_or_default();
-            println!("menambah `{}` dari `{}`{}", name, asal, if dev { " (dev)" } else { "" });
+            crate::cetak_t!("menambah `{}` dari `{}`{}", name, asal, if dev { " (dev)" } else { "" });
             Ok(())
         }
         Err(e) => Err(format!("{}\n  catatan: barisnya sudah ditulis; hapus lagi dengan \
@@ -436,9 +502,9 @@ pub(crate) fn cmd_remove(name: &str) -> Result<(), String> {
         return Err(format!("jrgm remove: `{}` tidak ditulis sebagai satu baris `{} = {{ .. }}` di \
             `[dependencies]` — buang bagiannya sendiri; `jrgm.toml` tidak diubah", name, name));
     }
-    std::fs::write(&manifes, baru)
+    super::tulis_utuh(&manifes, baru)
         .map_err(|e| format!("jrgm remove: tidak bisa tulis `jrgm.toml`: {}", crate::host::galat_io(&e)))?;
-    println!("membuang `{}`", name);
+    crate::cetak_t!("membuang `{}`", name);
     Ok(())
 }
 
@@ -457,7 +523,7 @@ pub(crate) fn cmd_tree() -> Result<(), String> {
 
     println!("{} {}", m.name, m.version);
     if graf.is_empty() {
-        println!("  (tidak ada dependency lokal)");
+        crate::cetak_t!("  (tidak ada dependency lokal)");
         return Ok(());
     }
     // Batang `│` hanya boleh diteruskan ke bawah leluhur yang MASIH punya
@@ -479,8 +545,8 @@ pub(crate) fn cmd_tree() -> Result<(), String> {
         println!("{}{} {} {}{}", awalan, cabang, s.nama, s.versi, ulang);
     }
     if graf.iter().any(|s| s.berulang) {
-        println!("\n(*) sudah muncul di atas — ditandai, bukan disembunyikan, supaya");
-        println!("    terlihat kalau sebuah paket dipakai dari dua tempat.");
+        crate::cetak_t!("\n(*) sudah muncul di atas — ditandai, bukan disembunyikan, supaya");
+        crate::cetak_t!("    terlihat kalau sebuah paket dipakai dari dua tempat.");
     }
     Ok(())
 }
@@ -490,7 +556,7 @@ pub(crate) fn cmd_clean()  -> Result<(), String> {
         std::fs::remove_dir_all("target")
             .map_err(|e| format!("tidak bisa hapus target dir: {}", crate::host::galat_io(&e)))?;
     }
-    eprintln!("[jrgm] target directory dibersihkan");
+    crate::ecetak_t!("[jrgm] target directory dibersihkan");
     Ok(())
 }
 
@@ -557,7 +623,7 @@ pub(crate) fn cmd_fmt(paths: &[std::path::PathBuf], check: bool) -> Result<(), S
     // berbohong, cuma dengan bentuk yang berbeda.
     if !rusak.is_empty() {
         for (p, e) in &rusak {
-            eprintln!("  {}: {}", p.display(), e);
+            crate::ecetak_t!("  {}: {}", p.display(), e);
         }
         return Err(format!(
             "{} dari {} berkas tidak bisa diformat (lihat di atas)",
@@ -567,11 +633,11 @@ pub(crate) fn cmd_fmt(paths: &[std::path::PathBuf], check: bool) -> Result<(), S
 
     if check {
         if berubah.is_empty() {
-            eprintln!("[jrgm] {} berkas, semuanya sudah rapi", berkas.len());
+            crate::ecetak_t!("[jrgm] {} berkas, semuanya sudah rapi", berkas.len());
             return Ok(());
         }
         for p in &berubah {
-            eprintln!("  belum rapi: {}", p.display());
+            crate::ecetak_t!("  belum rapi: {}", p.display());
         }
         // Keluar TIDAK NOL. Inilah seluruh guna `--check`: versi lama selalu
         // keluar 0, jadi gerbang format di CI mana pun selalu hijau tanpa
@@ -582,7 +648,7 @@ pub(crate) fn cmd_fmt(paths: &[std::path::PathBuf], check: bool) -> Result<(), S
         ));
     }
 
-    eprintln!(
+    crate::ecetak_t!(
         "[jrgm] {} berkas diperiksa, {} dirapikan",
         berkas.len(), berubah.len()
     );

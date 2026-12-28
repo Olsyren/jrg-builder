@@ -1,7 +1,7 @@
 ---
 judul: Editor, REPL, dan IDE
 menu: Editor dan IDE
-ringkas: Penyunting di terminal, server bahasa untuk editor favoritmu, dan JRG IDE yang jalan di peramban dan HP.
+ringkas: Penyunting di terminal, server bahasa untuk editor favoritmu, dan JRG IDE++ untuk komputer dan HP.
 ---
 ## jrgedit
 
@@ -53,22 +53,52 @@ vim.lsp.start({ name = "jrg", cmd = { "jrgc", "--lsp" }, root_dir = vim.fn.getcw
 
 Di VS Code, pakai ekstensi LSP generik dengan perintah `jrgc --lsp` untuk berkas `*.jrg`.
 
-## JRG IDE
+## JRG IDE++
 
-JRG IDE adalah lingkungan pengembangan di peramban, dan dibuat dengan JRG sendiri. Isinya penyunting dengan
-penyorotan dan pelengkapan, panel Masalah (galat dan peringatan lint), terminal, pohon berkas, proyek `jrgm`, dan
-tombol Jalankan untuk JRG serta bahasa lain.
+[JRG IDE++](../ide.html) adalah penyunting kode untuk JRG, JavaScript, Python, C, dan bahasa lain,
+dan pelayannya ditulis dengan JRG sendiri. Isinya saran ketik, panel Masalah, terminal, panel Git, dan pembungkus proyek
+jadi APK.
+
+| Sistem | Yang diunduh | Cara membukanya |
+|---|---|---|
+| Android 8 ke atas (arm64) | APK | pasang APK-nya |
+| Linux x86_64 (Ubuntu 22.04, Debian 12, atau lebih baru) | arsip `.tar.gz` | bongkar, lalu `./jrg-ide`; `./jrg-ide --menu` memasang ikonnya |
+| macOS 11 ke atas (Apple Silicon, Intel) | arsip `.tar.gz` | bongkar, lalu buka `JRG IDE++.app` |
+| Windows 10/11 | arsip `.zip` | ekstrak semua, lalu buka `JRG IDE++.cmd` |
+
+Semuanya bisa diunduh langsung dari [halaman JRG IDE++](../ide.html#unduh). Di komputer, IDE-nya terbuka di peramban
+yang sudah terpasang; di Android ia bisa memasang Ubuntu atau Debian di dalam aplikasi, tanpa root. Terminal penuh di
+Windows butuh [Git for Windows](https://gitforwindows.org).
+
+### Memeriksa unduhan
+
+Paketnya belum bersertifikat, jadi Windows dan macOS bisa menampilkan peringatan saat pertama dibuka. Cocokkan dulu
+checksum-nya: unduh `SHA256SUMS` dari [halaman JRG IDE++](../ide.html#unduh), taruh di folder yang sama dengan
+unduhanmu, lalu:
 
 ```sh
-cd ide && jrgm run       # buka http://127.0.0.1:8080
+sha256sum -c SHA256SUMS --ignore-missing          # Linux, Termux
+shasum -a 256 -c SHA256SUMS --ignore-missing      # macOS
 ```
 
-Di HP ada dua versi APK:
+Di Windows, bandingkan hasil perintah PowerShell ini dengan barisnya di `SHA256SUMS`:
 
-| | JRG IDE | JRG IDE Terminal |
-|---|---|---|
-| untuk | Play Store | dipasang langsung |
-| bahasa yang jalan | JRG, Lua, JavaScript, SQL, ditambah Python dan Ruby di halaman | semuanya, plus apa pun yang dipasang di Ubuntu |
-| Linux | tidak ada | Ubuntu di dalam aplikasi (`pkg install gcc`, `rustc`, `python3`, …) |
-| mesin Native (LLVM) | tidak ada | sesudah `pkg install clang` di Ubuntu |
-| jalan di latar | tidak | ya, dengan notifikasi |
+```teks
+Get-FileHash .\nama-berkas.zip -Algorithm SHA256
+```
+
+Kalau cocok, izinkan: di Windows **More info > Run anyway**, di macOS **System Settings > Privacy & Security > Open
+Anyway**. Kalau tidak cocok, jangan dibuka; unduh ulang.
+
+### Menjalankan dari sumber
+
+Tidak ada yang perlu dikompilasi. Yang dibutuhkan cuma [JRG](pasang.html) 0.7.0 atau lebih baru.
+
+```sh
+git clone https://github.com/Olsyren/jrg-ide
+cd jrg-ide
+jrgm run          # lalu buka http://127.0.0.1:8080
+```
+
+Kalau dijalankan begini, pelayannya tidak terkunci: program lain di komputer yang sama bisa memakainya. Paket yang
+diunduh memasang kuncinya sendiri.

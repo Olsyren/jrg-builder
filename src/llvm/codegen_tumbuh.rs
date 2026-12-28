@@ -12,12 +12,12 @@ enum Tambahan<'a> { Elemen(&'a Expr), Koleksi(&'a Expr) }
 pub(crate) const AKHIRAN_MILIK: &str = "$milik";
 
 /// Jalur tanpa efek samping: nama, `.field`, `[literal]`, `[nama]`.
-fn jalur_murni(e: &Expr) -> bool {
+pub(crate) fn jalur_murni(e: &Expr) -> bool {
     match e {
         Expr::Ident(..) => true,
         Expr::Field { obj, .. } => jalur_murni(obj),
         Expr::Index { obj, idx, .. } =>
-            matches!(&**idx, Expr::Literal(LitKind::Int(_) | LitKind::Str(_), _) | Expr::Ident(..)) && jalur_murni(obj),
+            matches!(&**idx, Expr::Literal(LitKind::Int(_, _) | LitKind::Str(_), _) | Expr::Ident(..)) && jalur_murni(obj),
         _ => false,
     }
 }
@@ -28,7 +28,7 @@ fn jalur_sama(a: &Expr, b: &Expr) -> bool {
         (Expr::Field { obj: p, field: f, .. }, Expr::Field { obj: q, field: g, .. }) => f == g && jalur_sama(p, q),
         (Expr::Index { obj: p, idx: i, .. }, Expr::Index { obj: q, idx: j, .. }) => {
             let sama = match (&**i, &**j) {
-                (Expr::Literal(LitKind::Int(x), _), Expr::Literal(LitKind::Int(y), _)) => x == y,
+                (Expr::Literal(LitKind::Int(x, _), _), Expr::Literal(LitKind::Int(y, _), _)) => x == y,
                 (Expr::Literal(LitKind::Str(x), _), Expr::Literal(LitKind::Str(y), _)) => x == y,
                 (Expr::Ident(x, _), Expr::Ident(y, _)) => x == y,
                 _ => false,
@@ -49,15 +49,67 @@ fn akar(e: &Expr) -> Option<&str> {
 
 impl Codegen {
     /// Bentuk `d = dict::set(d, k, v)` atas satu nama, sebagai penugasan `d[k] = v`.
-    pub(crate) fn pasang_di_tempat(a: &AssignStmt) -> Option<AssignStmt> {
+    /// Bentuk di tempat cuma kalau `dict` bawaan dan kunci/nilainya tidak bisa menulis `d` (`dict::set(d, "a", ubah())`
+    /// menyalin `d` dulu di acuan, AGI-20261203-06); selain itu jalur biasa.
+    pub(crate) fn pasang_di_tempat(&mut self, a: &AssignStmt) -> Option<AssignStmt> {
         let ([Expr::Ident(n, _)], AssignOp::Eq, [Expr::Call { func, args, span }]) =
             (a.targets.as_slice(), &a.op, a.values.as_slice()) else { return None };
         let Expr::PathExpr { segments, .. } = func.as_ref() else { return None };
         if !matches!(super::infer::tanpa_awalan_bawaan(segments), [x, y] if x == "dict" && y == "set") { return None; }
         let [Expr::Ident(m, _), k, v] = args.as_slice() else { return None };
-        if m != n { return None; }
-        let sasaran = Expr::Index { obj: Box::new(args[0].clone()), idx: Box::new(k.clone()), span: *span };
-        Some(AssignStmt { targets: vec![sasaran], op: AssignOp::Eq, values: vec![v.clone()], span: a.span })
+        if m != n || self.unit_alias("dict").is_some() { return None; }
+        let modul = self.lookup_local(n).is_none();
+        if [k, v].iter().any(|x| if modul { self.bisa_menulis_akar(&args[0], x) } else { self.kanan_bisa_menulis(n, x) }) { return None; }
+        let mut sasaran = Expr::Index { obj: Box::new(args[0].clone()), idx: Box::new(k.clone()), span: *span };
+        // `d[k] = v` menghitung `k` SESUDAH `v`, `dict::set` sebelumnya: kunci yang bisa beda dihitung dulu (#1579).
+        let panggil = crate::interpreter::capture::ada_panggilan;
+        if (panggil(k) && panggil(v)) || self.indeks_bisa_ditulis(&sasaran, v) {
+            let kv = self.codegen_expr(k, None).ok()?;
+            let tempat = self.spill_to_place(&kv);
+            let kunci = self.lokal_sementara(tempat, kv.ty, k.span());
+            if let Expr::Index { idx, .. } = &mut sasaran { *idx = Box::new(kunci); }
+        }
+        Some(AssignStmt { bentuk_f32: Default::default(), targets: vec![sasaran], op: AssignOp::Eq, values: vec![v.clone()], span: a.span })
+    }
+
+    /// `X = X.push(e)`/`X.concat(e)` atas larik (lokal, field atau elemen) = `X = arr::push(X, e)`: method atas larik
+    /// selalu bawaan, dan bentuk `arr::` punya jalur tumbuh di tempat. Dulu bentuk method menyalin seluruh larik tiap
+    /// kali (`b.xs = b.xs.push(i)` 40 ribu putaran: 2,4 s, memori kuadratik; elemen struct > 10 s).
+    pub(crate) fn push_metode_sebagai_arr(&self, a: &AssignStmt) -> Option<AssignStmt> {
+        let ([t], AssignOp::Eq, [Expr::Method { obj, method, args, span }]) = (a.targets.as_slice(), &a.op, a.values.as_slice())
+            else { return None };
+        if args.len() != 1 || !matches!(method.as_str(), "push" | "concat") || !jalur_sama(t, obj)
+            || self.unit_alias("arr").is_some()
+            || !matches!(self.peek_expr_type(obj).or_else(|| self.tipe_sasaran_tumbuh(obj).map(|(t, _)| t)), Some(JrgType::Slice(_))) { return None; }
+        let f = Expr::PathExpr { segments: vec!["arr".into(), method.clone()], span: *span };
+        let panggil = Expr::Call { func: Box::new(f), args: vec![(**obj).clone(), args[0].clone()], span: *span };
+        Some(AssignStmt { values: vec![panggil], ..a.clone() })
+    }
+
+    /// Apakah nama yang jadi indeks di `jalur` (`i` di `xs[i]`) bisa ditulis saat menghitung `kanan` (#1579)?
+    fn indeks_bisa_ditulis(&self, jalur: &Expr, kanan: &Expr) -> bool {
+        match jalur {
+            Expr::Field { obj, .. } => self.indeks_bisa_ditulis(obj, kanan),
+            Expr::Index { obj, idx, .. } => crate::interpreter::capture::names_mentioned(idx).iter()
+                .any(|n| crate::interpreter::capture::ekspr_menulis(kanan, n) || self.kanan_bisa_menulis(n, kanan))
+                || self.indeks_bisa_ditulis(obj, kanan),
+            _ => false,
+        }
+    }
+
+    /// Tipe larik sebuah sasaran tumbuh; nilai di dalam dict (`h["q"]`, `h.q`) juga. Kedua: apakah lewat dict.
+    fn tipe_sasaran_tumbuh(&self, e: &Expr) -> Option<(JrgType, bool)> {
+        if let Expr::Index { obj, .. } | Expr::Field { obj, .. } = e {
+            if let Some(JrgType::Dict(v)) = self.tipe_jalur(obj) { return Some((*v, true)); }
+        }
+        self.tipe_jalur(e).map(|t| (t, false))
+    }
+
+    /// `tipe_jalur` yang juga menembus dict bernilai setipe, tanpa memancarkan apa pun.
+    pub(crate) fn tipe_jalur_dict(&self, e: &Expr) -> Option<JrgType> {
+        if let Some(t) = self.tipe_jalur(e) { return Some(t); }
+        let (Expr::Index { obj, .. } | Expr::Field { obj, .. }) = e else { return None };
+        match self.tipe_jalur_dict(obj)? { JrgType::Dict(v) => Some(*v), _ => None }
     }
 
     /// Kerjakan penugasan ini sebagai pertumbuhan di tempat kalau bentuknya cocok. `false`
@@ -128,12 +180,59 @@ impl Codegen {
         Ok(true)
     }
 
+    /// Penanda pop berbagi untuk pernyataan ke-`i`, dan untuk penugasan `a = r[0]` sesudahnya kalau sisa blok cuma
+    /// membaca `r[1]`/`r.1`. Dipasang ulang tiap pernyataan, jadi blok bersarang tidak mewarisinya.
+    pub(crate) fn tandai_pop_pindah(&mut self, stmts: &[Stmt], i: usize, ekor: Option<&Expr>) {
+        self.var_isi_terbukti = match &stmts[i] {
+            Stmt::Var(v) if v.init.is_none() => super::isi_pasti::terbukti(&stmts[i + 1..], ekor, &v.name),
+            _ => false,
+        };
+        self.pop_pindah = crate::interpreter::capture::pindah_sebelum_ditimpa(&stmts[i], stmts.get(i + 1));
+        let sebelum = if i > 0 { crate::interpreter::capture::pindah_sebelum_ditimpa(&stmts[i - 1], stmts.get(i)) } else { None };
+        self.pop_tugas_pindah = sebelum.and_then(|a| {
+            let Stmt::Let(l) = &stmts[i - 1] else { return None };
+            let Pattern::Ident { name: r, .. } = &l.pattern else { return None };
+            let Stmt::Assign(t) = &stmts[i] else { return None };
+            let elemen_nol = matches!(&t.values[0], Expr::Index { obj, idx, .. }
+                if matches!(&**obj, Expr::Ident(n, _) if n == r) && matches!(&**idx, Expr::Literal(LitKind::Int(0, _), _)));
+            (elemen_nol && super::codegen_lepas::cuma_bagian_kedua(&stmts[i + 1..], ekor, r)).then(|| (a, r.clone()))
+        });
+    }
+
+    /// `a = r[0]` yang ditandai `tandai_pop_pindah`: `r.0` (penyangga yang sudah berbagi) pindah ke `a` tanpa salinan.
+    pub(crate) fn coba_tugas_pop_pindah(&mut self, t: &AssignStmt) -> Result<bool, String> {
+        let Some((a, r)) = self.pop_tugas_pindah.take() else { return Ok(false) };
+        if !matches!(t.targets.as_slice(), [Expr::Ident(n, _)] if *n == a) { return Ok(false); }
+        let (Some((sa, ta)), Some((sr, tr))) = (self.lookup_local(&a), self.lookup_local(&r)) else { return Ok(false) };
+        let JrgType::Tuple(es) = &tr else { return Ok(false) };
+        if es.first() != Some(&ta) || !matches!(ta, JrgType::Slice(_)) || self.pinjaman.contains(&a) { return Ok(false); }
+        let p = self.fresh("poptp.");
+        self.emit(format!("{} = getelementptr {}, ptr {}, i32 0, i32 0", p, tr.llvm_ty(), sr));
+        let v = self.load_place(&p, &ta);
+        self.emit(format!("store {} {}, ptr {}", ta.llvm_ty(), v.text, sa));
+        Ok(true)
+    }
+
+    /// `let r = arr::pop(a)` yang `a`-nya ditimpa pernyataan berikutnya (`capture::pindah_sebelum_ditimpa`): sisa larik
+    /// di `r` berbagi penyangga `a` — dulu disalin tiap pop dan tak pernah dibebaskan (20 ribu pop habis 4 GB). Lokal
+    /// pinjaman tidak: sisanya akan jadi pemilik penyangga pemanggil.
+    pub(crate) fn coba_pop_berbagi(&mut self, l: &LetStmt, a: &str) -> Result<bool, String> {
+        if self.pinjaman.contains(a) || a == "self" || self.unit_alias("arr").is_some() || l.ty.is_some() { return Ok(false); }
+        let Some((slot, ty)) = self.lookup_local(a) else { return Ok(false) };
+        let JrgType::Slice(elem) = ty.clone() else { return Ok(false) };
+        let v = self.load_place(&slot, &ty);
+        let hasil = self.metode_pop_dgn(&v, &elem, l.span, true)?;
+        let t = hasil.ty.clone();
+        self.bind_pattern(&l.pattern, &hasil, &t)?;
+        Ok(true)
+    }
+
     /// `x = arr::pop(x)[0]` atas slice milik lokal/`var` modul: panjangnya diturunkan di tempat (kosong
     /// tetap kosong, seperti `arr::pop([])`) — dulu seluruh `x` disalin tiap kali, kuadrat.
     pub(crate) fn coba_pop_di_tempat(&mut self, a: &AssignStmt) -> Result<bool, String> {
         let ([Expr::Ident(nama, _)], AssignOp::Eq, [Expr::Index { obj, idx, .. }]) =
             (a.targets.as_slice(), &a.op, a.values.as_slice()) else { return Ok(false) };
-        if !matches!(&**idx, Expr::Literal(LitKind::Int(0), _)) { return Ok(false); }
+        if !matches!(&**idx, Expr::Literal(LitKind::Int(0, _), _)) { return Ok(false); }
         let Expr::Call { func, args, .. } = &**obj else { return Ok(false) };
         let [Expr::Ident(m, _)] = args.as_slice() else { return Ok(false) };
         let Expr::PathExpr { segments, .. } = &**func else { return Ok(false) };
@@ -164,12 +263,17 @@ impl Codegen {
         if !jalur_murni(sasaran) { return Ok(false); }
         let Some(nama_akar) = akar(sasaran) else { return Ok(false) };
         let sama = |e: &Expr| jalur_sama(e, sasaran);
+        let mut dibaca = None;
         let tambahan = match (&a.op, &a.values[0]) {
             (AssignOp::PlusEq, r) => Tambahan::Koleksi(r),
-            (AssignOp::Eq, Expr::Binary { op: BinaryOp::Add, lhs, rhs, .. }) if sama(lhs) => Tambahan::Koleksi(rhs),
+            (AssignOp::Eq, Expr::Binary { op: BinaryOp::Add, lhs, rhs, .. }) if sama(lhs) => {
+                dibaca = Some(&**lhs);
+                Tambahan::Koleksi(rhs)
+            }
             (AssignOp::Eq, Expr::Call { func, args, .. }) if args.len() == 2 && sama(&args[0]) => {
                 let Expr::PathExpr { segments, .. } = &**func else { return Ok(false) };
                 if segments.len() != 2 || segments[0] != "arr" || self.unit_alias("arr").is_some() { return Ok(false); }
+                dibaca = Some(&args[0]);
                 match segments[1].as_str() {
                     "push" => Tambahan::Elemen(&args[1]),
                     "concat" => Tambahan::Koleksi(&args[1]),
@@ -181,13 +285,25 @@ impl Codegen {
         // Sisi kanan dihitung sesudah tempatnya dicari, jadi ia tidak boleh menyentuh akarnya.
         let kanan = match &tambahan { Tambahan::Elemen(e) | Tambahan::Koleksi(e) => *e };
         if crate::interpreter::capture::names_mentioned(kanan).contains(nama_akar) { return Ok(false); }
-        if matches!(a.op, AssignOp::Eq) && self.kanan_bisa_menulis(nama_akar, kanan) { return Ok(false); }
+        if matches!(a.op, AssignOp::Eq) && (self.kanan_bisa_menulis(nama_akar, kanan)
+            || self.indeks_bisa_ditulis(sasaran, kanan)) { return Ok(false); }
         // Tipe tempatnya dibaca tanpa memancarkan apa pun: yang bukan array lewat jalur biasa.
-        let Some(JrgType::Slice(elem)) = self.tipe_jalur(sasaran) else { return Ok(false) };
+        let Some((JrgType::Slice(elem), lewat_dict)) = self.tipe_sasaran_tumbuh(sasaran) else { return Ok(false) };
         let elem = (*elem).clone();
         let ukuran = self.types.sizeof(&elem);
         if ukuran == 0 { return Ok(false); }
         let ty = JrgType::Slice(Box::new(elem.clone()));
+        if lewat_dict {
+            // Isi berjenis lain lewat jalur biasa. Bentuk `=` membaca nilainya dulu: kunci yang hilang gagal di sana.
+            let isi = match (&tambahan, self.tipe_tanpa_kode(kanan)) {
+                (Tambahan::Elemen(_), Some(t)) => t,
+                (Tambahan::Koleksi(_), Some(JrgType::Array(_, 0))) => elem.clone(),
+                (Tambahan::Koleksi(_), Some(JrgType::Array(e, _) | JrgType::Slice(e))) => *e,
+                _ => return Ok(false),
+            };
+            if super::codegen_any::luruh(&isi) != elem { return Ok(false); }
+            if let Some(e) = dibaca { self.codegen_expr(e, None)?; }
+        }
         let (rp, rn) = match tambahan {
             Tambahan::Elemen(e) => {
                 let x = self.codegen_expr(e, Some(&elem))?;
@@ -197,6 +313,11 @@ impl Codegen {
             }
             Tambahan::Koleksi(r) => {
                 let v = self.codegen_expr(r, Some(&ty))?;
+                // Bertag (`k = arr::concat(k, x)` dengan `x` dari larik campur, std/teks): dibuka sebagai larik bertag,
+                // yang bukan larik gagal saat jalan — seperti `arg_koleksi`.
+                let v = if v.ty == JrgType::Any {
+                    self.buka_terperiksa(&v, &JrgType::Slice(Box::new(JrgType::Any))).unwrap_or(v)
+                } else { v };
                 if !matches!(v.ty, JrgType::Slice(_) | JrgType::Array(_, _)) {
                     return Err(super::galat::tandai(a.span, format!(
                         "tidak bisa memakai nilai bertipe `{}` sebagai `{}`", v.ty.display_name(), ty.display_name())));
@@ -206,7 +327,7 @@ impl Codegen {
                 self.bagian_koleksi_pub(&v, &elem)
             }
         };
-        let (slot, _) = self.get_place(sasaran)?;
+        let (slot, _) = self.tempat_tugas(sasaran, &a.op)?;
         self.ensure_extern("declare void @jrg_slice_tumbuh_umum(ptr, ptr, i64, i64, i64)", "jrg_slice_tumbuh_umum");
         self.emit(format!("call void @jrg_slice_tumbuh_umum(ptr {}, ptr {}, i64 {}, i64 {}, i64 {})",
             slot, rp, rn, ukuran, self.types.alignof(&elem).max(1)));
@@ -222,7 +343,7 @@ impl Codegen {
         if lain.iter().any(|t| crate::interpreter::capture::names_mentioned(t).contains(nama.as_str())) { return None; }
         if !matches!(args.first(), Some(Expr::Ident(n, _)) if n == nama) { return None; }
         if args[1..].iter().any(|x| crate::interpreter::capture::names_mentioned(x).contains(nama.as_str())) { return None; }
-        if nama == "self" || self.tangkapan.contains(nama) || self.lookup_local(nama).is_none() { return None; }
+        if nama == "self" || self.tangkapan.contains(nama) || self.tangkap_masuk.contains(nama) || self.lookup_local(nama).is_none() { return None; }
         let milik_program = match &**func {
             Expr::Ident(f, _) => self.lookup_local(f).is_none() && self.tables.functions.contains_key(&self.k(f)),
             Expr::PathExpr { segments, .. } if segments.len() == 2 => self.unit_alias(&segments[0])
@@ -243,6 +364,55 @@ impl Codegen {
         Some(nama.clone())
     }
 
+    /// `x = K(..)` dengan `K` konstruktor (varian, `Some`/`Ok`/`Err`, literal struct atau varian ber-field) dan `x` di
+    /// dalamnya: penanda untuk konstruktor teratas. Tiap konstruktor di jalurnya memindahkan `x` (`ktor_mode`); yang
+    /// bukan konstruktor tidak memakai penandanya, jadi hasilnya tetap disalin. Dulu `d = L::Isi(i, d)` kuadrat.
+    pub(crate) fn ktor_dipindahkan(&self, a: &AssignStmt) -> Option<(String, [crate::lexer::Span; 2])> {
+        let ([t @ Expr::Ident(nama, _)], AssignOp::Eq, [v]) = (a.targets.as_slice(), &a.op, a.values.as_slice()) else { return None };
+        match v {
+            Expr::Call { func, .. } if !crate::interpreter::capture::names_mentioned(func).contains(nama.as_str()) => {}
+            Expr::Struct { spread: None, .. } => {}
+            _ => return None,
+        }
+        if nama == "self" || !self.akar_lokal_polos(t) { return None; }
+        Some((nama.clone(), Self::rentang_ktor(v)))
+    }
+
+    /// Span yang mungkin diterima konstruktor ekspresi ini: ekspresinya, dan fungsinya (`codegen_path_call` menerima
+    /// span jalur `E::V`, bukan span panggilannya).
+    fn rentang_ktor(e: &Expr) -> [crate::lexer::Span; 2] {
+        match e { Expr::Call { func, span, .. } => [*span, func.span()], lain => [lain.span(), lain.span()] }
+    }
+
+    /// Konstruktor di `span` memakai penanda pindah kalau penanda menunjuk ke sini dan TEPAT satu argumennya menyebut
+    /// namanya; selain itu penandanya dibuang (konstruktor ini menyalin seperti biasa).
+    pub(crate) fn ktor_mode(&mut self, span: crate::lexer::Span, args: &[&Expr]) -> Option<String> {
+        let (n, s) = self.ktor_pindah.take()?;
+        if !s.contains(&span) { return None; }
+        let disebut = args.iter().filter(|a| crate::interpreter::capture::names_mentioned(a).contains(n.as_str())).count();
+        (disebut == 1).then_some(n)
+    }
+
+    /// Turunkan argumen `a` konstruktor yang sedang memindahkan `n`. Hasil kedua: nilainya MILIK konstruktor ini (tidak
+    /// perlu disalin lagi, juga tidak ke kotak) — `n` sendiri, atau konstruktor di dalamnya yang memakai penandanya.
+    /// Argumen lain disalin di sini kalau `salin` (yang ke kotak disalin `simpan_slot`).
+    pub(crate) fn ktor_arg(&mut self, n: &str, a: &Expr, salin: bool,
+                           turun: impl FnOnce(&mut Self) -> Result<Val, String>) -> Result<(Val, bool), String> {
+        if matches!(a, Expr::Ident(m, _) if m == n) { return Ok((turun(self)?, true)); }
+        let teruskan = crate::interpreter::capture::names_mentioned(a).contains(n);
+        if teruskan {
+            self.ktor_pindah = Some((n.to_string(), Self::rentang_ktor(a)));
+            self.ktor_terpakai = false;
+        }
+        let v = turun(self);
+        let milik = teruskan && self.ktor_terpakai;
+        self.ktor_pindah = None;
+        self.ktor_terpakai = false;
+        let v = v?;
+        if milik { return Ok((v, true)); }
+        Ok((if salin { self.ambil_milik(a, v)? } else { v }, false))
+    }
+
     /// `a, b = e`: tuple di sisi kanan dibongkar ke sasarannya. Bentuk `x, v = x.m(..)` atas
     /// method yang selalu `return (self, ..)` berjalan di tempat `x` (varian milik): elemen
     /// pertamanya sudah ada di sana, jadi cuma sisanya yang ditugaskan.
@@ -254,7 +424,8 @@ impl Codegen {
         if let (Expr::Ident(nama, _), Expr::Method { obj, method, args, span }) = (&a.targets[0], nilai) {
             let sama = matches!(&**obj, Expr::Ident(m, _) if m == nama);
             let bersih = !args.iter().any(|x| crate::interpreter::capture::names_mentioned(x).contains(nama.as_str()));
-            if sama && bersih && !(nama == "self" && self.self_dipinjam) && !self.tangkapan.contains(nama) {
+            if sama && bersih && !(nama == "self" && self.self_dipinjam) && !self.tangkapan.contains(nama)
+                && !self.tangkap_masuk.contains(nama) {
                 if let Some((slot, ty)) = self.lookup_local(nama) {
                     if let JrgType::Struct(tipe) = &ty {
                         let d = self.tables.find_method(tipe, method).cloned();
@@ -301,7 +472,7 @@ impl Codegen {
         let pertama_milik = std::mem::take(&mut self.hasil_pindah_milik);
         for (i, nama) in sementara {
             self.lit_milik = i == 0 && pertama_milik;
-            let satu = AssignStmt {
+            let satu = AssignStmt { bentuk_f32: Default::default(),
                 targets: vec![a.targets[i].clone()], op: AssignOp::Eq,
                 values: vec![Expr::Ident(nama, nilai.span())], span: a.span,
             };
@@ -321,8 +492,12 @@ impl Codegen {
                 JrgType::Tuple(ts) => ts.get(field.parse::<usize>().ok()?).cloned(),
                 _ => None,
             },
-            Expr::Index { obj, .. } => match self.tipe_jalur(obj)? {
+            Expr::Index { obj, idx, .. } => match self.tipe_jalur(obj)? {
                 JrgType::Slice(el) | JrgType::Array(el, _) => Some(*el),
+                JrgType::Tuple(ts) => match idx.as_ref() {
+                    Expr::Literal(crate::parser::LitKind::Int(i, _), _) => ts.get(usize::try_from(*i).ok()?).cloned(),
+                    _ => None,
+                },
                 _ => None,
             },
             _ => None,
@@ -349,7 +524,8 @@ impl Codegen {
         rantai.reverse();
         // Nama yang ditangkap closure bisa DIBACA selagi method jalan (lewat closure yang
         // dipanggilnya), dan di sana ia harus masih bernilai lama.
-        if self.tangkapan.contains(nama) { return Ok(false); }
+        // Lokal yang ditangkap closure (keluar atau masuk) bisa dibaca callee di tengah jalan (AGI-20261203-05).
+        if self.tangkapan.contains(nama) || self.tangkap_masuk.contains(nama) { return Ok(false); }
         let Some((slot, ty)) = self.lookup_local(nama) else { return Ok(false) };
         let JrgType::Struct(tipe) = &ty else { return Ok(false) };
         let mut dekl = Vec::with_capacity(rantai.len());
@@ -357,11 +533,17 @@ impl Codegen {
             if args.iter().any(|x| crate::interpreter::capture::names_mentioned(x).contains(nama.as_str())) { return Ok(false); }
             let Some(d) = self.tables.find_method(tipe, metode).cloned() else { return Ok(false) };
             let FnBody::Block(b) = &*d.body else { return Ok(false) };
-            if !crate::interpreter::capture::blok_mengubah_lalu_kembali_self(b) { return Ok(false); }
-            dekl.push(d);
+            // `var t = self .. return t`: isinya dipindahkan, dan hasilnya yang jadi isi `x` (dulu disalin tiap panggilan).
+            let alias = crate::interpreter::capture::blok_alias_self_kembali(b);
+            if !alias && !crate::interpreter::capture::blok_mengubah_lalu_kembali_self(b) { return Ok(false); }
+            dekl.push((d, alias));
         }
-        for ((_, args, span), d) in rantai.iter().zip(dekl.iter()) {
-            self.call_method_impl_dgn(tipe, d, &slot, &ty, args, true, *span)?;
+        for ((_, args, span), (d, alias)) in rantai.iter().zip(dekl.iter()) {
+            let v = self.call_method_impl_dgn(tipe, d, &slot, &ty, args, true, *span)?;
+            if *alias {
+                let v = self.coerce(&v, &ty);
+                self.emit(format!("store {} {}, ptr {}", ty.llvm_ty(), v.text, slot));
+            }
         }
         Ok(true)
     }
@@ -394,3 +576,4 @@ impl Codegen {
         k
     }
 }
+

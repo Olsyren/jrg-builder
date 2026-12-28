@@ -552,6 +552,9 @@ fn fungsi_std_tetap_linear() {
         ("lru", "var c = lru::baru(50)\n for _, i in range(N) { c = lru::taruh(c, str(i % 200), i) }", "for _, i in range(N) { let x = lru::ambil(c, str(i % 100)) }"),
         ("iterator", "let a = range(N)", "let r = iterator::group_by(a, |x| x % 5)"),
         ("tabel", "var t = tabel::baru([\"a\", \"b\"])\n for _, i in range(N) { t = t.baris_baru([str(i), \"x\"]) }", "let r = t.teks()"),
+        // `var t = self` lalu menulis `t` menyalin seluruh isi tiap panggilan; menulis `self` tidak.
+        ("trie", "var h = trie::baru()", "for _, i in range(N) { h = h.pasang(str(i), i) }"),
+        ("bitset", "var b = bitset::baru(N * 32)", "for _, i in range(N) { b = b.pasang(i * 32) }"),
     ];
     for (m, siap, op) in kasus {
         let sumber = |n: usize| -> &'static str { Box::leak(format!(
@@ -598,3 +601,76 @@ pub fn main() {{ var q = Q {{ xs: [], k: 0 }}
         rasio, kecil * 1e3, besar * 1e3);
 }
 
+
+/// Fase AMAN-43 (butir antrean "pop dua pernyataan kuadrat"): `pop` atas larik yang tidak dibaca lagi
+/// sebelum ditimpa memindahkannya (`capture::pindah_sebelum_ditimpa`) — dulu 56–69x untuk 8x n.
+#[test]
+fn pop_yang_ditimpa_tetap_linear() {
+    for (nama, bentuk) in [
+        ("dua pernyataan `let r = arr::pop(a); a = r[0]`", "let r = arr::pop(a)\n a = r[0]\n s += r[1].unwrap_or(0)"),
+        ("dua pernyataan `let r = a.pop(); a = r[0]`", "let r = a.pop()\n a = r[0]\n s += r[1].unwrap_or(0)"),
+        ("bongkar `a, x = a.pop()`", "var x = Option::None\n a, x = a.pop()\n s += x.unwrap_or(0)"),
+    ] {
+        let sumber = |n: usize| format!("package main\npub fn main() {{ var a = []\n for i in 0..{n} {{ a = arr::push(a, i) }}\n var s = 0\n \
+             for i in 0..{n} {{ {bentuk} }}\n assert_eq(len(a), 0)\n wok(s) }}\n", n = n, bentuk = bentuk);
+        let kecil = tercepat(Box::leak(sumber(4000).into_boxed_str()), 3);
+        let besar = tercepat(Box::leak(sumber(32000).into_boxed_str()), 3);
+        let rasio = besar / kecil.max(1e-6);
+        assert!(rasio < 24.0, "{}: n=4000 {:.3}s, n=32000 {:.3}s (rasio {:.1}x, ambang 24x; linear ~8x, \
+            kuadratik ~64x)", nama, kecil, besar, rasio);
+    }
+}
+
+/// P3-muat: `xs = v.store(xs, i)` memindah larik ke method, dan `T::load(xs, i)` membaca tanpa menyeberangkan larik
+/// lewat jembatan nilai — dua-duanya linear di interpreter. Sebelum jalur asli: 8x n = 54x waktu (1,6 → 88 s).
+#[test]
+fn muat_simpan_vektor_tetap_linear() {
+    let jrgc = std::path::PathBuf::from(env!("CARGO_BIN_EXE_jrgc"));
+    let dir = bersama::dir_unik("jrg-muat-simd");
+    std::fs::create_dir_all(&dir).expect("bikin dir");
+    let file = dir.join("uji.jrg");
+    let tercepat_simd = |src: &str| -> f64 {
+        std::fs::write(&file, src).expect("tulis");
+        let mut best = f64::MAX;
+        for _ in 0..2 {
+            let t = Instant::now();
+            let out = std::process::Command::new(&jrgc).arg(&file).env("JRG_SIMD", "1").output().expect("jrgc");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        best
+    };
+    for (nama, badan) in [
+        ("xs = v.store(xs, i)", "xs = v.store(xs, i)"),
+        ("s = s + f64x4::load(xs, i)", "s = s + f64x4::load(xs, i)"),
+    ] {
+        let prog = |n: usize| format!(
+            "package main\npub fn main() {{\n  var xs = arr::fill(0.5, {n})\n  let v = f64x4(1, 2, 3, 4)\n  \
+             var s = f64x4(0, 0, 0, 0)\n  var i = 0\n  while i + 4 <= len(xs) {{ {badan}\n i = i + 4 }}\n  \
+             assert_eq(len(xs), {n})\n}}\n");
+        let kecil = tercepat_simd(&prog(4000));
+        let besar = tercepat_simd(&prog(32000));
+        let rasio = besar / kecil.max(1e-6);
+        assert!(rasio < 24.0, "interpreter: `{}` kuadratik? n=4000 {:.3}s, n=32000 {:.3}s (rasio {:.1}x, ambang 24x)",
+            nama, kecil, besar, rasio);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `sort_by` dan operasi himpunan atas bilangan/teks: n log n dan linear, dulu kuadratik (#1555, #1556).
+#[test]
+fn urut_dan_himpunan_tidak_kuadratik() {
+    for (nama, bentuk) in [
+        ("arr::sort_by", "s += len(arr::sort_by(a, |x, y| x - y))"),
+        ("arr::sort_by_key", "s += len(arr::sort_by_key(a, |x| x))"),
+        ("arr::unique", "s += len(arr::unique(a))"),
+        ("arr::union/intersect/difference", "s += len(arr::union(a, a)) + len(arr::intersect(a, a)) + len(arr::difference(a, a))"),
+    ] {
+        let sumber = |n: usize| format!("package main\npub fn main() {{ var a = []\n for i in 0..{n} {{ a = arr::push(a, (i * 7919) % 1000003) }}\n \
+             var s = 0\n {bentuk}\n assert(s > 0) }}\n", n = n, bentuk = bentuk);
+        let kecil = tercepat(Box::leak(sumber(4000).into_boxed_str()), 3);
+        let besar = tercepat(Box::leak(sumber(32000).into_boxed_str()), 3);
+        let rasio = besar / kecil.max(1e-6);
+        assert!(rasio < 24.0, "{}: n=4000 {:.3}s, n=32000 {:.3}s (rasio {:.1}x, ambang 24x)", nama, kecil, besar, rasio);
+    }
+}

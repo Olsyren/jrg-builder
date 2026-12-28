@@ -1,7 +1,7 @@
 // src/llvm/codegen_hof.rs — llvm/codegen_hof.rs — method tingkat-tinggi atas array dan slice.
 
 use crate::lexer::Span;
-use crate::parser::Expr;
+use crate::parser::{Expr, LitKind, UnaryOp};
 
 use super::codegen::{Codegen, Val};
 use super::types::JrgType;
@@ -43,7 +43,12 @@ impl Codegen {
         // `reduce(f, awal)` dan `fold(awal, f)`: letak nilai awal dan fungsinya bertukar.
         let (i_fungsi, i_awal) = if method == "fold" { (1, 0) } else { (0, 1) };
         let awal = if matches!(method, "reduce" | "fold") {
-            Some(self.codegen_expr(&args[i_awal], None)?)
+            let a = self.codegen_expr(&args[i_awal], None)?;
+            // Awal literal bulat atas elemen bulat lain (`reduce(xs, f, 0)` dengan `xs: []i128`): akumulator di tipe yang
+            // memuat keduanya — dulu `int`, jadi jumlah di atas 64 bit ditolak walau acuan menjawabnya.
+            let literal = matches!(&args[i_awal], Expr::Literal(LitKind::Int(..), _))
+                || matches!(&args[i_awal], Expr::Unary { op: UnaryOp::Neg, expr, .. } if matches!(&**expr, Expr::Literal(LitKind::Int(..), _)));
+            Some(match Self::int_bersama(&a.ty, elem) { Some(t) if literal => self.coerce_longgar(&a, &t), _ => a })
         } else {
             None
         };
@@ -99,7 +104,7 @@ impl Codegen {
                         let usai = cg.fresh_label("hof.usai.");
                         cg.terminate(format!("br i1 {}, label %{}, label %{}", b, ya, usai));
                         cg.start_block(ya);
-                        let c = cg.load_place(&cacah_k, &JrgType::I64);
+                        let c = cg.load_place(&cacah_k, &JrgType::lebar_mesin());
                         let p = cg.fresh("hofp.");
                         cg.emit(format!("{} = getelementptr {}, ptr {}, i64 {}",
                             p, he.llvm_ty(), buf_k, c.text));
@@ -114,7 +119,7 @@ impl Codegen {
                         (false, v)
                     };
                     if simpan {
-                        let c = cg.load_place(&cacah_k, &JrgType::I64);
+                        let c = cg.load_place(&cacah_k, &JrgType::lebar_mesin());
                         let p = cg.fresh("hofp.");
                         cg.emit(format!("{} = getelementptr {}, ptr {}, i64 {}",
                             p, he.llvm_ty(), buf_k, c.text));
@@ -127,7 +132,7 @@ impl Codegen {
                     }
                     Ok(())
                 })?;
-                let c = self.load_place(&cacah, &JrgType::I64);
+                let c = self.load_place(&cacah, &JrgType::lebar_mesin());
                 Ok(self.rakit_slice(&buf, &c.text, &hasil_elem))
             }
             "reduce" | "fold" => {
@@ -159,10 +164,16 @@ impl Codegen {
                 self.emit(format!("store i8 {}, ptr {}", if semua { 1 } else { 0 }, slot));
                 let f = f.clone();
                 self.loop_hof(&data, &n, elem, move |cg, v| {
+                    // Berhenti memanggil predikat begitu jawabannya pasti, seperti `find` dan acuan (AGI-20261120-01):
+                    // `[1, 0].any(|x| 10 / x > 0)` dulu tetap memanggilnya atas 0.
+                    let (kini, pasti) = (cg.load_place(&slot_k, &JrgType::Bool), cg.fresh("hofp."));
+                    cg.emit(format!("{} = icmp eq i8 {}, {}", pasti, kini.text, if semua { 0 } else { 1 }));
+                    let (cek, usai) = (cg.fresh_label("hof.cek."), cg.fresh_label("hof.usai."));
+                    cg.terminate(format!("br i1 {}, label %{}, label %{}", pasti, usai, cek));
+                    cg.start_block(cek);
                     let r = cg.panggil_hof(&f, &[v])?;
                     let b = cg.to_i1(&r);
                     let ubah = cg.fresh_label("hof.ubah.");
-                    let usai = cg.fresh_label("hof.usai.");
                     if semua {
                         cg.terminate(format!("br i1 {}, label %{}, label %{}", b, usai, ubah));
                     } else {
@@ -228,7 +239,7 @@ impl Codegen {
     /// Turunkan argumen fungsi sebuah HOF, dengan tipe parameternya sudah
     /// diketahui tapi tipe hasilnya belum.
     /// `Err` di dalam berarti kalimat acuan yang diucapkan saat fungsinya dipanggil.
-    fn turunkan_fungsi_arg(&mut self, e: &Expr, ptys: &[JrgType], span: Span)
+    pub(crate) fn turunkan_fungsi_arg(&mut self, e: &Expr, ptys: &[JrgType], span: Span)
         -> Result<Result<Val, String>, String>
     {
         // `is_move` DIBACA, bukan dibuang lewat `..`.
@@ -282,12 +293,14 @@ impl Codegen {
                 Ok(Err(Self::pesan_aritas_hof(&n, &nama, ptys.len())))
             }
             JrgType::Fn(..) => Ok(Ok(v)),
+            // Nilai yang jenisnya baru diketahui saat jalan (parameter tanpa anotasi): celah backend, bukan "bukan fungsi".
+            JrgType::Any => Ok(Ok(self.buka_fungsi_bertag(&v, ptys.len()))),
             lain => Ok(Err(crate::interpreter::pesan_bukan_fungsi(&lain.nama_typeof()))),
         }
     }
 
     /// Kalimat acuan untuk fungsi yang dipanggil dengan `diberi` argumen.
-    fn pesan_aritas_hof(fnama: &str, param: &[String], diberi: usize) -> String {
+    pub(crate) fn pesan_aritas_hof(fnama: &str, param: &[String], diberi: usize) -> String {
         if param.len() > diberi {
             crate::interpreter::pesan_parameter_wajib(fnama, &param[diberi], diberi + 1)
         } else {
@@ -324,7 +337,7 @@ impl Codegen {
         self.terminate(format!("br label %{}", cond));
 
         self.start_block(cond.clone());
-        let i = self.load_place(&idx, &JrgType::I64);
+        let i = self.load_place(&idx, &JrgType::lebar_mesin());
         let lanjut = self.fresh("hlc.");
         self.emit(format!("{} = icmp slt i64 {}, {}", lanjut, i.text, len));
         self.terminate(format!("br i1 {}, label %{}, label %{}", lanjut, body, end));
@@ -337,7 +350,7 @@ impl Codegen {
         // Indeksnya dibaca ULANG dari slotnya, bukan dipakai `i` di atas:
         // badan HOF membuat blok sendiri (cabang `filter`, keluar awal
         // `find`), jadi register `i` tidak lagi mendominasi tempat ini.
-        let i2 = self.load_place(&idx, &JrgType::I64);
+        let i2 = self.load_place(&idx, &JrgType::lebar_mesin());
         let inext = self.fresh("hln.");
         self.emit(format!("{} = add i64 {}, 1", inext, i2.text));
         self.emit(format!("store i64 {}, ptr {}", inext, idx));
@@ -347,3 +360,52 @@ impl Codegen {
         Ok(())
     }
 }
+
+impl Codegen {
+    /// Nilai bertag yang dipanggil dengan `n` argumen (C2): fungsi di dalamnya bertipe `fn(any × n) -> any` — bentuk
+    /// fungsi bernama dan closure yang diserahkan ke parameter tanpa anotasi. Yang bukan fungsi gagal dengan
+    /// kalimat acuan; fungsi bertanda tangan lain gagal keras dengan alasan backend.
+    pub(crate) fn buka_fungsi_bertag(&mut self, v: &Val, n: usize) -> Val {
+        let ft = JrgType::Fn(vec![JrgType::Any; n], Box::new(JrgType::Any));
+        let kata = self.kata_buram(&ft);
+        self.pakai_buram = true;
+        let slot = self.alloca_typed("fnbt.", &JrgType::Any);
+        self.emit(format!("store %JrgAny {}, ptr {}", v.text, slot));
+        let w = self.fresh("fnbt.");
+        self.emit(format!("{} = load i32, ptr {}", w, slot));
+        let beda = self.fresh("fnbt.");
+        self.emit(format!("{} = icmp ne i32 {}, {}", beda, w, kata));
+        let kotak = v.clone();
+        self.gagal_bila(&beda, |cg| {
+            let Ok(nama) = cg.typeof_any(&kotak) else { return cg.panik(PESAN_FUNGSI_BERTAG) };
+            cg.ensure_extern("declare i32 @jrg_str_eq(ptr, i64, ptr, i64)", "jrg_str_eq");
+            let (np, nl) = (cg.fresh("fnbt."), cg.fresh("fnbt."));
+            cg.emit(format!("{} = extractvalue %JrgStr {}, 0", np, nama.text));
+            cg.emit(format!("{} = extractvalue %JrgStr {}, 1", nl, nama.text));
+            let mut fungsi = "false".to_string();
+            for t in ["function", "closure", "native_fn"] {
+                let k = cg.intern_string(t);
+                let (kp, kl, r, c, o) = (cg.fresh("fnbt."), cg.fresh("fnbt."), cg.fresh("fnbt."), cg.fresh("fnbt."), cg.fresh("fnbt."));
+                cg.emit(format!("{} = extractvalue %JrgStr {}, 0", kp, k.text));
+                cg.emit(format!("{} = extractvalue %JrgStr {}, 1", kl, k.text));
+                cg.emit(format!("{} = call i32 @jrg_str_eq(ptr {}, i64 {}, ptr {}, i64 {})", r, np, nl, kp, kl));
+                cg.emit(format!("{} = icmp ne i32 {}, 0", c, r));
+                cg.emit(format!("{} = or i1 {}, {}", o, fungsi, c));
+                fungsi = o;
+            }
+            cg.gagal_bila(&fungsi, |cg| cg.panik(PESAN_FUNGSI_BERTAG));
+            let pola = crate::interpreter::pesan_bukan_fungsi(super::codegen_konversi::PENANDA);
+            cg.panik_sisip(&pola, &super::codegen_konversi::Cetak::Teks(nama));
+        });
+        let mp = self.fresh("fnbt.");
+        self.emit(format!("{} = getelementptr %JrgAny, ptr {}, i32 0, i32 1", mp, slot));
+        let p = self.fresh("fnbt.");
+        self.emit(format!("{} = load ptr, ptr {}", p, mp));
+        self.load_place(&p, &ft)
+    }
+}
+
+/// Callback yang tersimpan sebagai nilai bertag: tipe parameternya tidak diketahui saat kompilasi.
+pub(crate) const PESAN_FUNGSI_BERTAG: &str = "fungsi yang diserahkan lewat nilai tanpa tipe tetap (mis. parameter tanpa \
+    anotasi yang diisi fungsi atau bawaan) belum bisa dipanggil di backend LLVM: tipe parameternya baru diketahui saat \
+    jalan; beri parameternya anotasi `fn(..) -> ..`. Interpreter dan `--vm` mendukungnya";

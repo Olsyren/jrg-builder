@@ -139,6 +139,10 @@ pub type Field = Bersama<HashMap<String, Value>>;
 pub enum Value {
     Int(i128),
     Float(f64),
+    /// Pecahan 32 bit (`f32` tertulis, rencana pecahan P2, hanya di bawah `JRG_F32=1`).
+    F32(f32),
+    /// Pecahan 128 bit (`f128` tertulis, P4.4–P4.5): pola bit, tiap operasi lewat `crate::f128`.
+    F128(u128),
     Bool(bool),
     Rune(char),
     Str(std::sync::Arc<String>),
@@ -185,6 +189,9 @@ pub enum Value {
     JsObj(crate::ffi::javascript::JsRef),
     /// Handle ke sebuah nilai yang tinggal di worker PHP.
     PhpObj(crate::ffi::php::PhpRef),
+    /// Vektor SIMD (P3, `JRG_SIMD=1`): `Arc<Lajur>` yang SAMA dengan `VmValue::Vektor` — nilai, tanpa alias (tulis lajur
+    /// lewat `Arc::make_mut`), jembatan O(1). Varian terakhir: operasinya di lengan cadangan.
+    Vektor(std::sync::Arc<crate::simd::Lajur>),
 }
 
 /// Channel acuan: `Antrean` dengan muatan `Value` — **definisi yang sama**
@@ -217,7 +224,7 @@ pub(crate) fn channel_try_send(chan: &ChannelHandle, val: Value) -> Result<(), b
 /// Terima yang memblokir. Gagal hanya kalau channelnya ditutup DAN kosong:
 /// isi yang sudah terkirim tetap dikuras lebih dulu.
 pub fn channel_recv(chan: &ChannelHandle) -> Result<Value, String> {
-    chan.terima().ok_or_else(|| crate::antrean::PESAN_TERIMA_TERTUTUP.to_string())
+    chan.terima_cek()?.ok_or_else(|| crate::antrean::PESAN_TERIMA_TERTUTUP.to_string())
 }
 
 /// Ambil kalau sudah ada, tanpa memblokir.
@@ -255,6 +262,9 @@ impl Value {
         match self {
             Value::Int(_)                 => "int".to_string(),
             Value::Float(_)               => "float".to_string(),
+            Value::F32(_)                 => "f32".to_string(),
+            Value::F128(_)                => "f128".to_string(),
+            Value::Vektor(v)              => v.jenis.nama().to_string(),
             Value::Bool(_)                => "bool".to_string(),
             Value::Rune(_)                => "rune".to_string(),
             Value::Str(_)                 => "string".to_string(),
@@ -301,6 +311,9 @@ impl fmt::Display for Value {
                 if n.fract() == 0.0 && n.is_finite() { write!(f, "{:.1}", n) }
                 else { write!(f, "{}", n) }
             }
+            Value::F32(n)    => f.write_str(&crate::json_inti::tampil_f32(*n)),
+            Value::F128(n)   => f.write_str(&crate::f128::tampil(*n)),
+            Value::Vektor(v) => write!(f, "{}", v),
             Value::Bool(b)   => write!(f, "{}", b),
             Value::Nd(a)     => write!(f, "{}", a),
             Value::Rune(c)   => write!(f, "{}", c),
@@ -367,7 +380,7 @@ impl fmt::Display for Value {
 // Result<T, E> / Option<T> construction helpers
 
 /// `str * n` — aturan pengulangan string, satu definisi untuk semua backend.
-pub const MAKS_ELEMEN: i128 = 16 * 1024 * 1024;
+pub const MAKS_ELEMEN: i128 = crate::canvas::inti::MAKS_ELEMEN;
 
 /// Periksa sebuah permintaan alokasi SEBELUM alokasinya terjadi.
 pub fn cek_batas_elemen(nama: &str, n: i128) -> Result<(), String> {
@@ -513,6 +526,21 @@ pub fn ulang_string(s: &str, n: i128) -> Result<String, String> {
         ));
     }
     Ok(s.repeat(n as usize))
+}
+
+/// Batas hasil teks yang dibangun dari masukan kecil (pengulangan, penggantian, penggabungan): 256 MiB.
+pub const MAKS_TEKS_HASIL: i128 = 256 * 1024 * 1024;
+
+/// Kalimat penggantian yang hasilnya melewati batas — salinan persisnya di runtime LLVM.
+pub fn pesan_ganti_kegedean(nama: &str, n: i128, pengganti: usize, total: i128) -> String {
+    format!("{}: hasil penggantian kegedean: {} kemunculan x {} karakter pengganti = sekitar {} byte \
+             (batasnya 256 MiB). Cek lagi pengganti atau polanya", nama, n, pengganti, total)
+}
+
+/// Kalimat penggabungan yang hasilnya melewati batas — salinan persisnya di runtime LLVM.
+pub fn pesan_gabung_kegedean(nama: &str, n: i128, pemisah: usize, total: i128) -> String {
+    format!("{}: hasil penggabungan kegedean: {} elemen dengan pemisah {} karakter = sekitar {} byte \
+             (batasnya 256 MiB). Cek lagi pemisah atau jumlah elemennya", nama, n, pemisah, total)
 }
 
 /// Apakah sebuah float dianggap benar dalam konteks kondisi?
@@ -764,9 +792,7 @@ pub fn pesan_len_tak_bisa(tipe: &str) -> String {
 
 /// Bentuk path atas method ber-`self` (`P::tambah(p, 4)`) dipanggil dengan
 /// penerima bertipe lain.
-pub fn pesan_arg_harus_array(fname: &str, ke: usize, dapat: &str) -> String {
-    format!("{}: argumen ke-{} harus array, dapat `{}`", fname, ke, dapat)
-}
+pub use crate::kalimat_inti::pesan_arg_harus_array;
 
 /// Satu kalimat untuk "argumen ini harus teks", dipakai argumen PERTAMA
 /// seluruh `str::` dan argumen POLA-nya, di dua mesin. `peran` menyebut
@@ -795,6 +821,19 @@ pub fn pesan_kapasitas_chan(negatif: Option<i128>, tipe: &str) -> String {
     match negatif {
         Some(n) => format!("Chan::new: kapasitas tidak boleh negatif, dapat {}", n),
         None => format!("Chan::new: kapasitas harus int >= 0, dapat `{}`", tipe),
+    }
+}
+
+/// Kapasitas channel dari bulat `n` atau nilai bertipe `tipe` — satu aturan, dua mesin. `batas`: `Chan::new`
+/// memakai batas elemen; `make_chan` tidak, antreannya tumbuh bertahap (kapasitas raksasa sah, menjenuh).
+pub fn kapasitas_chan(n: Option<i128>, tipe: &str, batas: bool) -> Result<usize, String> {
+    match n {
+        Some(n) if n >= 0 => {
+            if batas { cek_batas_elemen("Chan::new", n)?; }
+            Ok(usize::try_from(n).unwrap_or(usize::MAX))
+        }
+        Some(n) => Err(pesan_kapasitas_chan(Some(n), "int")),
+        None => Err(pesan_kapasitas_chan(None, tipe)),
     }
 }
 
@@ -991,6 +1030,21 @@ pub fn pesan_modul_tak_diimpor(path: &str, modul: &str) -> String {
     format!("`{}` tidak ditemukan — modul `{}` memang dimuat, tapi oleh berkas lain: tiap berkas \
              cuma melihat modul yang di-`import`-nya sendiri. Tambahkan `import`-nya di berkas ini",
             path, modul)
+}
+
+/// Penanda isi `var x: T` tanpa nilai awal untuk `T` yang tidak punya nilai nol (struct, enum, `Option`, ..).
+/// Nama tipenya diawali karakter kendali, jadi program tidak bisa menulisnya; MEMBACA-nya gagal.
+pub const TIPE_BELUM_DIISI: &str = "\u{1}belum-diisi";
+
+pub fn nilai_belum_diisi(tipe: &str) -> Value {
+    Value::Enum { type_name: TIPE_BELUM_DIISI.to_string(), variant: tipe.to_string(), payload: None }
+}
+
+/// `var x: T` dibaca sebelum ditulis — satu kalimat untuk tiga mesin.
+pub fn pesan_dibaca_sebelum_diisi(nama: &str, tipe: &str) -> String {
+    format!("`{}` dibaca sebelum diisi — `var {}: {}` ditulis tanpa nilai awal, dan `{}` tidak punya nilai nol \
+             yang jelas; isi dulu (`{} = ..`) sebelum dipakai, atau beri nilai awal di deklarasinya",
+            nama, nama, tipe, tipe, nama)
 }
 
 /// Nama tingkat atas yang dibaca sebelum barisnya sempat dijalankan. Dulu dijawab "belum
@@ -1208,6 +1262,16 @@ pub fn pesan_bongkar_bukan_tuple(sasaran: usize, tipe: &str) -> String {
              mengembalikan tuple", sasaran, sasaran, tipe)
 }
 
+/// `?` atas nilai yang bukan `Option`/`Result` — menyebut TIPE, bukan isi; satu kalimat untuk tiga mesin.
+pub fn pesan_sebar_bukan_hasil(tipe: &str) -> String {
+    format!("operator `?` hanya berlaku untuk Result/Option, dapat `{}`", tipe)
+}
+
+/// `?` atas `asal` ("Option"/"Result") di fungsi yang BERANOTASI keluarga lain — tiga mesin, satu kalimat.
+pub fn pesan_sebar_keluarga(asal: &str) -> String {
+    format!("`?` pada {} butuh fungsi ini mengembalikan `{}<..>` juga", asal, asal)
+}
+
 /// `a, b = e` dengan tuple yang isinya tidak sebanyak sasarannya.
 pub fn pesan_bongkar_jumlah(sasaran: usize, isi: usize) -> String {
     format!("`=` dengan {} sasaran, tapi tuple di sisi kanan berisi {} nilai — jumlahnya harus sama", sasaran, isi)
@@ -1377,6 +1441,25 @@ pub fn pesan_hof_method_argumen(method: &str, diberi: usize) -> String {
     format!("method `{}` butuh {} argumen {}, dapat {}", method, n, bentuk, diberi)
 }
 
+/// Bulat lawan pecahan TEPAT, tanpa `as f64` yang membulatkan di atas 2^53 (AGI-20261202-03): `None` cuma untuk NaN.
+pub fn banding_bulat_pecahan(i: i128, f: f64) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    if f.is_nan() { return None; }
+    const BATAS: f64 = 170141183460469231731687303715884105728.0; // 2^127
+    if f >= BATAS { return Some(Ordering::Less); }
+    if f < -BATAS { return Some(Ordering::Greater); }
+    let t = f.trunc();
+    let ti = t as i128;
+    if i != ti { return Some(i.cmp(&ti)); }
+    // Bagian bulatnya sama: pecahan sisanya yang memutuskan.
+    Some(0.0f64.partial_cmp(&(f - t)).unwrap_or(Ordering::Equal))
+}
+
+/// `spawn |x| { .. }` dengan `x` yang belum ada: satu kalimat untuk interpreter dan LLVM (AGI-20261202-01).
+pub fn pesan_spawn_tangkap_tak_ada(nama: &str) -> String {
+    format!("`spawn |{}|`: `{}` belum ada di sini — daftar di antara `|..|` menyebut nilai yang DITANGKAP", nama, nama)
+}
+
 /// Memanggil nilai yang bukan fungsi. Menyebut TIPE, bukan isi: pesannya tidak boleh
 /// tumbuh bersama datanya, dan tidak menyebut `(...)` yang tidak selalu ditulis.
 pub fn pesan_bukan_fungsi(tipe: &str) -> String {
@@ -1438,9 +1521,7 @@ pub fn pesan_pembanding_bukan_angka(tipe: &str) -> String {
 
 /// Pesan untuk urutan yang memuat NaN: ia tidak punya urutan terhadap apa pun,
 /// jadi "median"/"persentil" dari data begitu tidak berarti apa-apa.
-pub fn pesan_nan_tak_terurut(nama: &str) -> String {
-    format!("{}: array mengandung NaN, urutannya tidak terdefinisi", nama)
-}
+pub use crate::kalimat_inti::pesan_nan_tak_terurut;
 
 pub fn pesan_koleksi_kosong(nama: &str, apa: &str) -> String {
     format!("{}: array kosong tidak punya {}", nama, apa)
@@ -1521,6 +1602,11 @@ pub fn pesan_nama_tak_dikenal(nama: &str, saran: Option<&str>) -> String {
     if let Some(padanan) = padanan_bahasa_lain(nama) {
         return format!("`{}` bukan nama di JRG — {}", nama, padanan);
     }
+    // Penanda SIMD (`m32x4` dkk.) tipe sah tanpa konstruktor: ia lahir dari bandingan lajur.
+    if crate::simd::simd_sungguhan()
+        && crate::simd::Jenis::dari_nama(nama).is_some_and(|j| j.isi == crate::simd::Isi::Penanda) {
+        return format!("penanda `{}` tidak punya konstruktor — ia lahir dari bandingan lajur (`a.lanes_lt(b)`, `lanes_eq`, …)", nama);
+    }
     match saran {
         Some(s) => format!(
             "variabel `{}` belum dikenal — maksudnya `{}`? kalau bukan, cek lagi \
@@ -1542,6 +1628,12 @@ pub fn pesan_path_tak_dikenal_plus(
     path: &str, saran: Option<&str>, di_tempat_lain: &[String],
     ekor_ada_telanjang: bool,
 ) -> String {
+    // `asli::` ada, tapi cuma di kernel `--bebas`: satu kalimat untuk ketiga mesin.
+    if let Some(n) = path.strip_prefix("asli::") {
+        if crate::llvm::codegen_asli::NAMA_ASLI.iter().any(|(m, _)| *m == n) {
+            return crate::llvm::codegen_asli::pesan_bukan_bebas(n);
+        }
+    }
     // Ejaan yang mirip DIDAHULUKAN kalau ada: `jawa::free` salah di bagian
     // NAMESPACE-nya, dan `jawir::free` menjawab persis itu.
     if let Some((ns, ekor)) = path.rsplit_once("::") {
@@ -1691,6 +1783,9 @@ pub struct JrgFunction {
     /// Tipe yang "di dalamnya" badan ini berjalan, untuk aturan field privat — LEKSIKAL,
     /// sama dengan `Chunk::tipe_self` di VM. `None` untuk fungsi biasa.
     pub ruang: Option<std::sync::Arc<String>>,
+    /// Anotasi parameter dan kembalian yang memuat `f32` (titik N3/N4, rencana pecahan) — `None` untuk hampir semua
+    /// fungsi: diisi cuma di bawah `JRG_F32=1` kalau ada anotasi `f32`, jadi pemanggilan lain cuma memeriksa `None`.
+    pub bentuk_f32: Option<std::sync::Arc<(Vec<Option<crate::parser::TypeExpr>>, Option<crate::parser::TypeExpr>)>>,
 }
 
 

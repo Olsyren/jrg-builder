@@ -16,6 +16,7 @@ mod python;
 mod cli;
 mod jalankan;
 mod rangka;
+mod rangka_en;
 mod perintah;
 mod android;
 mod bahasa;
@@ -32,7 +33,7 @@ use rangka::cmd_new;
 
 /// Badan `jrgm`, juga dipakai `jrgc --jrgm ...` (APK dan Ubuntu di HP cuma membawa `jrgc`).
 pub fn utama(argumen: Vec<String>) {
-    let cli = Cli::parse_from(singkatan_bahasa(argumen));
+    let cli: Cli = crate::terjemah::urai_cli(singkatan_bahasa(argumen));
 
     // Nada disetel sekali, sebelum apa pun sempat melapor — sama persis
     // dengan urutan di `jrgc`.
@@ -40,9 +41,9 @@ pub fn utama(argumen: Vec<String>) {
         match crate::diag::Nada::dari_nama(n) {
             Some(nd) => crate::diag::set_nada(nd),
             None => {
-                eprintln!(
+                crate::ecetak_t!(
                     "error: nada `{}` tidak ada. yang tersedia: {}",
-                    n, crate::diag::Nada::SEMUA.join(", ")
+                    n, crate::diag::Nada::daftar()
                 );
                 process::exit(2);
             }
@@ -54,14 +55,14 @@ pub fn utama(argumen: Vec<String>) {
     }
 
     let result = match cli.command {
-        JrgmCommand::New    { name, kind, android, bahasa: Some(b) }
+        JrgmCommand::New    { name, kind, android, bebas, bahasa: Some(b) }
             if !b.trim().eq_ignore_ascii_case("jrg")
-            => if android || kind != "bin" {
+            => if android || bebas || kind != "bin" {
                 Err("`--bahasa` tidak bisa digabung dengan `--kind`/`--android`: rangka bahasa lain cuma program biasa".into())
             } else { bahasa::resep(&b).and_then(|r| bahasa::rangka(&name, r)) },
 
-        JrgmCommand::New    { name, kind, android, .. }
-            => cmd_new(&name, if android { "android" } else { &kind }),
+        JrgmCommand::New    { name, kind, android, bebas, .. }
+            => cmd_new(&name, if android { "android" } else if bebas { "bebas" } else { &kind }),
 
         JrgmCommand::Apk    { abi, output, rilis, aab, verbose }
             => android::cmd_apk(abi.as_deref(), output.as_deref(), rilis, aab, verbose),
@@ -75,17 +76,22 @@ pub fn utama(argumen: Vec<String>) {
         JrgmCommand::Run    { verbose, android: true, .. }
             => android::cmd_run_android(verbose),
 
-        JrgmCommand::Build  { profile, target, verbose, skip_python_deps }
+        JrgmCommand::Build  { verbose, skip_python_deps, llvm, release, .. } if llvm || release
+            => perintah::cmd_llvm(&[], false, verbose, skip_python_deps, release),
+        JrgmCommand::Build  { profile, target, verbose, skip_python_deps, .. }
             => cmd_build(&profile, target.as_deref(), verbose, skip_python_deps),
 
-        JrgmCommand::Run    { build_profile, args, verbose, prof, use_vm, emit_bc, watch, clear, skip_python_deps, .. }
-            => cmd_run(&build_profile, &args, verbose, prof, use_vm, emit_bc, watch, clear, skip_python_deps),
+        JrgmCommand::Run    { bebas: true, .. } => perintah::cmd_run_bebas(),
+        JrgmCommand::Run    { llvm, release, args, verbose, skip_python_deps, .. } if llvm || release
+            => perintah::cmd_llvm(&args, true, verbose, skip_python_deps, release),
+        JrgmCommand::Run    { build_profile, args, verbose, prof, use_vm, use_jit, emit_bc, watch, clear, skip_python_deps, .. }
+            => cmd_run(&build_profile, &args, verbose, prof, use_vm, use_jit, emit_bc, watch, clear, skip_python_deps),
 
-        JrgmCommand::Exec   { file, args, verbose, prof, use_vm, emit_bc, watch, clear }
-            => cmd_exec(&file, &args, verbose, prof, use_vm, emit_bc, watch, clear),
+        JrgmCommand::Exec   { file, args, verbose, prof, use_vm, use_jit, emit_bc, watch, clear }
+            => cmd_exec(&file, &args, verbose, prof, use_vm, use_jit, emit_bc, watch, clear),
 
-        JrgmCommand::Test   { filter, use_vm, timeout }
-            => cmd_test(filter.as_deref(), use_vm, if timeout == 0 { u64::MAX } else { timeout }),
+        JrgmCommand::Test   { filter, use_vm, use_jit, llvm, timeout }
+            => cmd_test(filter.as_deref(), use_vm, use_jit, llvm, if timeout == 0 { u64::MAX } else { timeout }),
 
         JrgmCommand::Check
             => cmd_check(),
@@ -108,16 +114,43 @@ pub fn utama(argumen: Vec<String>) {
 
         JrgmCommand::Publish { dry_run }
             => git::cmd_publish(dry_run),
+
+        JrgmCommand::Language { kode } => cmd_language(kode.as_deref()),
     };
 
     if let Err(e) = result {
         // String KOSONG berarti diagnostiknya sudah dicetak lengkap di tempat
         // kejadian (dengan sapaan, cuplikan sumber, dan caret).
         if !e.is_empty() {
-            eprintln!("error: {}", e);
+            crate::ecetak_t!("error: {}", e);
         }
         process::exit(1);
     }
+}
+
+/// `jrgm language [en|id]`: simpan bahasa pesan, atau tampilkan yang berlaku dan asalnya.
+fn cmd_language(kode: Option<&str>) -> Result<(), String> {
+    use crate::terjemah::{self, Bahasa};
+    let Some(kode) = kode else {
+        let b = terjemah::aktif();
+        let asal = if std::env::var("JRG_BAHASA").ok().and_then(|v| Bahasa::dari_nama(&v)).is_some() {
+            "JRG_BAHASA".to_string()
+        } else if let Some(p) = terjemah::berkas_setelan().filter(|p| p.exists()) {
+            p.display().to_string()
+        } else {
+            terjemah::pilih("bawaan", "default").to_string()
+        };
+        crate::cetak_t!("{} ({})", b.kode(), asal);
+        return Ok(());
+    };
+    let b = Bahasa::dari_nama(kode).ok_or_else(|| format!("bahasa `{}` tidak ada. yang tersedia: en, id", kode))?;
+    let p = terjemah::simpan_setelan(b)?;
+    terjemah::set(b);
+    println!("{}", terjemah::t(&format!("bahasa pesan JRG sekarang `{}` (disimpan di {})", b.kode(), p.display())));
+    if std::env::var("JRG_BAHASA").ok().and_then(|v| Bahasa::dari_nama(&v)).is_some_and(|v| v != b) {
+        eprintln!("{}", terjemah::t("catatan: JRG_BAHASA di lingkungan ini masih menang atas setelan ini"));
+    }
+    Ok(())
 }
 
 /// `jrgm new app --c` = `jrgm new app --bahasa c` (juga `--python`, `--js`, `--cpp`, ...).
@@ -135,12 +168,40 @@ fn singkatan_bahasa(mut a: Vec<String>) -> Vec<String> {
     a
 }
 
+/// Menulis `jrgm.toml`/`jrgm.lock` utuh atau tidak sama sekali: berkas sementara di folder yang
+/// sama, `fsync`, lalu `rename` — proses yang mati di tengah tidak meninggalkan manifes terpotong.
+pub(crate) fn tulis_utuh(p: &std::path::Path, isi: impl AsRef<[u8]>) -> std::io::Result<()> {
+    use std::io::Write;
+    let nama = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let sementara = p.with_file_name(format!(".{}.jrgm-{}", nama, std::process::id()));
+    let hasil = std::fs::File::create(&sementara)
+        .and_then(|mut f| { f.write_all(isi.as_ref())?; f.sync_all() })
+        .and_then(|_| std::fs::rename(&sementara, p));
+    if hasil.is_err() { let _ = std::fs::remove_file(&sementara); }
+    hasil
+}
+
 // ─── Tes unit ──────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tes {
     use super::*;
-    use python::{paket_pip, nama_modul, modul_belum_ada};
+    use python::{paket_pip, nama_modul, modul_belum_ada, modul_belum_ada_di};
+
+    /// Memeriksa `py::import("jahat.sub")` dari folder proyek tidak menjalankan `jahat/__init__.py` milik proyek.
+    #[test]
+    fn memeriksa_modul_tidak_menjalankan_paket_proyek() {
+        let d = crate::host::dir_sementara("jrgm-uji-py").unwrap();
+        std::fs::create_dir_all(d.join("jahat")).unwrap();
+        let tanda = d.join("dijalankan");
+        std::fs::write(d.join("jahat/__init__.py"), format!("open({:?}, 'w').write('x')\n", tanda.display().to_string())).unwrap();
+        std::fs::write(d.join("jahat/sub.py"), "").unwrap();
+        let Ok(hasil) = modul_belum_ada_di(Some(&d), &["jahat.sub", "jahat", "tak_ada_jrg.x"]) else { return };
+        let ada = tanda.exists();
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(!ada, "paket proyek dijalankan saat diperiksa");
+        assert_eq!(hasil, Some(vec!["tak_ada_jrg.x".to_string()]));
+    }
 
     /// Satu proses `python3` menyebut tepat modul yang tidak ada, termasuk yang bertitik.
     #[test]
@@ -250,9 +311,9 @@ mod tes {
             assert!(e.contains(pesan), "{:?}: {}", isi, e);
         }
         // Dulu salah baca: `\"` di teks, `,` di dalam tabel sebaris, `[dependencies.z]`; `kode = 3` tetap sah.
-        let m = manifes::Manifest::parse_from_str("[package]\nname = \"a\\\"b\"\n[dependencies]\nk = { path = \"../a,b\" }\n\
+        let m = manifes::Manifest::parse_from_str("[package]\nrepositori = \"a\\\"b\"\n[dependencies]\nk = { path = \"../a,b\" }\n\
             [dependencies.z]\npath = \"../z\"\n[android]\nkode = 3\n", p).unwrap();
-        assert_eq!(m.name, "a\"b");
+        assert_eq!(m.repositori.as_deref(), Some("a\"b"));
         assert_eq!(m.dependencies.iter().map(|d| d.akar.clone()).collect::<Vec<_>>(), vec![p.join("../a,b"), p.join("../z")]);
         assert_eq!(m.android.kode.as_deref(), Some("3"));
         let m = manifes::Manifest::parse_from_str("[dependencies]\nb = { git = \"https://x\", version = \"1.0.0-rc.1\" }\n", p).unwrap();

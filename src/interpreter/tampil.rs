@@ -150,9 +150,41 @@ impl Interpreter {
         let mut out = String::new();
         for (i, v) in args.iter().enumerate() {
             if i > 0 { out.push(' '); }
-            out.push_str(&self.tampil(v)?);
+            out.push_str(&self.tampil_atas(v)?);
         }
         Ok(out)
+    }
+
+    /// Pintu masuk tampil: nilai tanpa struct/enum di dalamnya tidak mungkin berkait, jadi lewat `Display` yang berpenjaga
+    /// stack — `tampil` rekursif, dan larik sejuta tingkat dulu membuat `str(a)` kehabisan stack.
+    pub(crate) fn tampil_atas(&mut self, v: &Value) -> Result<String, Signal> {
+        if !Self::mungkin_punya_hook(v) || !self.memuat_kait(v) { return Ok(format!("{}", v)); }
+        self.tampil(v)
+    }
+
+    /// Ada nilai bertipe yang PUNYA kait `to_string` di dalam `v`? Ditelusuri TANPA rekursi, tiap tipe dicari sekali.
+    fn memuat_kait(&self, v: &Value) -> bool {
+        let mut sudah: std::collections::HashMap<&str, bool> = std::collections::HashMap::new();
+        let mut tumpuk = vec![v];
+        while let Some(x) = tumpuk.pop() {
+            let tipe = match x {
+                Value::Struct { name, fields } => {
+                    tumpuk.extend(fields.values());
+                    if name == "dict" { continue; }
+                    name.as_str()
+                }
+                Value::Enum { type_name, payload, .. } => {
+                    if let Some(p) = payload { tumpuk.push(&**p); }
+                    type_name.as_str()
+                }
+                Value::Array(a) => { tumpuk.extend(a.iter()); continue; }
+                Value::Tuple(t) => { tumpuk.extend(t.iter()); continue; }
+                _ => continue,
+            };
+            let ada = *sudah.entry(tipe).or_insert_with(|| self.resolusi_metode(tipe, NAMA_HOOK).is_some());
+            if ada { return true; }
+        }
+        false
     }
 }
 

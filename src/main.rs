@@ -4,6 +4,9 @@
 extern crate alloc;
 // Satu salinan tiap modul: biner ini memakai crate lib, jadi `static` (terminal, antrean
 // masukan, hitungan ulangan diag) tidak terbelah dua dan kompilatornya dibangun sekali.
+/// `eprintln!` dalam bahasa pesan yang berlaku.
+macro_rules! epesan { ($($a:tt)*) => { { jrgc::host::siram(); eprintln!("{}", jrgc::terjemah::t(&format!($($a)*))) } } }
+
 use jrgc::lexer;
 use jrgc::diag;
 use jrgc::host;
@@ -36,7 +39,7 @@ use crate::interpreter::interpret_with_paths;
 #[derive(ClapParser, Debug)]
 #[command(
     name    = "jrgc",
-    version,
+    version = jrgc::versi(),
     // Pendek dengan sengaja. Bantuan yang panjang berhenti dibaca; penjelasan
     // tiap flag ada di situs dokumentasi, dan `-h` cuma perlu membuat orang
     // bisa mulai.
@@ -79,13 +82,33 @@ struct Cli {
     #[arg(long = "vm")]
     use_vm: bool,
 
-    /// Mesin keempat (JRGJIT); fase J1: VM yang merekam profil (`JRG_JIT_LOG=ringkas`)
+    /// Mesin keempat (JRGJIT): VM yang mengompilasi bagian panas jadi kode mesin saat jalan (`JRG_JIT_LOG=ringkas`)
     #[arg(long = "jit", conflicts_with = "emit_llvm")]
     jit: bool,
 
     /// Kompilasi jadi biner native lewat clang
     #[arg(long = "emit-llvm")]
     emit_llvm: bool,
+
+    /// Mesin kelima: kompilasi jadi WebAssembly (WASI) lewat backend LLVM, lalu jalankan lewat node
+    #[arg(long = "emit-wasm", conflicts_with_all = ["emit_llvm", "jit", "apk"])]
+    emit_wasm: bool,
+
+    /// Bare metal: kompilasi jadi kernel x86_64 tanpa sistem operasi lewat backend LLVM, lalu boot di QEMU
+    #[arg(long = "bebas", conflicts_with_all = ["jit", "emit_wasm", "apk", "use_vm"])]
+    bebas: bool,
+
+    /// Dengan --bebas: isi folder ini jadi sistem berkas RAM kernel (`/` = folder itu), dibaca dan ditulis `fs::`
+    #[arg(long = "berkas", value_name = "FOLDER", requires = "bebas")]
+    berkas: Option<PathBuf>,
+
+    /// Dengan --bebas: juga tulis image disk UEFI (MBR + partisi EFI + GRUB) yang bisa ditulis ke flashdisk
+    #[arg(long = "img", value_name = "BERKAS", requires = "bebas")]
+    img: Option<PathBuf>,
+
+    /// Dengan --bebas: buka jendela layar VGA QEMU (bawaan tanpa jendela, keluaran lewat serial)
+    #[arg(long = "layar", requires = "bebas")]
+    layar: bool,
 
     /// Bungkus jadi aplikasi Android (lewat backend LLVM)
     #[arg(long = "apk", value_name = "BERKAS")]
@@ -141,18 +164,26 @@ struct Cli {
     #[arg(long = "daftar-builtin", help_heading = "Penemuan")]
     daftar_builtin: bool,
 
+    /// (alat pengembang) terjemahkan tiap baris stdin ke bahasa Inggris lewat tabel pesan, satu baris JSON per baris
+    #[arg(long = "terjemah-baris", hide = true)]
+    terjemah_baris: bool,
+
     // ── Diagnostik ──────────────────────────────────────────────────────
-    /// Nada pesan galat: sopan|galak|judes|hangat|cool|lawak
+    /// Bahasa pesan untuk jalan ini: en|id (yang tetap: `jrgm language en|id`, atau JRG_BAHASA)
+    #[arg(long = "bahasa", alias = "language", value_name = "KODE", help_heading = "Diagnostik")]
+    bahasa: Option<String>,
+
+    /// Nada pesan galat: sopan|galak|judes|hangat|cool|lawak (atau polite|fierce|sassy|warm|cool|funny)
     #[arg(long = "nada", value_name = "NAMA", help_heading = "Diagnostik")]
     nada: Option<String>,
 
     /// Tanpa sapaan di atas pesan galat (sama dengan --nada=sopan)
-    #[arg(long = "sopan", conflicts_with_all = ["galak", "nada"],
+    #[arg(long = "sopan", visible_alias = "polite", conflicts_with_all = ["galak", "nada"],
           help_heading = "Diagnostik")]
     sopan: bool,
 
     /// Sama dengan --nada=galak
-    #[arg(long = "galak", conflicts_with_all = ["sopan", "nada"],
+    #[arg(long = "galak", visible_alias = "fierce", conflicts_with_all = ["sopan", "nada"],
           help_heading = "Diagnostik")]
     galak: bool,
 
@@ -175,15 +206,25 @@ struct Cli {
           hide_short_help = true, help_heading = "Kompilasi native (--emit-llvm)")]
     output: PathBuf,
 
-    /// Level optimisasi 0-3
-    #[arg(short = 'O', default_value_t = 2,
+    /// Level optimisasi 0-3 (bawaan 3; dengan `-g` 0)
+    #[arg(short = 'O',
           hide_short_help = true, help_heading = "Kompilasi native (--emit-llvm)")]
-    opt_level: u8,
+    opt_level: Option<u8>,
+
+    /// Info debug untuk gdb/perf: nama fungsi dan baris JRG di biner
+    #[arg(short = 'g', conflicts_with_all = ["emit_wasm", "bebas", "apk", "strip"],
+          hide_short_help = true, help_heading = "Kompilasi native (--emit-llvm)")]
+    debug: bool,
 
     /// Target triple untuk cross-compile
     #[arg(long = "target", hide_short_help = true,
           help_heading = "Kompilasi native (--emit-llvm)")]
     target: Option<String>,
+
+    /// Biner rilis: -O3, LTO penuh, strip — portabel dan IEEE ketat (menyiratkan --emit-llvm)
+    #[arg(long = "release", conflicts_with_all = ["full_power", "jit", "emit_wasm"],
+          help_heading = "Kompilasi native (--emit-llvm)")]
+    release: bool,
 
     /// Preset tercepat — biner jadi CPU-spesifik dan bukan IEEE ketat
     #[arg(long = "full-power", conflicts_with = "target",
@@ -309,8 +350,11 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
     }
 
     if cli.verbose {
-        eprintln!("[jrgc] lexing: {}", nama);
+        jrgc::ecetak_t!("[jrgc] lexing: {}", nama);
     }
+
+    // `f128` ada di semua mesin kecuali JIT yang dibekukan (P4.5).
+    if cli.jit { interpreter::konversi::tolak_f128_jit(); }
 
     // 2. Lexing
     let tokens = pipa::lex_dilaporkan(&sf, &source_map).ok_or_else(Vec::new)?;
@@ -321,11 +365,12 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
     }
 
     if cli.verbose {
-        eprintln!("[jrgc] {} token(s) diproduksi", tokens.len());
-        eprintln!("[jrgc] parsing: {}", nama);
+        jrgc::ecetak_t!("[jrgc] {} token(s) diproduksi", tokens.len());
+        jrgc::ecetak_t!("[jrgc] parsing: {}", nama);
     }
 
     // 3. Parsing
+    let n_token = tokens.len();
     let (ast, parse_errors) = parse(tokens, cli.recover);
 
     if !parse_errors.is_empty() {
@@ -350,7 +395,7 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
         return Err(Vec::new());
     }
 
-    if cli.emit_llvm || cli.apk.is_some() {
+    if cli.emit_llvm || cli.release || cli.apk.is_some() || cli.emit_wasm || cli.bebas {
         // `--uji`: `main` buatan yang menjalankan tiap tes (`llvm::uji`); tanpa tes, kalimat yang sama dengan acuan.
         let uji_ast;
         let ast = if cli.uji {
@@ -362,9 +407,9 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
         } else { &ast };
         let effective_fast_math = cli.fast_math || cli.full_power;
         let effective_full_buffered_stdout = cli.full_buffered_stdout || cli.full_power;
-        let effective_opt_level = if cli.full_power { 3 } else { cli.opt_level };
+        let effective_opt_level = if cli.full_power || cli.release { 3 } else { cli.opt_level.unwrap_or(if cli.debug { 0 } else { 3 }) };
         if cli.verbose {
-            eprintln!("[jrgc] backend LLVM aktif — lowering AST ke LLVM IR...");
+            jrgc::ecetak_t!("[jrgc] backend LLVM aktif — lowering AST ke LLVM IR...");
         }
         let mut jalur_impor = vec![dir.clone()];
         jalur_impor.extend(cli.include_dirs.iter().cloned());
@@ -373,6 +418,17 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
             llvm::codegen::CodegenOptions {
                 fast_math: effective_fast_math,
                 full_buffered_stdout: effective_full_buffered_stdout,
+                ptr32: cli.emit_wasm,
+                bebas: cli.bebas,
+                debug: cli.debug,
+                fp128_bawaan: cli.emit_wasm || cli.bebas || cli.apk.is_some() || match &cli.target {
+                    None => cfg!(all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86_64", target_arch = "aarch64"))),
+                    Some(t) => (t.starts_with("x86_64") || t.starts_with("aarch64")) && t.contains("linux"),
+                },
+                rekursi_tabel: !cli.emit_wasm && !cli.bebas && (cli.apk.is_some() || match &cli.target {
+                    None => cfg!(all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86_64", target_arch = "aarch64"))),
+                    Some(t) => (t.starts_with("x86_64") || t.starts_with("aarch64")) && t.contains("linux"),
+                }),
             },
             &jalur_impor,
         ).map_err(|errs| {
@@ -385,6 +441,49 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
             Vec::new()
         })?;
         let ir = llvm::isi_situs(ir, &mut source_map);
+        let ir = if cli.debug { llvm::isi_debug(ir, &mut source_map, effective_opt_level > 0, llvm::sasaran_elf(cli.target.as_deref())) } else { ir };
+        let pilih = jrgc::terjemah::pilih;
+        let pendek = std::path::Path::new(nama).file_name().unwrap_or_default().to_string_lossy();
+        jrgc::putar::catat(pilih("sumber", "source"), format!("{}, {} token{}", pendek, n_token, pilih("", "s")));
+        jrgc::putar::catat("parsing", format!("{} {}", ast.items.len(), pilih("deklarasi", "items")));
+        jrgc::putar::catat("LLVM IR", format!("{} {}", ir.lines().count(), pilih("baris", "lines")));
+
+        if cli.emit_wasm {
+            // `-o` bawaan (`a.out`) jadi `<nama-sumber>.wasm` di folder kerja.
+            let berkas = if cli.output == std::path::Path::new("a.out") {
+                PathBuf::from(std::path::Path::new(nama).file_stem().unwrap_or_default()).with_extension("wasm")
+            } else { cli.output.clone() };
+            jrgc::wasm::kompilasi(&ir, &berkas, cli.verbose).map_err(|e| vec![format!("jrgc: --emit-wasm: {}", e)])?;
+            if cli.no_run {
+                jrgc::ecetak_t!("[jrgc] wasm: {} (jalankan: node {})", berkas.display(), jrgc::wasm::pemuat_untuk(&berkas).display());
+                return Ok(());
+            }
+            let kode = jrgc::wasm::jalankan(&berkas, &[]).map_err(|e| vec![format!("jrgc: {}", e)])?;
+            keluar(kode);
+        }
+
+        if cli.bebas {
+            // `-o` bawaan (`a.out`) jadi `<nama-sumber>.elf` di folder kerja.
+            let berkas = if cli.output == std::path::Path::new("a.out") {
+                PathBuf::from(std::path::Path::new(nama).file_stem().unwrap_or_default()).with_extension("elf")
+            } else { cli.output.clone() };
+            jrgc::bebas::kompilasi(&ir, &berkas, cli.berkas.as_deref(), cli.verbose).map_err(|e| vec![format!("jrgc: --bebas: {}", e)])?;
+            if let Some(img) = &cli.img {
+                jrgc::bebas::buat_img(&berkas, img, cli.verbose).map_err(|e| vec![format!("jrgc: --img: {}", e)])?;
+                if cli.no_run {
+                    jrgc::ecetak_t!("[jrgc] image UEFI: {} (tulis ke flashdisk: dd if={} of=/dev/sdX bs=4M)", img.display(), img.display());
+                    return Ok(());
+                }
+                let kode = jrgc::bebas::jalankan_img(img).map_err(|e| vec![format!("jrgc: --img: {}", e)])?;
+                keluar(kode);
+            }
+            if cli.no_run {
+                jrgc::ecetak_t!("[jrgc] kernel: {} (boot: qemu-system-x86_64 -kernel {})", berkas.display(), berkas.display());
+                return Ok(());
+            }
+            let kode = jrgc::bebas::jalankan(&berkas, cli.layar).map_err(|e| vec![format!("jrgc: --bebas: {}", e)])?;
+            keluar(kode);
+        }
 
         if let Some(apk) = &cli.apk {
             let opsi = llvm::apk::OpsiApk {
@@ -396,7 +495,7 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
             };
             let hasil = llvm::apk::bangun(Some(&ir), std::path::Path::new(nama), apk, &opsi, cli.verbose)
                 .map_err(|e| vec![format!("jrgc: --apk: {}", e)])?;
-            eprintln!("[jrgc] APK: {}", hasil.display());
+            jrgc::ecetak_t!("[jrgc] APK: {}", hasil.display());
             return Ok(());
         }
 
@@ -404,12 +503,12 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
         if is_ll_text {
             std::fs::write(&cli.output, &ir)
                 .map_err(|e| vec![format!("jrgc: gagal menulis {}: {}", cli.output.display(), crate::host::galat_io(&e))])?;
-            eprintln!("[jrgc] LLVM IR ditulis ke {}", cli.output.display());
+            jrgc::ecetak_t!("[jrgc] LLVM IR ditulis ke {}", cli.output.display());
             return Ok(());
         }
 
         if cli.verbose {
-            eprintln!("[jrgc] LLVM IR OK ({} baris) — mengompilasi ke native via clang -O{}...",
+            jrgc::ecetak_t!("[jrgc] LLVM IR OK ({} baris) — mengompilasi ke native via clang -O{}...",
                 ir.lines().count(), effective_opt_level);
         }
         let pgo = if let Some(path) = &cli.pgo_generate {
@@ -420,6 +519,7 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
             llvm::PgoMode::Off
         };
         let lto = match cli.lto.as_str() {
+            "auto" if cli.release => llvm::LtoMode::Full,
             "auto" if cli.full_power => llvm::LtoMode::Thin,
             "auto" | "off" => llvm::LtoMode::Off,
             "thin" => llvm::LtoMode::Thin,
@@ -430,14 +530,16 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
             opt_level: effective_opt_level,
             target: cli.target.clone(),
             native_cpu: cli.native_cpu || cli.full_power,
-            aggressive: cli.aggressive || cli.full_power,
+            aggressive: cli.aggressive || cli.full_power || cli.release,
             fast_math: effective_fast_math,
             gc_sections: !cli.no_gc_sections,
-            strip: cli.strip || cli.full_power,
+            strip: (cli.strip || cli.full_power || cli.release) && !cli.debug,
+            debug: cli.debug,
             lto,
             linker: if cli.lld {
                 llvm::LinkerMode::RequireLld
-            } else if cli.full_power {
+            } else if cli.full_power || cli.release || cli.target.is_none() {
+                // N4: lld (sistem atau `rust-lld`) bila ada — memangkas kalimat runtime yang tak dirujuk.
                 llvm::LinkerMode::AutoLld
             } else {
                 llvm::LinkerMode::System
@@ -448,12 +550,12 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
             .map_err(|e| vec![format!("jrgc: {}", e)])?;
 
         if cli.no_run {
-            eprintln!("[jrgc] native binary: {}", binary.display());
+            jrgc::ecetak_t!("[jrgc] native binary: {}", binary.display());
             return Ok(());
         }
 
         if cli.verbose {
-            eprintln!("[jrgc] menjalankan {}...", binary.display());
+            jrgc::ecetak_t!("[jrgc] menjalankan {}...", binary.display());
         }
         let run_path = if binary.is_absolute() {
             binary.clone()
@@ -461,6 +563,13 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
             std::env::current_dir().map(|d| d.join(&binary)).unwrap_or(binary.clone())
         };
         let mut perintah = process::Command::new(&run_path);
+        // Argumen sesudah `--` milik programnya, seperti di dua mesin lain (dulu dibuang diam-diam).
+        perintah.args(&cli.argumen_program);
+        // `env::args()[0]` nama skripnya, seperti interpreter dan `--vm`; biner yang dijalankan langsung tetap jalurnya.
+        #[cfg(unix)]
+        { use std::os::unix::process::CommandExt; perintah.arg0(nama); }
+        // Biner memilih bahasa galatnya sendiri; yang dijalankan `jrgc` mengikuti pilihan jalan ini (`--bahasa`).
+        perintah.env("JRG_BAHASA", jrgc::terjemah::aktif().kode());
         let batas = batas_memori_anak(&mut perintah).map_err(|e| vec![e])?;
         let status = perintah.status();
         match status {
@@ -471,16 +580,16 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
 
     if cli.no_run {
         if cli.verbose {
-            eprintln!("[jrgc] syntax OK ({} top-level items) — --no-run: tidak dieksekusi",
+            jrgc::ecetak_t!("[jrgc] syntax OK ({} top-level items) — --no-run: tidak dieksekusi",
                 ast.items.len());
         } else {
-            eprintln!("[jrgc] syntax OK");
+            jrgc::ecetak_t!("[jrgc] syntax OK");
         }
         return Ok(());
     }
 
     if cli.verbose {
-        eprintln!("[jrgc] {} top-level items — memulai {}...",
+        jrgc::ecetak_t!("[jrgc] {} top-level items — memulai {}...",
             ast.items.len(),
             if cli.use_vm { "Bytecode VM" } else { "interpreter" });
     }
@@ -532,7 +641,7 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
     })?;
 
     if cli.verbose {
-        eprintln!("[jrgc] eksekusi selesai: {}", nama);
+        jrgc::ecetak_t!("[jrgc] eksekusi selesai: {}", nama);
     }
 
     Ok(())
@@ -540,12 +649,12 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
 
 /// Terminal dikembalikan dulu, baru keluar. Dua salinan: biner ini mendeklarasikan ulang
 /// modul pustakanya, sementara REPL berjalan di atas salinan milik pustaka.
-/// `jrgc --jrgm run ...`, atau biner ini dipanggil lewat nama `jrgm` (tautan, `libjrgm.so`): perannya `jrgm`.
-fn sebagai_jrgm(a: Vec<String>) -> Option<Vec<String>> {
+/// `jrgc --jrgm run ...`, atau biner ini dipanggil lewat nama `jrgm` (tautan, `libjrgm.so`): perannya `jrgm`. Sama untuk `jrgi`.
+fn sebagai(peran: &str, a: Vec<String>) -> Option<Vec<String>> {
     let nama = a.first().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    if nama == "jrgm" || nama.starts_with("jrgm.") || nama == "libjrgm.so" { return Some(a); }
-    if a.get(1).map(String::as_str) == Some("--jrgm") {
-        return Some(std::iter::once("jrgm".to_string()).chain(a.into_iter().skip(2)).collect());
+    if nama == peran || nama.starts_with(&format!("{}.", peran)) || nama == format!("lib{}.so", peran) { return Some(a); }
+    if a.get(1).and_then(|x| x.strip_prefix("--")) == Some(peran) {
+        return Some(std::iter::once(peran.to_string()).chain(a.into_iter().skip(2)).collect());
     }
     None
 }
@@ -596,7 +705,7 @@ fn kode_anak_native(s: process::ExitStatus, batas_mib: Option<u64>) -> i32 {
                     Some(m) => format!("kemungkinan batas memori JRGC_BATAS_MEMORI ({} MiB) terlewati; selain itu, ", m),
                     None => String::new(),
                 };
-                eprintln!("error: program native berhenti oleh sinyal {} ({}) tanpa sempat melapor\n  \
+                epesan!("error: program native berhenti oleh sinyal {} ({}) tanpa sempat melapor\n  \
                     = catatan: {}kalau tidak lewat kode C (`extern`), ini cacat di backend LLVM; coba jalankan dengan --vm",
                     sig, nama, sebab);
             }
@@ -607,6 +716,7 @@ fn kode_anak_native(s: process::ExitStatus, batas_mib: Option<u64>) -> i32 {
 }
 
 fn keluar(kode: i32) -> ! {
+    jrgc::host::siram();
     crate::term::pulihkan();
     process::exit(kode)
 }
@@ -626,7 +736,7 @@ fn main() {
 
 fn utama() {
     crate::term::pasang_pengait_panik_dengan(jrgc::term::pulihkan);
-    if let Some(argumen) = sebagai_jrgm(std::env::args().collect()) {
+    if let Some(argumen) = sebagai("jrgm", std::env::args().collect()) {
         // `jrgm test`/`run --watch` menjalankan jrgc sebagai proses anak: itu biner ini sendiri.
         if std::env::var_os("JRGC_BIN").is_none() {
             if let Ok(saya) = std::env::current_exe() { std::env::set_var("JRGC_BIN", saya); }
@@ -634,7 +744,8 @@ fn utama() {
         jrgm::utama(argumen);
         keluar(0);
     }
-    let mut cli = Cli::parse();
+    if let Some(argumen) = sebagai("jrgi", std::env::args().collect()) { jrgc::jrgi::utama(argumen); }
+    let mut cli: Cli = jrgc::terjemah::urai_cli(std::env::args().collect());
     if cli.jit {
         cli.use_vm = true;
         jrgc::jit::aktifkan();
@@ -642,6 +753,17 @@ fn utama() {
     if let Some(p) = &cli.profile_json {
         cli.profile = true;
         profiler::tulis_json_ke(p.clone());
+    }
+
+    // Bahasa pesan juga, sebelum apa pun sempat melapor.
+    if let Some(b) = &cli.bahasa {
+        match jrgc::terjemah::Bahasa::dari_nama(b) {
+            Some(b) => jrgc::terjemah::set(b),
+            None => {
+                epesan!("error: bahasa `{}` tidak ada. yang tersedia: en, id", b);
+                keluar(2);
+            }
+        }
     }
 
     // Nada diagnostik disetel sekali, sebelum apa pun sempat melapor.
@@ -653,9 +775,9 @@ fn utama() {
             // Diam-diam jatuh berarti seseorang menulis `--nada=hanget`
             // lalu heran kenapa tidak ada bedanya.
             None => {
-                eprintln!(
+                epesan!(
                     "error: nada `{}` tidak ada. yang tersedia: {}",
-                    n, diag::Nada::SEMUA.join(", ")
+                    n, diag::Nada::daftar()
                 );
                 keluar(2);
             }
@@ -664,6 +786,16 @@ fn utama() {
         diag::set_nada(diag::Nada::Sopan);
     } else if cli.galak {
         diag::set_nada(diag::Nada::Galak);
+    }
+
+    if cli.terjemah_baris {
+        use std::io::BufRead;
+        for l in std::io::stdin().lock().lines().map_while(Result::ok) {
+            // Masukannya JSON string per baris, supaya baris baru di dalam pesan ikut utuh.
+            let teks = match jrgc::json_inti::urai(&l) { Ok(jrgc::json_inti::Json::Str(s)) => s, _ => l };
+            println!("{}", jrgc::json_inti::sandi_teks(&jrgc::terjemah::terjemah_ke_en(&teks)));
+        }
+        return;
     }
 
     // ── Daftar builtin ──────────────────────────────────────────────────────
@@ -676,7 +808,7 @@ fn utama() {
     if let Some(kata) = &cli.cari {
         let hasil = jrgc::bantu::cari(kata);
         if hasil.is_empty() {
-            eprintln!("tidak ada builtin yang namanya memuat `{}`", kata);
+            epesan!("tidak ada builtin yang namanya memuat `{}`", kata);
             keluar(1);
         }
         for h in &hasil { println!("{}", h); }
@@ -689,8 +821,8 @@ fn utama() {
                 let semua = vm::daftar_builtin();
                 let rujuk: Vec<&str> = semua.iter().map(|s| s.as_str()).collect();
                 match diag::saran_nama_terdekat(nama, rujuk.iter().copied()) {
-                    Some(m) => eprintln!("`{}` tidak terdaftar — maksudnya `{}`?", nama, m),
-                    None => eprintln!("`{}` tidak terdaftar. Coba `jrgc --cari {}`.", nama, nama),
+                    Some(m) => epesan!("`{}` tidak terdaftar — maksudnya `{}`?", nama, m),
+                    None => epesan!("`{}` tidak terdaftar. Coba `jrgc --cari {}`.", nama, nama),
                 }
                 keluar(1);
             }
@@ -713,7 +845,7 @@ fn utama() {
         match run_sumber(&utama, editor_src::utama().to_string(), PathBuf::from(module::AKAR_EDITOR), &cli) {
             Ok(()) => return,
             Err(errs) => {
-                for e in &errs { eprintln!("error: {}", e); }
+                for e in &errs { epesan!("error: {}", e); }
                 keluar(1);
             }
         }
@@ -733,13 +865,13 @@ fn utama() {
     // ── Inisialisasi profiler ───────────────────────────────────────────────
     if cli.profile {
         profiler::init(true);
-        eprintln!("[jrgc] profiler aktif\n");
+        jrgc::ecetak_t!("[jrgc] profiler aktif\n");
     }
 
     // ── Hot reload mode ─────────────────────────────────────────────────────
     if cli.watch {
         if cli.sources.len() != 1 {
-            eprintln!("error: --watch hanya mendukung satu source file");
+            epesan!("error: --watch hanya mendukung satu source file");
             keluar(1);
         }
         let entry = cli.sources[0].clone();
@@ -753,6 +885,7 @@ fn utama() {
         config.profiling    = cli.profile;
         config.emit_bc      = cli.emit_bc;
         config.clear_screen = cli.clear;
+        config.args         = cli.argumen_program.clone();
         config.search_paths = search_paths;
         config.watch_dir    = watch_dir;
 
@@ -766,12 +899,14 @@ fn utama() {
         match run_file(source, &cli) {
             Ok(()) => {}
             Err(errors) => {
-                for e in &errors { eprintln!("error: {}", e); }
+                for e in &errors { epesan!("error: {}", e); }
                 had_error = true;
             }
         }
     }
 
+    // Akhir program: penampung stdout dikuras sebelum laporan dan kode keluar.
+    jrgc::host::siram();
     // ── Tampilkan laporan profiler ──────────────────────────────────────────
     if cli.profile {
         profiler::report();

@@ -1,11 +1,11 @@
 // src/host.rs — yang disediakan lingkungan: keluaran, masukan, jam, keacakan,
-// tidur, dan keluar. Di mesin biasa ini std apa adanya; di peramban (wasm) std
-// diam atau panik untuk semuanya, jadi tiap-tiapnya diminta ke JavaScript.
+// tidur, dan keluar. Di mesin biasa dan WASI ini std apa adanya; di peramban (Praktik,
+// `wasm32-unknown-unknown`) std diam atau panik, jadi tiap-tiapnya diminta ke JavaScript.
 
 use std::io;
 use std::time::Duration;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod imp {
     use std::collections::VecDeque;
     use std::io::{self, BufRead, Write};
@@ -45,6 +45,7 @@ mod imp {
     pub fn isi_antrean_uji(b: &[u8]) { antre().extend(b); }
 
     pub fn baca_masukan(buf: &mut [u8]) -> io::Result<usize> {
+        siram();
         let mut kunci = io::stdin().lock();
         if antre().is_empty() { tarik(&mut kunci)?; }
         let mut q = antre();
@@ -53,12 +54,80 @@ mod imp {
         Ok(n)
     }
 
-    pub fn tulis(s: &str) { tulis_ke(&mut io::stdout().lock(), "stdout", &[s.as_bytes()]); }
-    pub fn tulis_baris(s: &str) { tulis_ke(&mut io::stdout().lock(), "stdout", &[s.as_bytes(), b"\n"]); }
-    pub fn galat(s: &str) { tulis_ke(&mut io::stderr().lock(), "stderr", &[s.as_bytes()]); }
-    pub fn galat_baris(s: &str) { tulis_ke(&mut io::stderr().lock(), "stderr", &[s.as_bytes(), b"\n"]); }
+    // Penampung stdout (keputusan pemilik 2026-12-08): stdout yang BUKAN terminal ditampung penuh (16 KiB) dan
+    // dikuras di tiap titik sinkron — stderr, stdin, tidur, program lain, keluar, akhir program — jadi urutan di
+    // dalam satu program pada `2>&1` tetap. Terminal tetap per baris. Aturannya sama dengan runtime LLVM.
+    use std::sync::atomic::{AtomicU8, Ordering};
+    const KAPASITAS: usize = 16 * 1024;
+    /// 0 belum diputuskan, 1 langsung (terminal, jembatan LLVM, `JRG_STDOUT=baris`), 2 tampung.
+    static MODE: AtomicU8 = AtomicU8::new(0);
+    static TAMPUNG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    fn menampung() -> bool {
+        match MODE.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                use std::io::IsTerminal;
+                let baris = std::env::var("JRG_STDOUT").is_ok_and(|v| v == "baris");
+                let m = if baris || io::stdout().is_terminal() { 1 } else { 2 };
+                if m == 2 && MODE.compare_exchange(0, 2, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    // Jalur keluar mana pun (`process::exit` di `jrgm`, akhir `main`, penyunting) menguras penampung:
+                    // `atexit` libc, bukan daftar situs yang harus diingat satu per satu.
+                    extern "C" { fn atexit(cb: extern "C" fn()) -> i32; }
+                    extern "C" fn kuras_di_akhir() { siram_panik() }
+                    unsafe { atexit(kuras_di_akhir); }
+                    return true;
+                }
+                MODE.store(m, Ordering::Relaxed);
+                m == 2
+            }
+        }
+    }
+    pub fn stdout_langsung() { kuras(); MODE.store(1, Ordering::Relaxed); }
+
+    fn tampung(potong: &[&[u8]]) {
+        let mut b = TAMPUNG.lock().unwrap_or_else(|p| p.into_inner());
+        for p in potong { b.extend_from_slice(p); }
+        if b.len() >= KAPASITAS { tulis_isi(&mut b); }
+    }
+    fn tulis_isi(b: &mut Vec<u8>) {
+        if b.is_empty() { return; }
+        let mut o = io::stdout().lock();
+        tulis_ke(&mut o, "stdout", &[b.as_slice()]);
+        b.clear();
+        if let Err(e) = o.flush() { if e.kind() == io::ErrorKind::BrokenPipe { super::pipa_putus() } }
+    }
+    fn kuras() {
+        if MODE.load(Ordering::Relaxed) != 2 { return; }
+        let mut b = TAMPUNG.lock().unwrap_or_else(|p| p.into_inner());
+        tulis_isi(&mut b);
+    }
+    /// Jalur panik: `try_lock` saja — kuncinya bisa sedang dipegang thread yang panik itu sendiri.
+    pub fn siram_panik() {
+        if MODE.load(Ordering::Relaxed) != 2 { return; }
+        if let Ok(mut b) = TAMPUNG.try_lock() {
+            if !b.is_empty() { let _ = io::stdout().lock().write_all(&b); b.clear(); let _ = io::stdout().flush(); }
+        }
+    }
+
+    pub fn tulis(s: &str) {
+        if menampung() { tampung(&[s.as_bytes()]) } else { tulis_ke(&mut io::stdout().lock(), "stdout", &[s.as_bytes()]) }
+    }
+    pub fn tulis_baris(s: &str) {
+        if menampung() { tampung(&[s.as_bytes(), b"\n"]) }
+        else { tulis_ke(&mut io::stdout().lock(), "stdout", &[s.as_bytes(), b"\n"]) }
+    }
+    pub fn galat(s: &str) { kuras(); tulis_ke(&mut io::stderr().lock(), "stderr", &[s.as_bytes()]); }
+    pub fn galat_baris(s: &str) { kuras(); tulis_ke(&mut io::stderr().lock(), "stderr", &[s.as_bytes(), b"\n"]); }
+    /// Titik sinkron: penampung dikuras dan stdout std disiram.
     pub fn siram() {
+        kuras();
         if let Err(e) = io::stdout().flush() { if e.kind() == io::ErrorKind::BrokenPipe { super::pipa_putus() } }
+    }
+    /// Sesudah mencetak (`wok`, `wok_`): terlihat SEKARANG cuma di terminal; penampung dibiarkan penuh dulu.
+    pub fn siram_cetak() {
+        if MODE.load(Ordering::Relaxed) != 2 { siram() }
     }
 
     /// Seperti `print!`, kecuali pipa yang ditutup pembacanya: itu bukan galat program
@@ -72,6 +141,7 @@ mod imp {
         }
     }
     pub fn baca_baris(buf: &mut String) -> io::Result<usize> {
+        siram();
         let mut kunci = io::stdin().lock();
         let mut baris: Vec<u8> = Vec::new();
         loop {
@@ -82,6 +152,11 @@ mod imp {
                     break;
                 }
                 baris.extend(q.drain(..));
+            }
+            // Masukan tanpa baris baru (`/dev/zero`, berkas biner lewat pipa) dulu ditampung sampai alokasinya gagal
+            // dan prosesnya mati SIGABRT (Fase AMAN-68).
+            if baris.len() as u64 > crate::host::MAKS_BACA_UTUH {
+                return Err(io::Error::other(crate::host::pesan_baris_kepanjangan()));
             }
             match tarik(&mut kunci) {
                 Ok(0) => break,
@@ -97,7 +172,7 @@ mod imp {
         // Sama dengan `BufRead::read_line`: byte yang bukan UTF-8 adalah galat, dan
         // `buf` tidak disentuh.
         let teks = String::from_utf8(baris).map_err(|_| io::Error::new(
-            io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))?;
+            io::ErrorKind::InvalidData, crate::host::PESAN_MASUKAN_BUKAN_UTF8))?;
         buf.push_str(&teks);
         Ok(teks.len())
     }
@@ -106,9 +181,19 @@ mod imp {
         static AWAL: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
         AWAL.get_or_init(std::time::Instant::now).elapsed()
     }
+    #[cfg(not(target_os = "wasi"))]
     pub fn acak(_: usize) -> Option<Vec<u8>> { None }
-    pub fn tidur(d: Duration) { std::thread::sleep(d) }
+    // WASI tidak punya `/dev/urandom`; sumber acaknya `random_get` (preview1).
+    #[cfg(target_os = "wasi")]
+    pub fn acak(n: usize) -> Option<Vec<u8>> {
+        #[link(wasm_import_module = "wasi_snapshot_preview1")]
+        extern "C" { fn random_get(p: *mut u8, n: usize) -> i32; }
+        let mut buf = vec![0u8; n];
+        (unsafe { random_get(buf.as_mut_ptr(), n) } == 0).then_some(buf)
+    }
+    pub fn tidur(d: Duration) { siram(); std::thread::sleep(d) }
     pub fn keluar(kode: i32) -> ! {
+        siram();
         // `process::exit` tidak menjalankan `Drop` milik `static`, jadi terminal yang
         // dibuat raw oleh programnya harus dipulihkan DI SINI, bukan diandaikan.
         crate::term::pulihkan();
@@ -127,7 +212,7 @@ mod imp {
     }
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod imp {
     use std::io;
     use std::time::Duration;
@@ -154,6 +239,9 @@ mod imp {
     pub fn galat(s: &str) { kirim(2, s); }
     pub fn galat_baris(s: &str) { kirim(2, &dengan_baris(s)); }
     pub fn siram() {}
+    pub fn siram_cetak() {}
+    pub fn stdout_langsung() {}
+    pub fn siram_panik() {}
     pub fn baca_baris(_: &mut String) -> io::Result<usize> {
         Err(io::Error::new(io::ErrorKind::Unsupported,
             "di peramban tidak ada masukan dari keyboard — jalankan dengan `jrgc` di mesinmu"))
@@ -194,6 +282,78 @@ pub fn skrip_tanpa_penafsir(prog: &std::path::Path) -> Option<String> {
     Some(format!("`{}` ada, tapi ia skrip `#!{}` dan `{}` tidak ada di mesin ini\n  bantuan: di Termux \
                   skrip seperti ini cuma jalan lewat `termux-exec` (LD_PRELOAD); jalankan dari terminal Termux \
                   biasa, atau pasang `termux-exec` lalu buka sesi baru", prog.display(), baris, penafsir))
+}
+
+/// Batas satu bacaan berkas utuh — angka yang sama dengan jawaban `http::` dan bom `gzip::`. Kalimatnya
+/// sama dengan lapis LLVM (`-100002`): `/dev/zero`, FIFO tanpa ujung atau jalur dari luar dulu memakan RAM mesin.
+pub const MAKS_BACA_UTUH: u64 = 256 << 20;
+
+/// Kalimat `tok()` di tiga mesin; LLVM menyisipkannya saat kompilasi (runtime-nya cuma menjawab kode).
+pub const PESAN_MASUKAN_BUKAN_UTF8: &str = "masukan bukan teks UTF-8 yang sah";
+pub fn pesan_baris_kepanjangan() -> String {
+    format!("satu baris masukan lebih dari {} MiB tanpa baris baru — yang dialirkan bukan teks berbaris?", MAKS_BACA_UTUH >> 20)
+}
+pub const PESAN_BACA_UTUH: &str = "isinya lebih dari 256 MiB, batas satu bacaan utuh \
+    (berkas raksasa atau perangkat tanpa ujung seperti /dev/zero tidak dibaca ke memori)";
+
+/// SATU pintu membaca seluruh isi berkas dari jalur pemakai (`fs::`, `file::`, `zip::`, `tar::`, `wasm::`, ...).
+pub fn baca_berkas(p: impl AsRef<std::path::Path>) -> io::Result<Vec<u8>> { baca_berbatas(p.as_ref(), MAKS_BACA_UTUH) }
+
+/// `baca_berkas` sebagai teks; byte yang bukan UTF-8 jadi `InvalidData`, seperti `read_to_string`.
+pub fn baca_teks(p: impl AsRef<std::path::Path>) -> io::Result<String> {
+    String::from_utf8(baca_berkas(p)?).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bukan UTF-8"))
+}
+
+fn baca_berbatas(p: &std::path::Path, batas: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let besar = || io::Error::new(io::ErrorKind::Other, PESAN_BACA_UTUH);
+    let f = std::fs::File::open(p)?;
+    let m = f.metadata()?;
+    // Berkas biasa yang sudah kebesaran ditolak sebelum dibaca; perangkat, pipa dan `/proc` dibaca sampai batas+1.
+    if m.is_file() && m.len() > batas { return Err(besar()); }
+    let mut isi = Vec::with_capacity(if m.is_file() { m.len() as usize + 1 } else { 0 });
+    f.take(batas + 1).read_to_end(&mut isi)?;
+    if isi.len() as u64 > batas { return Err(besar()); }
+    Ok(isi)
+}
+
+/// Folder sementara BARU milik proses ini: nama acak, mode 0700, dan gagal kalau sudah ada — tidak pernah memakai
+/// folder atau berkas bernama tebakan yang bisa disiapkan pemakai lain di `/tmp` lalu diganti isinya sebelum
+/// dijalankan atau dikompilasi (CWE-377/379). Pemanggilnya yang menghapus.
+pub fn dir_sementara(awalan: &str) -> io::Result<std::path::PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    static URUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..32 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(sejak_epoch().unwrap_or_default().as_nanos());
+        h.write_u64(URUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let p = std::env::temp_dir().join(format!("{}-{}-{:016x}", awalan, std::process::id(), h.finish()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut b = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        { use std::os::unix::fs::DirBuilderExt; b.mode(0o700); }
+        match b.create(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "folder sementara: tiga puluh dua nama acak sudah terpakai"))
+}
+
+/// Folder pribadi pemakai untuk berkas yang dipakai ulang antar-proses (`$XDG_CACHE_HOME/jrgc/<nama>` atau
+/// `~/.cache/jrgc/<nama>`, 0700); tanpa folder rumah, `dir_sementara`.
+pub fn dir_pribadi(nama: &str) -> io::Result<std::path::PathBuf> {
+    let akar = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| std::path::PathBuf::from(h).join(".cache")));
+    let Some(akar) = akar else { return dir_sementara(&format!("jrgc-{}", nama)) };
+    let d = akar.join("jrgc").join(nama);
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::DirBuilderExt; b.mode(0o700); }
+    b.create(&d)?;
+    Ok(d)
 }
 
 /// Sebab sebuah galat I/O dalam kalimat JRG — tanpa ini kalimat OS (`No such file or
@@ -256,6 +416,12 @@ pub fn galat(s: &str) { imp::galat(s) }
 pub fn galat_baris(s: &str) { imp::galat_baris(s) }
 /// Dorong stdout keluar sekarang.
 pub fn siram() { imp::siram() }
+/// Sesudah mencetak: kuras cuma kalau stdout langsung (terminal), lihat penampung di `imp`.
+pub fn siram_cetak() { imp::siram_cetak() }
+/// Kuras dari hook panik (tidak menunggu kunci).
+pub fn siram_panik() { imp::siram_panik() }
+/// Jembatan builtin di biner LLVM: runtime C yang menampung, `host` menulis langsung (satu penampung per proses).
+pub fn stdout_langsung() { imp::stdout_langsung() }
 /// Satu baris dari stdin, seperti `BufRead::read_line`.
 pub fn baca_baris(buf: &mut String) -> io::Result<usize> { imp::baca_baris(buf) }
 /// Byte mentah dari stdin (untuk tombol), lewat antrean yang SAMA dengan [`baca_baris`].
@@ -268,7 +434,7 @@ pub fn sejak_epoch() -> Option<Duration> { imp::sejak_epoch() }
 /// Jam yang cuma maju, untuk mengukur selisih; `std::time::Instant` panik di peramban.
 pub fn monoton() -> Duration { imp::monoton() }
 /// `n` byte dari sumber acak lingkungan; `None` kalau lingkungan ini tidak
-/// menyediakannya sendiri (di mesin biasa: pakai `/dev/urandom`).
+/// menyediakannya sendiri (di mesin biasa: pakai `/dev/urandom`; WASI dan peramban menyediakannya).
 pub fn acak(n: usize) -> Option<Vec<u8>> { imp::acak(n) }
 /// Tunggu sekurang-kurangnya `d`.
 pub fn tidur(d: Duration) { imp::tidur(d) }
@@ -350,6 +516,33 @@ pub fn tanpa_thread(apa: &str, e: &io::Error) -> Option<String> {
 
 #[cfg(test)]
 mod tes {
+    /// `dir_sementara` membuat folder baru tiap kali, mode 0700, dan tidak pernah memakai yang sudah ada.
+    #[cfg(unix)]
+    #[test]
+    fn folder_sementara_baru_dan_pribadi() {
+        use std::os::unix::fs::PermissionsExt;
+        let (a, b) = (super::dir_sementara("jrg-uji").unwrap(), super::dir_sementara("jrg-uji").unwrap());
+        assert_ne!(a, b);
+        assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(std::fs::DirBuilder::new().create(&a).is_err(), "nama yang sama harus sudah terpakai");
+        let _ = (std::fs::remove_dir(&a), std::fs::remove_dir(&b));
+    }
+
+    /// Perangkat tanpa ujung dan berkas di atas batas jadi `Err` berkalimat JRG, tidak menghabiskan memori.
+    #[cfg(unix)]
+    #[test]
+    fn baca_utuh_berbatas() {
+        let e = super::baca_berbatas(std::path::Path::new("/dev/zero"), 4096).unwrap_err();
+        assert_eq!(super::galat_io(&e), super::PESAN_BACA_UTUH);
+        let p = std::env::temp_dir().join(format!("jrg_baca_{}", std::process::id()));
+        std::fs::write(&p, [7u8; 5000]).unwrap();
+        assert!(super::baca_berbatas(&p, 4096).is_err());
+        assert_eq!(super::baca_berbatas(&p, 5000).unwrap().len(), 5000);
+        std::fs::write(&p, [0xff]).unwrap();
+        assert_eq!(super::galat_io(&super::baca_teks(&p).unwrap_err()), "isinya bukan teks UTF-8 yang sah");
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// `baca_baris` dan pembaca tombol memakai SATU antrean: baris diambil utuh sampai
     /// `\n`, sisanya tetap menunggu pembaca berikutnya, dan yang bukan UTF-8 ditolak.
     #[cfg(not(target_arch = "wasm32"))]

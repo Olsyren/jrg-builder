@@ -18,9 +18,11 @@ enum Ikat {
 
 /// Satu nama di satu lingkup: aturannya, dan (untuk lokal ber-kata-kunci) tempat deklarasinya
 /// serta apakah ia pernah dibaca — bahan `jrgm lint`.
-struct Entri { ikat: Ikat, deklarasi: Option<Span>, dibaca: bool }
+struct Entri { ikat: Ikat, deklarasi: Option<Span>, dibaca: bool, tipe: Option<String>, f32: Option<super::TypeExpr> }
 
 pub struct Pemeriksa {
+    /// `JRG_F32=1`: lacak anotasi `f32` untuk N2 (`AssignStmt::bentuk_f32`).
+    f32: bool,
     /// Tumpukan lingkup. Nama yang sama di lingkup lebih dalam MENUTUPI yang
     /// di luar (shadowing), jadi `let x = 1` di dalam blok tidak membuat
     /// `x` milik luar ikut terkunci.
@@ -51,21 +53,58 @@ pub struct Pemeriksa {
     pub varian_unit: std::collections::HashSet<String>,
     /// Nama varian yang dimiliki lebih dari satu enum berkas ini, dengan pemiliknya.
     pub varian_ganda: HashMap<String, Vec<String>>,
+    /// Tiap varian enum berkas ini dengan enum pertama yang memilikinya (aturan tingkat atas yang sama).
+    pub varian_berkas: HashMap<String, String>,
+    /// Struct berkas ini yang anggotanya PASTI diketahui: field urut abjad (termasuk warisan) dan method (`impl`,
+    /// trait berkas ini, warisan). Yang punya `impl` atas trait modul lain atau induk dari luar tidak ada di sini.
+    pub struktur: HashMap<String, (Vec<String>, Vec<String>)>,
+    /// `x.hantu()`/`x.hantu` atas lokal `let x = T { .. }` yang tipenya pasti — cuma untuk `--periksa`, kalimatnya
+    /// sama dengan yang muncul saat baris itu dijalankan.
+    pub anggota_hilang: Vec<(String, Span)>,
 }
 
 impl Pemeriksa {
     pub fn baru() -> Self {
         Pemeriksa {
+            f32: crate::interpreter::konversi::f32_sungguhan(),
             lingkup: vec![HashMap::new()], tak_dibaca: Vec::new(), pola_lokal: false, galat: Vec::new(), belum_ada: Vec::new(),
             arity: Vec::new(), periksa_arity: false, fungsi_atas: HashMap::new(), jalur_atas: HashMap::new(), aritas_pemakai: Vec::new(),
             tipe_sendiri: std::collections::HashSet::new(),
             varian_unit: ["None".to_string()].into_iter().collect(),
-            varian_ganda: HashMap::new(),
+            varian_ganda: HashMap::new(), varian_berkas: HashMap::new(),
+            struktur: HashMap::new(), anggota_hilang: Vec::new(),
         }
     }
 
     /// Varian yang ditulis telanjang padahal dua enum memilikinya: dulu dua mesin memilih satu
     /// diam-diam (nilai `K` enum terakhir, pola `K` dan `V { .. }` enum pertama).
+    /// Lokal (`let`/`const`/`var`/`:=`) bernama varian telanjang: pola dan ekspresi membaca dua hal — ditolak.
+    fn tabrak_varian(&mut self, nama: &str, kw: &str, span: Span) {
+        if let Some(tipe) = self.varian_berkas.get(nama) {
+            self.galat.push((super::pesan_nama_varian(nama, tipe, kw), span));
+        }
+    }
+
+    /// `tabrak_varian` atas tiap pengikat sebuah pola, bersarang juga (`let (A, y)`, `y, A := ..`; AGI-20261215-07).
+    /// Varian unit di dalam pola MENGUJI, bukan mengikat — kecuali `let K = ..` telanjang yang ditulis pemakai (`wajib`).
+    fn tabrak_varian_pola(&mut self, p: &Pattern, kw: &str, wajib: bool) {
+        match p {
+            Pattern::Ident { name, span, .. } => {
+                if wajib || !self.varian_unit.contains(name) { self.tabrak_varian(name, kw, *span) }
+            }
+            Pattern::Binding { name, inner, span } => { self.tabrak_varian(name, kw, *span); self.tabrak_varian_pola(inner, kw, false) }
+            Pattern::Tuple { elems, .. } => for e in elems { self.tabrak_varian_pola(e, kw, false) },
+            Pattern::Struct { fields, .. } => for f in fields { self.tabrak_varian_pola(&f.pat, kw, false) },
+            Pattern::Enum { inner: Some(i), .. } | Pattern::Ref { inner: i, .. } => self.tabrak_varian_pola(i, kw, false),
+            Pattern::Or { pats, .. } => for q in pats { self.tabrak_varian_pola(q, kw, false) },
+            Pattern::Array { before, rest, after, span } => {
+                for x in before.iter().chain(after) { self.tabrak_varian_pola(x, kw, false) }
+                if let Some(Some(n)) = rest { self.tabrak_varian(n, kw, *span) }
+            }
+            _ => {}
+        }
+    }
+
     fn cek_ganda(&mut self, nama: &str, span: Span) {
         if let Some(pemilik) = self.varian_ganda.get(nama) {
             self.galat.push((format!(
@@ -99,8 +138,30 @@ impl Pemeriksa {
 
     fn ikat_di(&mut self, nama: &str, k: Ikat, deklarasi: Option<Span>) {
         let lama = self.lingkup.last_mut()
-            .and_then(|l| l.insert(nama.to_string(), Entri { ikat: k, deklarasi, dibaca: false }));
+            .and_then(|l| l.insert(nama.to_string(), Entri { ikat: k, deklarasi, dibaca: false, tipe: None, f32: None }));
         if let Some(e) = lama { self.catat_tak_dibaca(nama.to_string(), &e) }
+    }
+
+    /// N2 rencana pecahan: catat anotasi `f32` nama yang BARU diikat di lingkup teratas (cuma di bawah `JRG_F32=1`).
+    fn anotasi_f32(&mut self, nama: &str, ty: Option<&super::TypeExpr>) {
+        if let Some(t) = ty.filter(|t| self.f32 && crate::interpreter::konversi::memuat_f32(t)) {
+            if let Some(e) = self.lingkup.last_mut().and_then(|l| l.get_mut(nama)) { e.f32 = Some(t.clone()); }
+        }
+    }
+
+    /// Anotasi `f32` untuk sasaran `t` (nama, `x[i]`, `t.0`, bertingkat) menurut deklarasi akarnya yang terlihat.
+    fn bentuk_sasaran(&self, t: &Expr) -> Option<super::TypeExpr> {
+        use crate::interpreter::konversi as k;
+        match t {
+            Expr::Ident(n, _) => self.lingkup.iter().rev().find_map(|l| l.get(n.as_str())).and_then(|e| e.f32.clone()),
+            Expr::Index { obj, .. } => self.bentuk_sasaran(obj)
+                .and_then(|ty| k::elemen_anotasi(&ty).or_else(|| k::nilai_dict(&ty)).cloned()),
+            Expr::Field { obj, field, .. } => match (self.bentuk_sasaran(obj)?, field.parse::<usize>()) {
+                (super::TypeExpr::Tuple(ts), Ok(i)) => ts.get(i).cloned(),
+                _ => None,
+            },
+            _ => None,
+        }.filter(k::memuat_f32)
     }
 
     fn cari(&self, nama: &str) -> Option<Ikat> {
@@ -247,7 +308,7 @@ impl Pemeriksa {
         for it in items {
             match it {
                 Item::Const(c) => self.ikat(&c.name, Ikat::Mengikat(c.kata)),
-                Item::Var(v) => self.ikat(&v.name, Ikat::BisaUbah),
+                Item::Var(v) => { self.ikat(&v.name, Ikat::BisaUbah); self.anotasi_f32(&v.name, v.ty.as_ref()); }
                 _ => {}
             }
         }
@@ -263,6 +324,15 @@ impl Pemeriksa {
                 Item::Trait(t) => for x in &t.items {
                     let (TraitItem::Method(m) | TraitItem::DefaultMethod(m)) = x;
                     self.fungsi(m);
+                },
+                // Nilai bawaan field juga ekspresi yang dijalankan (AGI-20261201-21).
+                Item::Struct(st) => for f in &st.fields {
+                    if let Some(d) = &f.default { self.masuk(); self.ekspr(d); self.keluar() }
+                },
+                Item::Enum(en) => for v in &en.variants {
+                    if let crate::parser::EnumVariantKind::Struct(fs) = &v.kind {
+                        for f in fs { if let Some(d) = &f.default { self.masuk(); self.ekspr(d); self.keluar() } }
+                    }
                 },
                 _ => {}
             }
@@ -296,22 +366,36 @@ impl Pemeriksa {
         match s {
             Stmt::Let(l) => {
                 self.ekspr(&l.init);
+                let lt = l.lifetime.as_deref();
+                let kw = if lt == Some(super::ekspresi::PENANDA_BONGKAR_PENDEK) { ":=" } else { "let" };
+                self.tabrak_varian_pola(&l.pattern, kw, lt != Some(super::ekspresi::PENANDA_LET_ELSE));
                 let k = if l.is_mut { Ikat::BisaUbah } else { Ikat::Mengikat("let") };
                 self.pola_lokal = true;
                 self.ikat_pola(&l.pattern, k);
                 self.pola_lokal = false;
+                if let Pattern::Ident { name, .. } = &l.pattern { self.anotasi_f32(name, l.ty.as_ref()); }
+                // `let x = T { .. }` atas struct berkas ini: tipe `x` pasti selama namanya tidak dibayangi.
+                if let (false, Pattern::Ident { name, .. }, Expr::Struct { ty: super::TypeExpr::Named(nt), .. })
+                    = (l.is_mut, &l.pattern, &*l.init) {
+                    if nt.package.is_none() && nt.modul.is_none() && self.struktur.contains_key(&nt.name) {
+                        if let Some(e) = self.lingkup.last_mut().and_then(|l| l.get_mut(name)) { e.tipe = Some(nt.name.clone()); }
+                    }
+                }
             }
             Stmt::Var(v) => {
                 if let Some(i) = &v.init { self.ekspr(i) }
+                self.tabrak_varian(&v.name, "var", v.span);
                 self.ikat_di(&v.name, Ikat::BisaUbah, Some(v.span));
+                self.anotasi_f32(&v.name, v.ty.as_ref());
             }
             Stmt::Const(c) => {
                 self.ekspr(&c.value);
+                self.tabrak_varian(&c.name, "const", c.span);
                 self.ikat_di(&c.name, Ikat::Mengikat("const"), Some(c.span));
             }
             Stmt::ShortDecl(sd) => {
                 for v in &sd.values { self.ekspr(v) }
-                for n in &sd.names { self.ikat_di(n, Ikat::BisaUbah, Some(sd.span)) }
+                for n in &sd.names { self.tabrak_varian(n, ":=", sd.span); self.ikat_di(n, Ikat::BisaUbah, Some(sd.span)) }
             }
             Stmt::Assign(a) => self.penugasan(a),
             Stmt::Expr(e) => self.ekspr(e),
@@ -332,7 +416,10 @@ impl Pemeriksa {
                 self.keluar();
             }
             Stmt::Defer(d) => self.ekspr(&d.expr),
-            Stmt::Select(sel) => for c in &sel.cases { self.pilih(c) },
+            Stmt::Select(sel) => {
+                for c in &sel.cases { self.pilih(c) }
+                if let Some(d) = &sel.default { self.blok(d) }
+            }
             Stmt::Fn(f) => self.fungsi(f),
             Stmt::Break(_) | Stmt::Continue(_) | Stmt::Error(_) => {}
         }
@@ -340,6 +427,12 @@ impl Pemeriksa {
 
     fn penugasan(&mut self, a: &AssignStmt) {
         for v in &a.values { self.ekspr(v) }
+        if self.f32 && a.targets.len() == 1 && a.values.len() == 1 {
+            if let Some(t) = self.bentuk_sasaran(&a.targets[0]) {
+                let _ = a.bentuk_f32.set(t);
+                crate::interpreter::konversi::tandai_tugas_f32();
+            }
+        }
         for t in &a.targets {
             // `_ = …` membuang nilainya; `_ += 1` dan `_[0] = 1` MEMBACA `_`.
             if let Some(("_", span)) = Self::akar(t) {
@@ -381,6 +474,7 @@ impl Pemeriksa {
             // menguncinya tidak melindungi siapa pun. Alasan lengkapnya di
             // kepala berkas ini. `mut` di sini diterima dan tidak berpengaruh.
             self.ikat_pola(&p.pattern, Ikat::BisaUbah);
+            if let Pattern::Ident { name, .. } = &p.pattern { self.anotasi_f32(name, Some(&p.ty)); }
             if let Some(d) = &p.default { self.ekspr(d) }
         }
     }
@@ -511,9 +605,40 @@ impl Pemeriksa {
         }
     }
 
+    /// `x.m(..)` atau `x.f` atas lokal bertipe struct pasti yang tidak punya anggota itu.
+    fn cek_anggota(&mut self, e: &Expr) {
+        let (obj, nama, panggil, span) = match e {
+            Expr::Method { obj, method, span, .. } => (obj, method, true, *span),
+            Expr::Field { obj, field, span } => (obj, field, false, *span),
+            _ => return,
+        };
+        let Expr::Ident(x, _) = obj.as_ref() else { return };
+        let Some(tipe) = self.lingkup.iter().rev().find_map(|l| l.get(x)).and_then(|e| e.tipe.clone()) else { return };
+        let Some((field, metode)) = self.struktur.get(&tipe) else { return };
+        let ada_field = field.iter().any(|f| f == nama);
+        let ada_metode = metode.iter().any(|m| m == nama) || (panggil && nama == "to_string");
+        let pesan = if panggil {
+            // Field bernama itu (isinya fungsi atau bukan) punya kalimatnya sendiri saat jalan: dilewati.
+            if ada_metode || ada_field { return }
+            None
+        } else if ada_field {
+            return
+        } else if ada_metode {
+            Some(crate::interpreter::galat_index::metode_tanpa_kurung(&tipe, nama))
+        } else { None };
+        let pesan = pesan.unwrap_or_else(|| {
+            let tambahan = if field.is_empty() { String::new() }
+                else { format!(" (kalau maksudnya field/key, yang ada: {})", field.join(", ")) };
+            let saran = crate::diag::saran_nama_terdekat(nama, metode.iter().map(|s| s.as_str()));
+            crate::interpreter::pesan_method_tak_ada(&format!("struct {}", tipe), nama, &tambahan, saran.as_deref())
+        });
+        self.anggota_hilang.push((pesan, span));
+    }
+
     fn ekspr(&mut self, e: &Expr) {
         self.cek_arity(e);
         self.cek_aritas_pemakai(e);
+        self.cek_anggota(e);
         match e {
             Expr::Closure { params, body, .. } => {
                 self.masuk();
@@ -555,7 +680,7 @@ impl Pemeriksa {
                 if let Some(l) = lo { self.ekspr(l) }
                 if let Some(h) = hi { self.ekspr(h) }
             }
-            Expr::MakeChan { .. } => {}
+            Expr::MakeChan { cap, .. } => if let Some(c) = cap { self.ekspr(c) },
             Expr::Send { chan, val, .. } => { self.ekspr(chan); self.ekspr(val) }
             Expr::Recv { chan, .. } => self.ekspr(chan),
             Expr::Template { parts, .. } => for p in parts {

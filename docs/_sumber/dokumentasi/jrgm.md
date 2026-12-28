@@ -40,8 +40,8 @@ bantu = { path = "../bantu" }
 
 | Perintah | Gunanya |
 |---|---|
-| `jrgm run [--vm] [--watch]` | jalankan proyek; `--watch` mengulang tiap ada yang berubah |
-| `jrgm test [--filter kata] [--vm]` | jalankan tes di `tests/*.jrg` |
+| `jrgm run [--vm \| --jit] [--watch]` | jalankan proyek; `--jit` lewat VM yang mengompilasi bagian panas, `--watch` mengulang tiap ada yang berubah |
+| `jrgm test [--filter kata] [--vm \| --jit]` | jalankan tes di `tests/*.jrg` |
 | `jrgm build` | periksa semua berkas proyek dan dependensinya |
 | `jrgm check` | periksa titik masuk saja |
 | `jrgm fmt [--check]` | rapikan spasi dan indentasi tiap berkas |
@@ -50,6 +50,7 @@ bantu = { path = "../bantu" }
 | `jrgm clean` | hapus hasil bangun |
 | `jrgm lsp` | server bahasa untuk editor |
 | `jrgm apk`, `jrgm kunci`, `jrgm siapkan android` | aplikasi Android, lihat [Aplikasi Android](android.html) |
+| `jrgm language [en \| id]` | bahasa pesan JRG untuk semua jalan berikutnya (lihat [Diagnostik](diagnostik.html)) |
 
 ## Tes
 
@@ -91,7 +92,9 @@ peringatan: `x` diberi nilai tapi tidak pernah dibaca
 ```
 
 Peringatannya: import yang tidak dipakai, fungsi yang tidak pernah dipanggil, variabel yang tidak pernah dibaca,
-literal bulat di tempat pecahan, dan berkas yang belum rapi. `--ketat` membuat peringatan menggagalkan perintahnya.
+literal bulat di tempat pecahan, berkas yang belum rapi, SQL `dok::db_*` yang disusun dari data dengan `+` atau
+templat (pakai `?` dan daftar parameter), dan `proses::` yang menjalankan teks lewat `sh -c` (serahkan program dan
+argumennya terpisah). `--ketat` membuat peringatan menggagalkan perintahnya.
 
 ## Dependensi
 

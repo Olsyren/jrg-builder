@@ -17,14 +17,19 @@ impl Codegen {
         }
         if let Expr::Range { lo, hi, inclusive, .. } = iter {
             let lo_v = match lo {
-                Some(e) => self.codegen_expr(e, Some(&JrgType::I64))?,
-                None => Val { text: "0".into(), ty: JrgType::I64 },
+                Some(e) => self.codegen_expr(e, Some(&JrgType::int_bawaan()))?,
+                None => Val { text: "0".into(), ty: JrgType::int_bawaan() },
             };
             let hi_v = match hi {
                 Some(e) => self.codegen_expr(e, Some(&lo_v.ty))?,
                 None => return Err("range tanpa batas atas tidak didukung".into()),
             };
-            let hi_v = self.coerce(&hi_v, &lo_v.ty);
+            // Dua batas bertipe bulat lain disamakan ke tipe yang memuat keduanya, bukan `hi` dipotong ke tipe `lo`
+            // (`(0 as u8)..300` dulu berputar 44 kali) — AGI-20261120-13.
+            let (lo_v, hi_v) = match Self::int_bersama(&lo_v.ty, &hi_v.ty) {
+                Some(t) => (self.coerce_longgar(&lo_v, &t), self.coerce_longgar(&hi_v, &t)),
+                None => { let h = self.coerce(&hi_v, &lo_v.ty); (lo_v, h) }
+            };
             return self.codegen_counting_loop(vars, lo_v, hi_v, *inclusive, body, label);
         }
         self.slot_bulat_gagal = None;
@@ -37,6 +42,19 @@ impl Codegen {
             && crate::interpreter::capture::blok_cuma_membaca(body, &vars[1])
             && !crate::interpreter::capture::blok_menulis(body, Self::nama_akar(iter).unwrap_or(""));
         if iv.ty == JrgType::Any { return self.for_bertag(vars, &iv, body, label); }
+        // Badan yang menulis ke yang diiterasi melihat salinan awalnya, seperti acuan (AGI-20261120-13).
+        // Juga `var` modul yang badan bisa tulis TIDAK langsung, lewat fungsi yang dipanggilnya (AGI-20261202-04).
+        let tak_langsung = matches!(iv.ty, JrgType::Slice(_)) && self.akar_var_modul(iter)
+            && self.bisa_menulis_akar(iter, &Expr::Block(body.clone()));
+        // Lokal yang ditangkap closure bisa ditulis lewat panggilan closure itu di badan (AGI-20261202-07).
+        let lewat_closure = Self::nama_akar(iter).is_some_and(|n| self.tangkapan.contains(n) && self.lookup_local(n).is_some())
+            && crate::interpreter::capture::ada_panggilan(&Expr::Block(body.clone()));
+        let iv = if matches!(iv.ty, JrgType::Slice(_)) && (tak_langsung || lewat_closure
+            || crate::interpreter::capture::blok_menulis(body, Self::nama_akar(iter).unwrap_or("\u{0}"))) {
+            // Elemen berpenyangga (`[][]int`) ikut disalin: salinan dangkal masih berbagi isi dalamnya.
+            let dalam = matches!(&iv.ty, JrgType::Slice(e) if self.butuh_salin(e));
+            if dalam { self.salin_dalam(&iv) } else { self.salin_slice(&iv) }
+        } else { iv };
         self.for_atas(vars, iv, body, label, menumpang)
     }
 
@@ -82,7 +100,7 @@ impl Codegen {
                     let (p, l) = self.split_str(&sv);
                     self.jumlah_karakter(&p, &l)
                 }
-                _ => self.buka_any(x, &JrgType::I64, nol)?.text,
+                _ => self.buka_any(x, &JrgType::int_bawaan(), nol)?.text,
             };
             self.emit(format!("store i64 {}, ptr {}", n, n_slot));
             self.terminate(format!("br label %{}", siap));
@@ -99,13 +117,13 @@ impl Codegen {
             self.fresh_label("fb.pasca."), self.fresh_label("fb.usai."));
         self.terminate(format!("br label %{}", cek));
         self.start_block(cek.clone());
-        let (iv, nv, c) = (self.load_place(&i_slot, &JrgType::I64), self.load_place(&n_slot, &JrgType::I64), self.fresh("fbc."));
+        let (iv, nv, c) = (self.load_place(&i_slot, &JrgType::lebar_mesin()), self.load_place(&n_slot, &JrgType::lebar_mesin()), self.fresh("fbc."));
         self.emit(format!("{} = icmp slt i64 {}, {}", c, iv.text, nv.text));
         self.terminate(format!("br i1 {}, label %{}, label %{}", c, badan, usai));
 
         self.start_block(badan);
         let (k_slot, v_slot) = (self.alloca_typed("fbk.", &JrgType::Any), self.alloca_typed("fbv.", &JrgType::Any));
-        let i = self.load_place(&i_slot, &JrgType::I64);
+        let i = self.load_place(&i_slot, &JrgType::lebar_mesin());
         let isi = self.fresh_label("fb.isi.");
         let label_ambil: Vec<String> = golongan.iter().map(|_| self.fresh_label("fb.ambil.")).collect();
         let kasus: Vec<String> = golongan.iter().zip(&label_ambil).map(|(t, l)| format!("i32 {}, label %{}", t, l)).collect();
@@ -136,12 +154,12 @@ impl Codegen {
                     self.ensure_extern("declare i32 @jrg_str_next_char(ptr, i64, i64, ptr, ptr)", "jrg_str_next_char");
                     let sv = self.load_place(&s_slot, &JrgType::Str);
                     let (p, l) = self.split_str(&sv);
-                    let off = self.load_place(&off_slot, &JrgType::I64);
+                    let off = self.load_place(&off_slot, &JrgType::lebar_mesin());
                     let (cp_slot, no_slot) = (self.alloca_raw("fbcp.", "i32", Some(4)), self.alloca_raw("fbno.", "i64", Some(8)));
                     let r = self.fresh("fbr.");
                     self.emit(format!("{} = call i32 @jrg_str_next_char(ptr {}, i64 {}, i64 {}, ptr {}, ptr {})",
                         r, p, l, off.text, cp_slot, no_slot));
-                    let no = self.load_place(&no_slot, &JrgType::I64);
+                    let no = self.load_place(&no_slot, &JrgType::lebar_mesin());
                     self.emit(format!("store i64 {}, ptr {}", no.text, off_slot));
                     let cp = self.load_place(&cp_slot, &JrgType::Rune);
                     (ik.clone(), self.kotak_any(&cp, nol)?)
@@ -164,14 +182,14 @@ impl Codegen {
             let s = self.alloca_local(nama, JrgType::Any);
             self.emit(format!("store %JrgAny {}, ptr {}", v.text, s));
         }
-        self.push_loop(LoopCtx { label: label.clone(), continue_bb: pasca.clone(), break_bb: usai.clone() });
-        self.codegen_stmt_block(body)?;
+        self.push_loop(LoopCtx { label: label.clone(), continue_bb: pasca.clone(), break_bb: usai.clone(), langkah: None });
+        self.badan_loop(body)?;
         self.pop_loop();
         self.pop_scope();
         if !self.is_terminated() { self.terminate(format!("br label %{}", pasca)); }
 
         self.start_block(pasca);
-        let iv3 = self.load_place(&i_slot, &JrgType::I64);
+        let iv3 = self.load_place(&i_slot, &JrgType::lebar_mesin());
         let inc = self.fresh("fbinc.");
         self.emit(format!("{} = add i64 {}, 1", inc, iv3.text));
         self.emit(format!("store i64 {}, ptr {}", inc, i_slot));
@@ -193,7 +211,7 @@ impl Codegen {
                 let base = self.spill_to_place(&iv);
                 let bp = self.fresh("frab.");
                 self.emit(format!("{} = getelementptr {}, ptr {}, i64 0, i64 0", bp, iv.ty.llvm_ty(), base));
-                self.codegen_for_elems(vars, &bp, &elem, Val { text: n.to_string(), ty: JrgType::I64 }, body, label, menumpang)
+                self.codegen_for_elems(vars, &bp, &elem, Val { text: n.to_string(), ty: JrgType::lebar_mesin() }, body, label, menumpang)
             }
             JrgType::Slice(elem) => {
                 let base = self.spill_to_place(&iv);
@@ -205,7 +223,7 @@ impl Codegen {
                 self.emit(format!("{} = getelementptr %JrgSlice, ptr {}, i32 0, i32 1", lfield, base));
                 let lenv = self.fresh("frslv.");
                 self.emit(format!("{} = load i64, ptr {}", lenv, lfield));
-                self.codegen_for_elems(vars, &dataptr, &elem, Val { text: lenv, ty: JrgType::I64 }, body, label, menumpang)
+                self.codegen_for_elems(vars, &dataptr, &elem, Val { text: lenv, ty: JrgType::lebar_mesin() }, body, label, menumpang)
             }
             JrgType::Str => self.codegen_for_str_chars(vars, &iv, body, label),
             JrgType::Dict(vty) => self.codegen_for_dict(vars, &iv, &vty, body, label),
@@ -223,6 +241,18 @@ impl Codegen {
                 h.map(|_| ())
             }
         }
+    }
+
+    /// Tempat nama loop rentang. Yang tertangkap closure tinggal di kotak arena, yang harus lahir DI DALAM badan supaya ikut
+    /// dipulihkan (#1596): slotnya bernama tersembunyi, dan `let` di kepala badan yang membuat kotaknya.
+    fn nama_rentang(&mut self, nama: &str, ty: &JrgType, body: &Block, kotak: &mut Vec<Stmt>) -> String {
+        if *ty != JrgType::int_bawaan() || !self.tangkapan.contains(nama) { return self.alloca_local(nama, ty.clone()); }
+        let (asal, span) = (format!("{}%", nama), body.span);
+        let s = self.alloca_typed("local.", ty);
+        self.define_local(&asal, s.clone(), ty.clone());
+        kotak.push(Stmt::Let(LetStmt { is_mut: true, ownership: None, pattern: Pattern::Ident { name: nama.to_string(), is_mut: true, span },
+            ty: Some(TypeExpr::Primitive(PrimTy::Int)), init: Box::new(Expr::Ident(asal, span)), lifetime: None, span }));
+        s
     }
 
     pub(crate) fn codegen_counting_loop(&mut self, vars: &[Ident], lo: Val, hi: Val, inclusive: bool,
@@ -248,30 +278,60 @@ impl Codegen {
 
         self.start_block(body_lbl);
         self.push_scope();
+        let mut kotak: Vec<Stmt> = Vec::new();
         let curv2 = self.load_place(&idx_slot, &ity);
-        // Nama pertama adalah INDEKS (`cur - lo`), nama kedua nilainya — aturan acuan:
-        // `for i in 5..8` → 0 1 2. Untuk `lo` literal 0 keduanya sama, jadi IR-nya tetap.
+        // Nama pertama INDEKS (`cur - lo`, `for i in 5..8` → 0 1 2), nama kedua nilainya. Indeksnya `int` (i64), bukan
+        // tipe rentangnya: `(-100 as i8)..(100 as i8)` dulu memberi indeks i8 yang meluap jadi negatif (AGI-20261119-47).
         if !vars.is_empty() && vars[0] != "_" {
-            let idx = if lo.text == "0" { curv2.text.clone() } else {
+            let lebar = |cg: &mut Self, t: &str| -> String {
+                if ity == JrgType::I64 || ity == JrgType::U64 { return t.to_string(); }
+                let r = cg.fresh("frx.");
+                let op = if ity.is_signed_int() { "sext" } else { "zext" };
+                cg.emit(format!("{} = {} {} {} to i64", r, op, ity.llvm_ty(), t));
+                r
+            };
+            let lebar128 = ity.int_bits().is_some_and(|b| b > 64);
+            let idx = if lo.text == "0" && (ity == JrgType::I64 || ity == JrgType::U64) { curv2.text.clone() } else if lebar128 {
+                // `i128`/`u128`: selisih dihitung di 128 bit lalu dipotong — melewati 2^63 butuh 2^63 putaran, jadi
+                // selalu muat (dulu `sext i128 to i64` membuat clang gagal).
                 let d = self.fresh("fri.");
                 self.emit(format!("{} = sub {} {}, {}", d, ity.llvm_ty(), curv2.text, lo.text));
+                let t = self.fresh("fri.");
+                self.emit(format!("{} = trunc {} {} to i64", t, ity.llvm_ty(), d));
+                t
+            } else {
+                let (c, l) = (lebar(self, &curv2.text), lebar(self, &lo.text));
+                let d = self.fresh("fri.");
+                self.emit(format!("{} = sub i64 {}, {}", d, c, l));
                 d
             };
-            let s = self.alloca_local(&vars[0], ity.clone());
-            self.emit(format!("store {} {}, ptr {}", ity.llvm_ty(), idx, s));
+            let idx_ty = if ity == JrgType::U64 { ity.clone() } else { JrgType::I64 };
+            let s = self.nama_rentang(&vars[0], &idx_ty, body, &mut kotak);
+            self.emit(format!("store {} {}, ptr {}", idx_ty.llvm_ty(), idx, s));
         }
         if vars.len() == 2 && vars[1] != "_" {
-            let s = self.alloca_local(&vars[1], ity.clone());
+            let s = self.nama_rentang(&vars[1], &ity, body, &mut kotak);
             self.emit(format!("store {} {}, ptr {}", ity.llvm_ty(), curv2.text, s));
         }
-        self.push_loop(LoopCtx { label: label.clone(), continue_bb: post_lbl.clone(), break_bb: end_lbl.clone() });
-        self.codegen_stmt_block(body)?;
+        self.push_loop(LoopCtx { label: label.clone(), continue_bb: post_lbl.clone(), break_bb: end_lbl.clone(), langkah: None });
+        if kotak.is_empty() { self.badan_loop(body)?; } else {
+            kotak.extend(body.stmts.iter().cloned());
+            self.badan_loop(&Block { stmts: kotak, tail: body.tail.clone(), span: body.span })?;
+        }
         self.pop_loop();
         self.pop_scope();
         if !self.is_terminated() { self.terminate(format!("br label %{}", post_lbl)); }
 
         self.start_block(post_lbl);
         let curv3 = self.load_place(&idx_slot, &ity);
+        // `..=` sampai batas atas tipenya (`255 as u8`): sesudah `hi`, `+ 1` membungkus dan `<= hi` tetap benar —
+        // loop tak berujung. Berhenti di `hi` sebelum menambah (AGI-20261119-47).
+        if inclusive {
+            let (habis, lanjut) = (self.fresh("frh."), self.fresh_label("forr.tambah."));
+            self.emit(format!("{} = icmp eq {} {}, {}", habis, ity.llvm_ty(), curv3.text, hi.text));
+            self.terminate(format!("br i1 {}, label %{}, label %{}", habis, end_lbl, lanjut));
+            self.start_block(lanjut);
+        }
         let nextv = self.fresh("frn.");
         self.emit(format!("{} = add {} {}, 1", nextv, ity.llvm_ty(), curv3.text));
         self.emit(format!("store {} {}, ptr {}", ity.llvm_ty(), nextv, idx_slot));
@@ -293,26 +353,26 @@ impl Codegen {
         self.terminate(format!("br label %{}", cond_lbl));
 
         self.start_block(cond_lbl.clone());
-        let curv = self.load_place(&idx_slot, &JrgType::I64);
+        let curv = self.load_place(&idx_slot, &JrgType::lebar_mesin());
         let cmp = self.fresh("fec.");
         self.emit(format!("{} = icmp slt i64 {}, {}", cmp, curv.text, len.text));
         self.terminate(format!("br i1 {}, label %{}, label %{}", cmp, body_lbl, end_lbl));
 
         self.start_block(body_lbl);
         self.push_scope();
-        let curv2 = self.load_place(&idx_slot, &JrgType::I64);
+        let curv2 = self.load_place(&idx_slot, &JrgType::lebar_mesin());
         let ep = self.fresh("fee.");
         self.emit(format!("{} = getelementptr {}, ptr {}, i64 {}", ep, elem.llvm_ty(), base_ptr, curv2.text));
         let ev = self.load_place(&ep, elem);
         if vars.len() == 1 {
             if vars[0] != "_" {
-                let s = self.alloca_local(&vars[0], JrgType::I64);
-                self.emit(format!("store i64 {}, ptr {}", curv2.text, s));
+                let s = self.alloca_local(&vars[0], JrgType::int_bawaan());
+                self.emit(format!("store {} {}, ptr {}", JrgType::INT_LL, curv2.text, s));
             }
         } else {
             if vars[0] != "_" {
-                let s = self.alloca_local(&vars[0], JrgType::I64);
-                self.emit(format!("store i64 {}, ptr {}", curv2.text, s));
+                let s = self.alloca_local(&vars[0], JrgType::int_bawaan());
+                self.emit(format!("store {} {}, ptr {}", JrgType::INT_LL, curv2.text, s));
             }
             if vars[1] != "_" {
                 // Elemen yang memuat penyangga adalah nilai baru bagi badannya, kecuali
@@ -324,14 +384,14 @@ impl Codegen {
                 if *elem != JrgType::Unit { self.emit(format!("store {} {}, ptr {}", elem.llvm_ty(), ev.text, s)); }
             }
         }
-        self.push_loop(LoopCtx { label: label.clone(), continue_bb: post_lbl.clone(), break_bb: end_lbl.clone() });
-        self.codegen_stmt_block(body)?;
+        self.push_loop(LoopCtx { label: label.clone(), continue_bb: post_lbl.clone(), break_bb: end_lbl.clone(), langkah: None });
+        self.badan_loop(body)?;
         self.pop_loop();
         self.pop_scope();
         if !self.is_terminated() { self.terminate(format!("br label %{}", post_lbl)); }
 
         self.start_block(post_lbl);
-        let curv3 = self.load_place(&idx_slot, &JrgType::I64);
+        let curv3 = self.load_place(&idx_slot, &JrgType::lebar_mesin());
         let nextv = self.fresh("fen.");
         self.emit(format!("{} = add i64 {}, 1", nextv, curv3.text));
         self.emit(format!("store i64 {}, ptr {}", nextv, idx_slot));
@@ -358,7 +418,7 @@ impl Codegen {
 
         // Bita ASCII didekode langsung di sini; selain itu lewat runtime. Dulu tiap karakter satu panggilan.
         self.start_block(cond_lbl.clone());
-        let offv = self.load_place(&off_slot, &JrgType::I64);
+        let offv = self.load_place(&off_slot, &JrgType::lebar_mesin());
         let cpslot = self.alloca_raw("fscp.", "i32", Some(4));
         let noffslot = self.alloca_raw("fsno.", "i64", Some(8));
         let (ada, l_cek, l_ascii, l_lambat) = (self.fresh("fsada."), self.fresh_label("fs.cek."),
@@ -389,32 +449,32 @@ impl Codegen {
         self.start_block(body_lbl);
         self.push_scope();
         let cpv = self.load_place(&cpslot, &JrgType::I32);
-        let idxv = self.load_place(&idx_slot, &JrgType::I64);
+        let idxv = self.load_place(&idx_slot, &JrgType::lebar_mesin());
         if vars.len() == 1 {
             if vars[0] != "_" {
-                let s = self.alloca_local(&vars[0], JrgType::I64);
-                self.emit(format!("store i64 {}, ptr {}", idxv.text, s));
+                let s = self.alloca_local(&vars[0], JrgType::int_bawaan());
+                self.emit(format!("store {} {}, ptr {}", JrgType::INT_LL, idxv.text, s));
             }
         } else {
             if vars[0] != "_" {
-                let s = self.alloca_local(&vars[0], JrgType::I64);
-                self.emit(format!("store i64 {}, ptr {}", idxv.text, s));
+                let s = self.alloca_local(&vars[0], JrgType::int_bawaan());
+                self.emit(format!("store {} {}, ptr {}", JrgType::INT_LL, idxv.text, s));
             }
             if vars[1] != "_" {
                 let s = self.alloca_local(&vars[1], JrgType::Rune);
                 self.emit(format!("store i32 {}, ptr {}", cpv.text, s));
             }
         }
-        self.push_loop(LoopCtx { label: label.clone(), continue_bb: post_lbl.clone(), break_bb: end_lbl.clone() });
-        self.codegen_stmt_block(body)?;
+        self.push_loop(LoopCtx { label: label.clone(), continue_bb: post_lbl.clone(), break_bb: end_lbl.clone(), langkah: None });
+        self.badan_loop(body)?;
         self.pop_loop();
         self.pop_scope();
         if !self.is_terminated() { self.terminate(format!("br label %{}", post_lbl)); }
 
         self.start_block(post_lbl);
-        let nov = self.load_place(&noffslot, &JrgType::I64);
+        let nov = self.load_place(&noffslot, &JrgType::lebar_mesin());
         self.emit(format!("store i64 {}, ptr {}", nov.text, off_slot));
-        let idxv2 = self.load_place(&idx_slot, &JrgType::I64);
+        let idxv2 = self.load_place(&idx_slot, &JrgType::lebar_mesin());
         let nidx = self.fresh("fsni.");
         self.emit(format!("{} = add i64 {}, 1", nidx, idxv2.text));
         self.emit(format!("store i64 {}, ptr {}", nidx, idx_slot));

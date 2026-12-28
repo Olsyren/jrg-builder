@@ -337,7 +337,7 @@ fn jrgc_android(abi: &Abi, alat: &Alat, verbose: bool) -> Result<PathBuf, String
         }
     };
     if perlu {
-        if verbose { eprintln!("[jrgc] membangun jrgc untuk {} — beberapa menit, di-cache setelahnya...", abi.nama); }
+        if verbose { crate::ecetak_t!("[jrgc] membangun jrgc untuk {} — beberapa menit, di-cache setelahnya...", abi.nama); }
         let linker = alat.ndk_bin.join(format!("{}{}-clang", abi.clang, API));
         if let Some(k) = crate::host::skrip_tanpa_penafsir(&linker) { return Err(k); }
         let besar = abi.rust.to_uppercase().replace('-', "_");
@@ -405,8 +405,9 @@ fn bangun_abi(ir_path: &Path, kerja: &Path, abi: &Abi, alat: &Alat, opsi: &OpsiA
     jalankan(Command::new(super::find_clang()?).arg(&sasaran).arg("-fPIC").arg(&opt).arg("-c").arg(ir_path).arg("-o").arg(&obj),
              "mengompilasi IR program", verbose)?;
     let c = d.join("pengantar.c");
-    std::fs::write(&c, concat!(include_str!("primitif.c"), "\n", include_str!("korutin.c"), "\n",
-                               include_str!("jaga_stack.c"), "\n", include_str!("android.c")))
+    std::fs::write(&c, concat!(include_str!("primitif.c"), "\n", include_str!("lebar_tabel.h"), include_str!("lebar.c"), "\n", include_str!("korutin.c"), "\n",
+                               include_str!("jaga_stack.c"), "\n", include_str!("android.c"),
+                               "\n", include_str!("ryu.c"), "\n", include_str!("pecahan.c"), "\n", include_str!("pecahan128.c")))
         .map_err(|e| format!("gagal menulis {}: {}", c.display(), e))?;
     let mut objek = vec![obj];
     for (sumber, nama) in [(c, "pengantar.o"), (alat.glue.join("android_native_app_glue.c"), "glue.o")] {
@@ -419,7 +420,7 @@ fn bangun_abi(ir_path: &Path, kerja: &Path, abi: &Abi, alat: &Alat, opsi: &OpsiA
     let mut cmd = Command::new(&ndk_clang);
     cmd.arg(&sasaran).arg("-shared").arg("-o").arg(&so).args(&objek).arg(&runtime);
     let mut pustaka = vec![so.clone()];
-    if super::PAKAI_JEMBATAN.load(std::sync::atomic::Ordering::Relaxed) {
+    if super::jembatan_ditautkan() {
         let linker = alat.ndk_bin.join(format!("{}{}-clang", abi.clang, API));
         if let Some(k) = crate::host::skrip_tanpa_penafsir(&linker) { return Err(k); }
         let lib = super::ensure_jembatan_untuk(verbose, Some((abi.rust, &linker, &alat.ndk_bin.join("llvm-ar"))))
@@ -771,9 +772,7 @@ pub fn bangun(ir: Option<&str>, sumber: &Path, tujuan: &Path, opsi: &OpsiApk, ve
     }
     let ada_ikon = app.ikon.is_some() || app.ikon_depan.is_some();
     let alat = cari_alat()?;
-    let kerja = std::env::temp_dir().join(format!("jrgc-apk-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&kerja);
-    std::fs::create_dir_all(&kerja).map_err(|e| format!("gagal membuat {}: {}", kerja.display(), e))?;
+    let kerja = crate::host::dir_sementara("jrgc-apk").map_err(|e| format!("gagal membuat folder kerja: {}", crate::host::galat_io(&e)))?;
     let hasil = (|| {
         let ir_path = kerja.join("program.ll");
         std::fs::write(&ir_path, ir.unwrap_or("")).map_err(|e| e.to_string())?;

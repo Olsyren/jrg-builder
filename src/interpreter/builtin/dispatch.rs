@@ -85,6 +85,10 @@ impl Interpreter {
                 }
                 _ => {}
             }
+            // P3-muat: larik tidak diseberangkan (jembatan menyalin tiap elemennya, jadi `xs = v.store(xs, i)` di
+            // loop jadi kuadrat). Bentuk yang sah dijawab di sini; tiap galat tetap kalimat VM lewat jembatan.
+            let mut args = args;
+            if let Some(r) = simd_asli(nama, &mut args) { return r; }
             return jembatan_stdlib::panggil(nama, &args);
         }
         // `chan::m(c, ...)` IS `c.m(...)`: satu implementasi untuk dua bentuk.
@@ -113,20 +117,20 @@ impl Interpreter {
                     let s = self.tampil_gabung(&args)?;
                     crate::host::tulis_baris(&s);
                 }
-                crate::host::siram();
+                crate::host::siram_cetak();
                 Ok(Value::Unit)
             }
             FmtWokNoNl => {
                 let s = self.tampil_gabung(&args)?;
                 crate::host::tulis(&s);
-                crate::host::siram();
+                crate::host::siram_cetak();
                 Ok(Value::Unit)
             }
             FmtTok => {
                 if !args.is_empty() {
                     let s = self.tampil_gabung(&args)?;
                     crate::host::tulis(&s);
-                    crate::host::siram();
+                    crate::host::siram_cetak();
                 }
                 let mut line = String::new();
                 match crate::host::baca_baris(&mut line) {
@@ -162,7 +166,8 @@ impl Interpreter {
             // Tanpa argumen DITOLAK, seperti `int()` — dulu `str()` menjawab
             // teks "nil" di sini dan "" di `--vm`.
             ToStr if args.is_empty() => runtime_err!("{}", crate::interpreter::pesan_butuh_nilai("str()")),
-            ToStr   => Ok(Value::teks(format!("{}", fst(&args)))),
+            // Lewat kait `to_string` seperti tiap jalur tampil lain; dulu `Display` polos (temuan Bayu 2026-12-14).
+            ToStr   => { let t = self.tampil_atas(&fst(&args))?; Ok(Value::teks(t)) }
             ToList if args.is_empty() => runtime_err!("{}", crate::interpreter::pesan_butuh_nilai("list()")),
             ToList  => match fst(&args) {
                 Value::Array(a)  => Ok(Value::Array(a)),
@@ -260,10 +265,43 @@ impl Interpreter {
                 }
                 self.call_fn(f, akhir)
             }
-            // Satu-satunya cara kode JRG melempar galat sendiri.
+            // `tangkap(f)`: galat saat jalan di dalam `f` (sesudah `defer`-nya) jadi `Err(Galat)`.
+            Tangkap => {
+                let f = match args.first() {
+                    Some(v) if v.bisa_dipanggil() => v.clone(),
+                    Some(lain) => return runtime_err!("{}", crate::interpreter::tangkap::pesan_bukan_fungsi(&lain.type_name())),
+                    None => return runtime_err!("{}", crate::interpreter::tangkap::pesan_bukan_fungsi("()")),
+                };
+                let wajib = match &f {
+                    Value::Closure { params, .. } => params.len(),
+                    Value::Function(jf) => jf.defaults.iter().filter(|d| d.is_none()).count() - jf.variadic as usize,
+                    _ => 0,
+                };
+                if wajib > 0 { return runtime_err!("{}", crate::interpreter::tangkap::pesan_butuh_argumen(wajib)); }
+                match self.call_fn(f, Vec::new()) {
+                    Ok(v) => Ok(crate::interpreter::ok_value(v)),
+                    Err(Signal::RuntimeError(e)) => {
+                        let r = crate::interpreter::tangkap::rekam(&e.message, e.span);
+                        let mut fields = HashMap::new();
+                        fields.insert("pesan".to_string(), Value::Str(std::sync::Arc::new(r.pesan)));
+                        fields.insert("berkas".to_string(), Value::Str(std::sync::Arc::new(r.berkas)));
+                        fields.insert("baris".to_string(), Value::Int(r.baris));
+                        fields.insert("kolom".to_string(), Value::Int(r.kolom));
+                        let g = Value::Struct { name: crate::interpreter::tangkap::NAMA.to_string(), fields: fields.into() };
+                        Ok(Value::Enum { type_name: "Result".to_string(), variant: "Err".to_string(), payload: Some(Box::new(g)) })
+                    }
+                    Err(lain) => Err(lain),
+                }
+            }
+            // Satu-satunya cara kode JRG melempar galat sendiri; `panik(g)` atas `Galat` melempar ulang.
             Panik => {
                 let pesan = match args.first() {
                     None => "panik() tanpa alasan — sebutkan apa yang salah".to_string(),
+                    Some(Value::Struct { name, fields }) if name == crate::interpreter::tangkap::NAMA => {
+                        let teks = |k: &str| match fields.get(k) { Some(Value::Str(s)) => s.to_string(), _ => String::new() };
+                        let bulat = |k: &str| match fields.get(k) { Some(Value::Int(n)) => *n, _ => 0 };
+                        crate::interpreter::tangkap::pesan_lempar_ulang(&teks("pesan"), &teks("berkas"), bulat("baris"), bulat("kolom"))
+                    }
                     Some(v) => format!("{}", v),
                 };
                 runtime_err!("{}", pesan)
@@ -374,5 +412,64 @@ impl Interpreter {
                  ke salah satu dispatcher.", kind
             ),
         }
+    }
+}
+
+/// Elemen larik interpreter sebagai skalar lajur; `None` = bukan angka/`bool` (biar VM yang menolak).
+fn skalar_lajur(v: &Value) -> Option<crate::simd::Skalar> {
+    Some(match v {
+        Value::F32(f) => crate::simd::Skalar::F32(*f),
+        Value::Float(f) => crate::simd::Skalar::F64(*f),
+        Value::Int(n) => crate::simd::Skalar::Bulat(*n),
+        Value::Bool(b) => crate::simd::Skalar::Bool(*b),
+        _ => return None,
+    })
+}
+
+fn nilai_lajur(s: crate::simd::Skalar) -> Value {
+    match s {
+        crate::simd::Skalar::F32(f) => Value::F32(f),
+        crate::simd::Skalar::F64(f) => Value::Float(f),
+        crate::simd::Skalar::Bulat(n) => Value::Int(n),
+        crate::simd::Skalar::Bool(b) => Value::Bool(b),
+    }
+}
+
+/// `T::load`, `v.store`, `v.to_array` atas nilai interpreter tanpa jembatan — pemeriksaannya tetap
+/// `simd::rentang_muat` dan `Lajur::tulis`, definisi yang juga dipakai stdlib VM.
+pub(crate) fn simd_asli(nama: &str, args: &mut [Value]) -> Option<EvalResult> {
+    let gagal = |m: String| -> EvalResult { Err(Signal::RuntimeError(crate::interpreter::RuntimeError::new(m))) };
+    if let Some(jenis) = nama.strip_suffix("::load").and_then(crate::simd::Jenis::dari_nama) {
+        let [Value::Array(xs), Value::Int(i)] = &*args else { return None };
+        let i = match crate::simd::rentang_muat(jenis, nama, *i, xs.len()) { Ok(i) => i, Err(m) => return Some(gagal(m)) };
+        let mut l = crate::simd::Lajur::nol(jenis);
+        for k in 0..jenis.n as usize {
+            if let Err(m) = l.tulis(k, skalar_lajur(&xs[i + k])?) { return Some(gagal(m)); }
+        }
+        return Some(Ok(Value::Vektor(std::sync::Arc::new(l))));
+    }
+    match (nama, &mut *args) {
+        ("simd::to_array", [Value::Vektor(v)]) => {
+            let isi: Vec<Value> = (0..v.jenis.n as usize).map(|k| nilai_lajur(v.baca(k))).collect();
+            Some(Ok(Value::Array(isi.into())))
+        }
+        ("simd::store", [Value::Vektor(v), Value::Array(xs), Value::Int(i)]) => {
+            if v.jenis.isi == crate::simd::Isi::Penanda { return None; }
+            let apa = format!("{}.store", v.jenis.nama());
+            let i = match crate::simd::rentang_muat(v.jenis, &apa, *i, xs.len()) { Ok(i) => i, Err(m) => return Some(gagal(m)) };
+            let mut baru = Vec::with_capacity(v.jenis.n as usize);
+            for k in 0..v.jenis.n as usize {
+                let e = &xs[i + k];
+                let lama = skalar_lajur(e).filter(|_| !matches!(e, Value::Bool(_)));
+                match crate::simd::nilai_simpan(v.jenis, &apa, i + k, lama, &e.type_name(), v.baca(k)) {
+                    Ok(s) => baru.push(s),
+                    Err(m) => return Some(gagal(m)),
+                }
+            }
+            // `DerefMut` memisahkan larik yang masih dibagi; yang dipindah (`xs = v.store(xs, i)`) ditulis di tempat.
+            for (k, s) in baru.into_iter().enumerate() { xs[i + k] = nilai_lajur(s); }
+            Some(Ok(std::mem::replace(&mut args[1], Value::Unit)))
+        }
+        _ => None,
     }
 }

@@ -20,6 +20,7 @@ mod idx {
     pub const EXCEPTION_OCCURRED: usize = 15;
     pub const EXCEPTION_CLEAR: usize = 17;
     pub const DELETE_LOCAL_REF: usize = 23;
+    pub const NEW_LOCAL_REF: usize = 25;
     pub const GET_STATIC_METHOD_ID: usize = 113;
     pub const CALL_STATIC_OBJECT_A: usize = 116;
     pub const CALL_STATIC_BOOLEAN_A: usize = 119;
@@ -349,10 +350,19 @@ fn id_dari_handle(v: &Value, nama: &str) -> Result<u64, String> {
     }
 }
 
-fn ambil_global(id: u64, nama: &str) -> Result<(*mut c_void, String), String> {
+/// Referensi LOKAL baru atas objek ber-`id`, dibuat selagi tabel terkunci: `jvm::lepas` dari goroutine lain
+/// menghapus referensi global-nya di bawah kunci yang sama, jadi objeknya hidup selama referensi lokal ini dipegang
+/// (dulu penunjuk global dipakai sesudah kunci dilepas, AGI-20261118-10). Pemanggil menghapusnya.
+unsafe fn pinjam_objek(env: Env, id: u64, nama: &str) -> Result<(*mut c_void, String), String> {
     let t = tabel_objek().lock().map_err(|_| "tabel objek terkunci".to_string())?;
     match t.1.get(&id) {
-        Some(o) => Ok((o.global, o.kelas.clone())),
+        Some(o) => {
+            let baru: extern "C" fn(Env, *mut c_void) -> *mut c_void =
+                std::mem::transmute(fungsi(env, idx::NEW_LOCAL_REF));
+            let l = baru(env, o.global);
+            if l.is_null() { return Err(format!("{}: JVM menolak membuat referensi objek (memori habis?)", nama)); }
+            Ok((l, o.kelas.clone()))
+        }
         None => Err(format!(
             "{}: objek Java ini sudah dilepas lewat `jvm::lepas` — sebuah handle \
              yang sudah dilepas tidak boleh dipakai lagi", nama)),
@@ -484,8 +494,20 @@ unsafe fn ke_jvalue(env: Env, tipe: &str, v: &Value, ke: usize, nama: &str)
             }
             Value::Struct { name, .. } if name == "JavaObj" => {
                 let id = id_dari_handle(v, nama)?;
-                let (g, _) = ambil_global(id, nama)?;
-                (JValue { l: g }, None)
+                let (g, kelas) = pinjam_objek(env, id, nama)?;
+                // JNI tidak memeriksa jenis argumen objek: objek kelas lain dibaca di offset yang salah dan JVM
+                // mati SIGSEGV (AGI-20261118-10). Diperiksa `IsInstanceOf` atas kelas di deskriptornya.
+                let cls = cari_kelas(env, &lain[1..lain.len() - 1])?;
+                let cek: extern "C" fn(Env, *mut c_void, *mut c_void) -> u8 =
+                    std::mem::transmute(fungsi(env, idx::IS_INSTANCE_OF));
+                let cocok = cek(env, g, cls) != 0;
+                hapus_lokal(env, cls);
+                if !cocok {
+                    hapus_lokal(env, g);
+                    return Err(format!("{}: argumen ke-{} butuh objek `{}`, dapat objek `{}`",
+                        nama, ke + 1, lain[1..lain.len() - 1].replace('/', "."), kelas));
+                }
+                (JValue { l: g }, Some(g))
             }
             _ => return Err(salah("objek Java (hasil `jvm::baru`) atau `nil`")),
         },
@@ -543,9 +565,16 @@ fn bil(v: &Value) -> Option<i64> {
     match v { Value::Int(i) => i64::try_from(*i).ok(), _ => None }
 }
 
+/// Java `float` (32 bit) masuk sebagai `f32` sungguhan, satu aturan dengan `extern "C"` dan WASM (keputusan Agus
+/// 2026-12-10); `float` kalau sakelar rencana pecahan mati.
+fn pecahan32(f: f32) -> Value {
+    if crate::interpreter::konversi::f32_sungguhan() { Value::F32(f) } else { Value::Float(f as f64) }
+}
+
 fn pecahan(v: &Value) -> Option<f64> {
     match v {
         Value::Float(f) => Some(*f),
+        Value::F32(f) => Some(*f as f64),
         Value::Int(i) => Some(*i as f64),
         _ => None,
     }
@@ -642,7 +671,7 @@ unsafe fn panggil_menurut_return(
         "C" => Value::Int(panggil!(idx::CALL_STATIC_CHAR_A, u16) as i128),
         "Z" => Value::Bool(panggil!(idx::CALL_STATIC_BOOLEAN_A, u8) != 0),
         "D" => Value::Float(panggil!(idx::CALL_STATIC_DOUBLE_A, f64)),
-        "F" => Value::Float(panggil!(idx::CALL_STATIC_FLOAT_A, f32) as f64),
+        "F" => pecahan32(panggil!(idx::CALL_STATIC_FLOAT_A, f32)),
         "Ljava/lang/String;" => {
             let o = panggil!(idx::CALL_STATIC_OBJECT_A, *mut c_void);
             // `null` Java bukan string kosong, jadi ia jadi `nil` — bukan
@@ -744,33 +773,35 @@ pub fn panggil_objek(
         return Err(format!("`{}{}` minta {} argumen, diberi {}",
             metode, tanda_tangan, params.len(), args.len()));
     }
-    let (global, kelas) = ambil_global(id, "jvm::panggil")?;
     let env = env_thread_ini(opsi)?;
+    let c_nama = CString::new(metode).map_err(|_| "nama metode memuat NUL".to_string())?;
+    let c_sig = CString::new(tanda_tangan).map_err(|_| "tanda tangan memuat NUL".to_string())?;
     unsafe {
+        let (global, kelas) = pinjam_objek(env, id, "jvm::panggil")?;
         let get_cls: extern "C" fn(Env, *mut c_void) -> *mut c_void =
             std::mem::transmute(fungsi(env, idx::GET_OBJECT_CLASS));
         let cls = get_cls(env, global);
         let get_mid: extern "C" fn(Env, *mut c_void, *const c_char, *const c_char) -> *mut c_void =
             std::mem::transmute(fungsi(env, idx::GET_METHOD_ID));
-        let c_nama = CString::new(metode).map_err(|_| "nama metode memuat NUL".to_string())?;
-        let c_sig = CString::new(tanda_tangan).map_err(|_| "tanda tangan memuat NUL".to_string())?;
         let mid = get_mid(env, cls, c_nama.as_ptr(), c_sig.as_ptr());
         if mid.is_null() {
             let _ = periksa_exception(env);
             hapus_lokal(env, cls);
+            hapus_lokal(env, global);
             return Err(format!(
                 "`{}.{}` dengan tanda tangan `{}` tidak ketemu — bandingkan dengan \
                  keluaran `javap -s {}`", kelas, metode, tanda_tangan, kelas));
         }
         let (nilai, sementara) = match siapkan_args(env, &params, args, metode) {
             Ok(v) => v,
-            Err(e) => { hapus_lokal(env, cls); return Err(e); }
+            Err(e) => { hapus_lokal(env, cls); hapus_lokal(env, global); return Err(e); }
         };
         let ptr = if nilai.is_empty() { std::ptr::null() } else { nilai.as_ptr() };
         let hasil = panggil_instance(env, global, mid, ptr, &ret);
         for o in sementara { hapus_lokal(env, o); }
         let cek = periksa_exception(env);
         hapus_lokal(env, cls);
+        hapus_lokal(env, global);
         cek?;
         hasil
     }
@@ -800,7 +831,7 @@ unsafe fn panggil_instance(
         "C" => Value::Int(panggil!(idx::CALL_CHAR_A, u16) as i128),
         "Z" => Value::Bool(panggil!(idx::CALL_BOOLEAN_A, u8) != 0),
         "D" => Value::Float(panggil!(idx::CALL_DOUBLE_A, f64)),
-        "F" => Value::Float(panggil!(idx::CALL_FLOAT_A, f32) as f64),
+        "F" => pecahan32(panggil!(idx::CALL_FLOAT_A, f32)),
         "Ljava/lang/String;" => {
             let o = panggil!(idx::CALL_OBJECT_METHOD_A, *mut c_void);
             let s = ambil_string(env, o);
@@ -852,25 +883,27 @@ pub fn field_statis(
 
 /// Baca field INSTANCE dari sebuah handle objek.
 pub fn field_objek(opsi: &[String], id: u64, nama: &str, tipe: &str) -> Result<Value, String> {
-    let (global, kelas) = ambil_global(id, "jvm::field")?;
     let env = env_thread_ini(opsi)?;
+    let c_nama = CString::new(nama).map_err(|_| "nama field memuat NUL".to_string())?;
+    let c_tipe = CString::new(tipe).map_err(|_| "tipe field memuat NUL".to_string())?;
     unsafe {
+        let (global, kelas) = pinjam_objek(env, id, "jvm::field")?;
         let get_cls: extern "C" fn(Env, *mut c_void) -> *mut c_void =
             std::mem::transmute(fungsi(env, idx::GET_OBJECT_CLASS));
         let cls = get_cls(env, global);
         let get_fid: extern "C" fn(Env, *mut c_void, *const c_char, *const c_char) -> *mut c_void =
             std::mem::transmute(fungsi(env, idx::GET_FIELD_ID));
-        let c_nama = CString::new(nama).map_err(|_| "nama field memuat NUL".to_string())?;
-        let c_tipe = CString::new(tipe).map_err(|_| "tipe field memuat NUL".to_string())?;
         let fid = get_fid(env, cls, c_nama.as_ptr(), c_tipe.as_ptr());
         hapus_lokal(env, cls);
         if fid.is_null() {
             let _ = periksa_exception(env);
+            hapus_lokal(env, global);
             return Err(format!(
                 "field `{}.{}` bertipe `{}` tidak ketemu — bandingkan dengan \
                  keluaran `javap -s {}`", kelas, nama, tipe, kelas));
         }
         let hasil = baca_field(env, global, fid, tipe, false);
+        hapus_lokal(env, global);
         periksa_exception(env)?;
         hasil
     }
@@ -894,7 +927,7 @@ unsafe fn baca_field(
         "C" => Value::Int(baca!(idx::GET_STATIC_CHAR_FIELD, idx::GET_CHAR_FIELD, u16) as i128),
         "Z" => Value::Bool(baca!(idx::GET_STATIC_BOOLEAN_FIELD, idx::GET_BOOLEAN_FIELD, u8) != 0),
         "D" => Value::Float(baca!(idx::GET_STATIC_DOUBLE_FIELD, idx::GET_DOUBLE_FIELD, f64)),
-        "F" => Value::Float(baca!(idx::GET_STATIC_FLOAT_FIELD, idx::GET_FLOAT_FIELD, f32) as f64),
+        "F" => pecahan32(baca!(idx::GET_STATIC_FLOAT_FIELD, idx::GET_FLOAT_FIELD, f32)),
         "Ljava/lang/String;" => {
             let o = baca!(idx::GET_STATIC_OBJECT_FIELD, idx::GET_OBJECT_FIELD, *mut c_void);
             let s = ambil_string(env, o);
@@ -1160,7 +1193,7 @@ mod tests {
 #define Q(f) printf("VM_%s %zu\n", #f, offsetof(struct JNIInvokeInterface_, f)/sizeof(void*))
 int main(void){
   P(GetVersion);P(FindClass);P(GetObjectClass);P(GetMethodID);P(CallObjectMethodA);
-  P(ExceptionOccurred);P(ExceptionClear);P(DeleteLocalRef);P(GetStaticMethodID);
+  P(ExceptionOccurred);P(ExceptionClear);P(DeleteLocalRef);P(NewLocalRef);P(GetStaticMethodID);
   P(CallStaticObjectMethodA);P(CallStaticBooleanMethodA);P(CallStaticByteMethodA);
   P(CallStaticCharMethodA);P(CallStaticShortMethodA);P(CallStaticIntMethodA);
   P(CallStaticLongMethodA);P(CallStaticFloatMethodA);P(CallStaticDoubleMethodA);
@@ -1205,6 +1238,7 @@ int main(void){
         assert_eq!(ambil("ExceptionOccurred"), idx::EXCEPTION_OCCURRED);
         assert_eq!(ambil("ExceptionClear"), idx::EXCEPTION_CLEAR);
         assert_eq!(ambil("DeleteLocalRef"), idx::DELETE_LOCAL_REF);
+        assert_eq!(ambil("NewLocalRef"), idx::NEW_LOCAL_REF);
         assert_eq!(ambil("GetStaticMethodID"), idx::GET_STATIC_METHOD_ID);
         assert_eq!(ambil("CallStaticObjectMethodA"), idx::CALL_STATIC_OBJECT_A);
         assert_eq!(ambil("CallStaticBooleanMethodA"), idx::CALL_STATIC_BOOLEAN_A);
