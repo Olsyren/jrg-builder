@@ -1,0 +1,59 @@
+# Uji acak LLVM lawan VM (`perkakas/acak`) di banyak mesin sekaligus, memakai biner hasil run `sapu` yang sudah ada, jadi
+# tidak membangun apa pun. Jalan saat cabang `acak-*` didorong; memori arena yang dipulihkan diracuni.
+
+name: acak
+
+on:
+  push:
+    branches: ['acak-**']
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  BINER_DARI: '52017347009'
+  JRG_ARENA_RACUN: '1'
+
+jobs:
+  acak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ['polos', 'bayang', 'urut', 'debug']
+        bagian: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ambil biner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$BINER_DARI" -R "$GITHUB_REPOSITORY" -n jrgc-biner -D bin
+          chmod +x bin/jrgc && bin/jrgc --version && clang --version | head -1
+          printf 'package main\npub fn main() { wok("jalan") }\n' > /tmp/a.jrg && bin/jrgc /tmp/a.jrg --emit-llvm
+      - name: Uji acak
+        run: |
+          set +e
+          case ${{ matrix.mode }} in
+            polos) b="" ;; bayang) b="--bayang 0.5" ;; urut) b="--urut 0.3 --bayang 0.2" ;; debug) b="--bendera=-g --urut 0.1" ;;
+          esac
+          rc=0
+          if [ ${{ matrix.bagian }} = 0 ]; then
+            for x in "172085 1" "172243 1" "172281 1" "161002 19"; do
+              set -- $x; echo "== benih lama $1 (+$2) $b"
+              python3 perkakas/acak/acak.py --jrgc bin/jrgc --kerja 4 --benih $1 --banyak $2 $b --simpan temuan || rc=1
+            done
+          fi
+          python3 perkakas/acak/acak.py --jrgc bin/jrgc --kerja 4 --benih $((1000000 + ${{ matrix.bagian }} * 100000)) --banyak 60000 --detik 1200 $b --simpan temuan || rc=1
+          exit $rc
+        shell: bash
+      - name: Simpan temuan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: temuan-${{ matrix.mode }}-${{ matrix.bagian }}
+          path: temuan
+          if-no-files-found: ignore
