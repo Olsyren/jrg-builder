@@ -1372,7 +1372,7 @@ impl Codegen {
                 self.terminate(format!("br label %{}", gab));
 
                 self.start_block(bn);
-                self.panik("`str * n` butuh n berupa bilangan bulat");
+                self.panik_op_any(op, &l, &r, &lt);
             }
             _ => self.panik_op_any(op, &l, &r, &lt),
         }

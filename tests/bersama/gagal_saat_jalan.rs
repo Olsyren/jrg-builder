@@ -217,6 +217,11 @@ pub fn main() {
      "a", "math::lcm: hasilnya kelewat besar buat integer 128 bit"),
     ("bertag: bool + float", "package main\npub fn main() {\n let xs = [true, \"x\"]\n wok(\"a\")\n wok(xs[0] + 1.5)\n}",
      "a", "tidak bisa `+` antara `bool` dan `float`"),
+    // #1631: teks kali yang bukan bilangan bulat, dari dua arah.
+    ("bertag: string * float", "package main\npub fn main() {\n let xs = [2.5, \"x\"]\n wok(\"a\")\n wok(\"ab\" * xs[0])\n}",
+     "a", "tidak bisa `*` antara `string` dan `float`"),
+    ("bertag: array * string", "package main\npub fn main() {\n let xs = [[1], \"x\"]\n wok(\"a\")\n wok(xs[0] * \"ab\")\n}",
+     "a", "tidak bisa `*` antara `array` dan `string`"),
     ("bertag: array * float", "package main\npub fn main() {\n let xs = [[1], \"x\"]\n wok(\"a\")\n wok(xs[0] * 2.0)\n}",
      "a", "tidak bisa `*` antara `array` dan `float`"),
     // Fase AMAN-29 (#908): masukan berbaris baru tidak memalsukan baris pesan, yang panjang dipotong.
