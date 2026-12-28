@@ -1625,6 +1625,7 @@ impl Codegen {
         if self.pakai_sama_buram {
             out.push_str(&self.definisi_sama_buram());
         }
+        if self.pakai_sama_buram { out.push_str(&self.definisi_keluarga_buram()); }
         if self.pakai_sama_buram || self.pakai_aritas_buram {
             out.push_str(&self.definisi_aritas_buram());
         }

@@ -1410,4 +1410,7 @@ pub fn main() {
     ("builtin bernamespace kurang argumen di dalam wok",
      "package main\npub fn main() {\n    wok(\"sebelum\")\n    wok(str::upper())\n}\n",
      "sebelum", "`str::upper` butuh 1 argumen, dapat 0"),
+    ("operator `~` atas nilai bertag berisi teks (#1629)",
+     "package main\nfn a(k: int) { if k == 0 { return 5 }\n    return \"s\" }\npub fn main() {\n    wok(~a(0))\n    wok(~a(1))\n}\n",
+     "-6", "operator `~` cuma untuk bilangan bulat, dapat `string`"),
 ];

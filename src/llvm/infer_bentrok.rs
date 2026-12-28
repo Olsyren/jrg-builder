@@ -198,6 +198,7 @@ pub fn lokal_skalar_bentrok(
                         }
                     }
                 }
+                Stmt::ShortDecl(d) => lokal.extend(cg.ikatan_pendek(d, lokal, subst, "")),
                 Stmt::Assign(a) => {
                     for (t, val) in a.targets.iter().zip(nilai_per_sasaran(a).iter()) {
                         let Expr::Ident(n, _) = t else { continue };
@@ -621,6 +622,7 @@ pub fn dict_kosong_yang_diisi(
                     }
                     if let (Some(n), Some(t)) = (n, cg.tipe_ekspresi(&l.init, lokal, subst, "")) { lokal.insert(n, t); }
                 }
+                Stmt::ShortDecl(d) => lokal.extend(cg.ikatan_pendek(d, lokal, subst, "")),
                 Stmt::Var(v) => {
                     if let Some(init) = &v.init {
                         tiap_blok(init, &mut |bb| jelajah(cg, bb, subst, lokal, lahir, tulis));
@@ -894,6 +896,7 @@ pub fn tipe_argumen_dan_paruh(
                         milik.insert(name.clone(), t);
                     }
                 }
+                Stmt::ShortDecl(d) => milik.extend(cg.ikatan_pendek(d, lokal, subst, "")),
                 Stmt::Var(v) => {
                     if let Some(x) = &v.init {
                         di_ekspr(cg, x, lokal, subst, out);

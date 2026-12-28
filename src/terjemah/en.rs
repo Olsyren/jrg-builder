@@ -4409,6 +4409,8 @@ pub(crate) static TABEL: &[(&str, &str)] = &[
      "printing an array/dict holding this type (`{}`) from a mixed-type place is not supported by the --emit-llvm backend yet"),
     ("membandingkan array/dict berisi nilai buram dari tempat campur tipe belum didukung backend --emit-llvm",
      "comparing arrays/dicts holding opaque values from a mixed-type place is not supported by the --emit-llvm backend yet"),
+    ("membandingkan `{}` dari tempat campur tipe belum didukung backend --emit-llvm",
+     "comparing `{}` from a mixed-type place is not supported by the --emit-llvm backend yet"),
     ("cuma untuk angka, dapat `",
      "is only for numbers, got `"),
     ("namespace `{}::` berasal dari modul yang di-`import` berkas ini, dan backend `--emit-llvm` tidak memuat modul antar-berkas — jadi `{}` tidak bisa dipanggil dari sini",

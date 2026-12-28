@@ -733,6 +733,26 @@ impl Codegen {
         format!("{} ]\n{}lain:\n  ret i32 -1\n}}\n", aritas, ba)
     }
 
+    /// `@jrg_buram_keluarga(kata)`: dua tipe sekeluarga bisa sama isinya walau tipenya beda — tuple sama panjang
+    /// (jumlah elemennya), instans generik satu deklarasi (`Option<int>`/`Option<float>`); selain itu -1 (#1628).
+    pub(crate) fn definisi_keluarga_buram(&self) -> String {
+        let mut dasar: Vec<&str> = Vec::new();
+        let (mut kasus, mut badan) = (String::new(), String::new());
+        for (i, t) in self.tipe_buram.iter().enumerate() {
+            let no = match t {
+                JrgType::Tuple(ts) => ts.len(),
+                JrgType::Struct(n) | JrgType::Enum(n) if n.contains('$') => {
+                    let d = super::generik::dasar(n);
+                    (1 << 20) + dasar.iter().position(|x| *x == d).unwrap_or_else(|| { dasar.push(d); dasar.len() - 1 })
+                }
+                _ => continue,
+            };
+            kasus.push_str(&format!(" i32 {}, label %b{}", TAG_BURAM | ((i as i32 + 1) << 8), i + 1));
+            badan.push_str(&format!("b{}:\n  ret i32 {}\n", i + 1, no));
+        }
+        format!("define internal i32 @jrg_buram_keluarga(i32 %w) {{\nentry:\n  switch i32 %w, label %lain [{} ]\n{}lain:\n  ret i32 -1\n}}\n", kasus, badan)
+    }
+
     /// `@jrg_tampil_buram(kata, ptr)` dan `@jrg_typeof_buram(kata)`: pemilih per nomor tipe.
     pub(crate) fn definisi_buram(&self) -> String {
         let mut konst = String::new();
@@ -1129,6 +1149,33 @@ impl Codegen {
                 cg.emit(format!("{} = fneg{} {} {}", r, cg.fast_math_flag(), x.ty.llvm_ty(), x.text));
                 Val { text: r, ty: x.ty.clone() }
             }))
+    }
+
+    /// `~x` atas nilai bertag: bulat (64 atau 128 bit) dibalik bitnya, yang lain gagal dengan kalimat acuan; dulu
+    /// ditolak saat kompilasi (#1629).
+    pub(crate) fn balik_bit_any(&mut self, v: &Val, span: Span) -> Result<Val, String> {
+        let (tag, lebar) = (self.tag_any(v), self.kotak_lebar(v));
+        let slot = self.alloca_typed("bany.", &JrgType::Any);
+        let l: Vec<String> = ["int.", "bkn.", "lbr.", "tolak.", "gab."].iter().map(|n| self.fresh_label(&format!("bany.{}", n))).collect();
+        let c = self.fresh("bany.");
+        self.emit(format!("{} = icmp eq i32 {}, {}", c, tag.text, TAG_INT));
+        self.terminate(format!("br i1 {}, label %{}, label %{}", c, l[0], l[1]));
+        for (label, t) in [(&l[0], JrgType::int_bawaan()), (&l[2], JrgType::I128)] {
+            self.start_block(label.clone());
+            let x = self.buka_any(v, &t, span)?;
+            let r = self.fresh("bany.");
+            self.emit(format!("{} = xor {} {}, -1", r, t.llvm_ty(), x.text));
+            let k = self.kotak_any(&Val { text: r, ty: t }, span)?;
+            self.emit(format!("store %JrgAny {}, ptr {}", k.text, slot));
+            self.terminate(format!("br label %{}", l[4]));
+        }
+        self.start_block(l[1].clone());
+        self.terminate(format!("br i1 {}, label %{}, label %{}", lebar, l[2], l[3]));
+        self.start_block(l[3].clone());
+        let nama = self.typeof_any(v)?;
+        self.panik_sisip(&crate::interpreter::pesan_op_unary("~", super::codegen_konversi::PENANDA), &super::codegen_konversi::Cetak::Teks(nama));
+        self.start_block(l[4].clone());
+        Ok(self.load_place(&slot, &JrgType::Any))
     }
 
     /// Operasi satu angka atas nilai bertag: dipilih dari tagnya saat jalan (bulat, pecahan, `f32`, `f128`), yang

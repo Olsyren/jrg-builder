@@ -10425,4 +10425,121 @@ pub fn main() {
     besar[1199999] = 5
     wok(besar[1199999] + besar[0])
 }"#),
+    // Instans generik beda isi (`Some(1)` lawan `Some(1.0)`) dari tempat bertag dulu dijawab `false`; dict lawan bilangan
+    // atau dict beda isi ditolak saat kompilasi.
+    ("== lintas jenis: instans generik bertag, dict, tuple, enum lawan literal (#1628)", r#"package main
+enum E { A(int), B }
+struct G<T> { pub v: T, pub xs: []T }
+fn a(k: int) { if k == 0 { return Some(1) }
+    if k == 1 { return Some(1.0) }
+    if k == 2 { return Some("a") }
+    if k == 3 { let r: Result<int, string> = Ok(1)
+        return r }
+    if k == 4 { let r: Result<int, int> = Ok(1)
+        return r }
+    if k == 5 { return G { v: 1, xs: [2] } }
+    if k == 6 { return G { v: 1.0, xs: [2.0] } }
+    if k == 7 { let o: Option<int> = None
+        return o }
+    if k == 8 { let o: Option<string> = None
+        return o }
+    if k == 9 { return Some([1, 2]) }
+    return Some([1.0, 2.0]) }
+fn cari(p: dict<string, int>, n: int) -> int { var h = 0
+    for i in 0..n { var i = p
+        if i == 72 { continue }
+        h += 1 }
+    return h }
+pub fn main() {
+    for i in 0..11 { var s = ""
+        for j in 0..11 { s = s + (a(i) == a(j) $ "1" : "0") }
+        wok(i, s) }
+    let d = {"a": 1}
+    let m = {"a": 1, "b": "x"}
+    let c = dict::remove(m, "b")
+    let f = {"a": 1.0}
+    let e = {"a": "1"}
+    let o = Some(1)
+    let r: Result<int, string> = Err("a")
+    wok(d == c, d != c, c == d, d == m, d == f, d == e, f == e, d == {"a": 1.5}, d == {"a": 1.0})
+    wok(d == 72, 72 == d, d != 2.5, -3 == o, E::A(1) == 1, 1 != E::B, o == 1, o == r, r != o, E::B == o, d == [], d == o)
+    wok([d] == [m], [d] == [c], (d, 1) == (c, 1), (o, 1) == (3, 1), (1.5, 2) == (1, 2), (1.0, "a") == (1, "a"), [o] == [3], [d] == [3])
+    wok(match o { 3 => "tiga", _ => "bukan" }, match d { 1.5 => "a", _ => "b" }, [d].contains(3), [d].index_of(m))
+    wok(cari(d, 3))
+}"#),
+    // `x == y` atas struct bertag dulu mengabaikan `fn eq` (jawaban salah tanpa suara), `<`/`+`/`-x` ditolak.
+    ("operator milik pemakai atas nilai bertag (#1629)", r#"package main
+struct T { pub n: int }
+impl T { pub fn eq(self, o: T) -> bool { return self.n % 10 == o.n % 10 }
+    pub fn cmp(self, o: T) -> int { return o.n - self.n }
+    pub fn add(self, o) { if typeof(o) == "string" { return "T+" + o }
+        return T { n: self.n + 1 } }
+    pub fn mul(self, k: int) -> T { return T { n: self.n * k } }
+    pub fn neg(self) -> T { return T { n: 0 - self.n } }
+    pub fn not(self) -> string { return "bukan" }
+    pub fn bit_not(self) -> int { return self.n + 100 }
+    pub fn to_string(self) -> string { return "T" + str(self.n) } }
+enum W { Merah, Biru(int) }
+impl W { pub fn cmp(self, o: W) -> int { return 1 } }
+fn a(k: int) { if k == 0 { return T { n: 1 } }
+    if k == 1 { return T { n: 11 } }
+    if k == 2 { return 5 }
+    if k == 3 { return "s" }
+    if k == 4 { return W::Biru(2) }
+    return true }
+pub fn main() {
+    let x = a(0)
+    let y = a(1)
+    wok(x == y, x != y, x == T { n: 21 }, T { n: 21 } == x, a(2) == x, a(2) == a(2), a(3) == "s", x == T { n: 2 })
+    wok(x < y, x > y, x <= y, x >= T { n: 1 }, a(2) < 7, a(3) < "t", a(4) > W::Merah)
+    wok(x + "s", x + 1, x + y, a(2) + 1, a(3) + "x", a(3) + 1, "u" + x)
+    wok(-x, -a(2), !x, !a(5), ~x, ~a(2), ~a(2) + 1)
+    var z = a(0)
+    z *= 3
+    z += "q"
+    wok(z, [x] == [y], (x, 1) == (y, 1))
+    var h = 0
+    for i in 0..1000 { if a(i % 2) == a(0) { h += 1 }
+        if a(2) == i { h += 1 } }
+    wok(h)
+}"#),
+    ("wadah yang ditulisi jenis lain lalu diganti utuh, dan bongkar := yang ditugasi ulang (#1623)", r#"package main
+fn dua(k: int) -> ([]int, dict<string, int>) { return ([k], {"a": k}) }
+pub fn main() {
+    var x = [1, 2]
+    x[1] = "b"
+    wok(x)
+    x = 5
+    wok(x)
+    var d = {"a": 1}
+    d["b"] = "b"
+    d["a"] = [1]
+    wok(d)
+    d = [1]
+    wok(d)
+    for _, y in [[1, 2], [3]] { y[0] = "y"
+        wok(y)
+        y = {"n": 1}
+        wok(y) }
+    a, b := ([1, 2], 1)
+    a = a.push(b)
+    b = "b"
+    wok(a, b)
+    c, e := ([1, 2], 1)
+    c = [e, "c"]
+    e = nil
+    wok(c, e)
+    p, q := dua(3)
+    p = p.push(4)
+    q["b"] = 5
+    p[0] = "p"
+    q = "q"
+    wok(p, q)
+    var i = 0
+    while i < 3 { m, n := dua(i)
+        m = m.push(len(n))
+        n = m
+        wok(m, n)
+        i += 1 }
+}"#),
 ];

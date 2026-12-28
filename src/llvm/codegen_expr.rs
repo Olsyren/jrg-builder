@@ -344,7 +344,7 @@ impl Codegen {
                 } else if v.ty.is_int() {
                     Ok(self.negasi_terperiksa(&v, 4))
                 } else if v.ty == JrgType::Any {
-                    self.negasi_any(&v, span)
+                    self.unary_bertag(op, &v, JrgType::Any, |cg, v| cg.negasi_any(&v, span))
                 } else {
                     Err(format!("operator unary `-` tidak berlaku untuk tipe `{}`", v.ty))
                 }
@@ -361,6 +361,14 @@ impl Codegen {
                     }
                     return Err(crate::interpreter::pesan_op_unary("!", &v.ty.nama_typeof()));
                 }
+                if v.ty == JrgType::Any && self.ada_metode_program("not", 0) {
+                    return self.unary_bertag(op, &v, JrgType::Any, |cg, v| {
+                        let v = cg.coerce(&v, &JrgType::Bool);
+                        let (i1, r) = (cg.to_i1(&v), cg.fresh("not."));
+                        cg.emit(format!("{} = xor i1 {}, true", r, i1));
+                        Ok(cg.from_i1(&r))
+                    });
+                }
                 // Nilai bertag dibuka ketat: acuan menolak `!` atas yang bukan bool, jadi truthiness tidak berlaku di sini.
                 let v = if v.ty == JrgType::Any { self.coerce(&v, &JrgType::Bool) } else { self.coerce_longgar(&v, &JrgType::Bool) };
                 let i1 = self.to_i1(&v);
@@ -372,6 +380,7 @@ impl Codegen {
                 let hint = expected.cloned();
                 let v = self.codegen_expr(e, hint.as_ref())?;
                 if let Some(h) = self.operator_pengguna_unary(op, &v, span)? { return Ok(h); }
+                if v.ty == JrgType::Any { return self.unary_bertag(op, &v, JrgType::Any, |cg, v| cg.balik_bit_any(&v, span)); }
                 if !v.ty.is_int() { return Err(format!("operator `~` butuh tipe integer, dapat `{}`", v.ty)); }
                 // Acuan: `~x` atas tak bertanda adalah `-(x) - 1` bertipe `int` (AGI-20261202-13), bukan komplemen
                 // di lebarnya sendiri. Di atas 2^63 hasilnya di luar 64 bit: gagal keras, seperti luapan lain.
@@ -441,23 +450,53 @@ impl Codegen {
         }
     }
 
-    /// Pembanding atas literal larik yang elemen literalnya jelas berjenis lain dari petunjuknya (`[2] > [1.5]`):
-    /// petunjuknya tidak dipakai, jadi kedua larik dibandingkan per elemen seperti acuan.
-    fn literal_larik_lain(op: &BinaryOp, e: &Expr, petunjuk: &JrgType) -> bool {
-        if !matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge) { return false; }
-        fn beda(e: &Expr, t: &JrgType) -> bool {
-            match (e, t) {
-                (Expr::Array { elems, .. }, JrgType::Array(el, _) | JrgType::Slice(el)) => elems.iter().any(|x| beda(x, el)),
-                (Expr::Literal(lit, _), t) => {
-                    let j = match lit { LitKind::Int(_, _) => 0, LitKind::Float(_, _) => 1, LitKind::Str(_) | LitKind::RawStr(_) => 2,
-                                        LitKind::Bool(_) => 3, _ => return false };
-                    let k = if t.is_int() { 0 } else { match t { JrgType::F64 => 1, JrgType::Str => 2, JrgType::Bool => 3, _ => return false } };
-                    j != k
-                }
-                _ => false,
+    /// Pembanding yang petunjuknya (tipe sisi lain) memaksa literal `e` ke jenis lain (`[2] > [1.5]`, `d == 72`, `[d] == [e]`):
+    /// petunjuknya tidak dipakai, jadi kedua sisi dibandingkan menurut jenisnya sendiri seperti acuan (#1628).
+    fn petunjuk_lain_jenis(&self, op: &BinaryOp, e: &Expr, petunjuk: &JrgType) -> bool {
+        matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
+            && self.isi_lain_jenis(e, petunjuk, false)
+    }
+
+    fn isi_lain_jenis(&self, e: &Expr, t: &JrgType, dalam: bool) -> bool {
+        let bentuk = |t: &JrgType| matches!(t, JrgType::Dict(_) | JrgType::DictCampur(_) | JrgType::Enum(_) | JrgType::Struct(_)
+            | JrgType::Tuple(_) | JrgType::Array(..) | JrgType::Slice(_));
+        match (e, t) {
+            (Expr::Array { elems, .. }, JrgType::Array(el, _) | JrgType::Slice(el)) => elems.iter().any(|x| self.isi_lain_jenis(x, el, true)),
+            (Expr::Tuple { elems, .. }, JrgType::Tuple(ts)) =>
+                elems.len() != ts.len() || elems.iter().zip(ts).any(|(x, t)| self.isi_lain_jenis(x, t, true)),
+            (Expr::Unary { op: UnaryOp::Neg, expr, .. }, t) if is_malleable_literal(e) => self.isi_lain_jenis(expr, t, dalam),
+            // Di luar wadah, literal angka lawan angka (`x > 0` atas `float`) tetap memakai petunjuknya.
+            (Expr::Literal(..), t) if !dalam => bentuk(t),
+            (Expr::Literal(lit, _), t) => {
+                let j = match lit { LitKind::Int(_, _) => 0, LitKind::Float(_, _) => 1, LitKind::Str(_) | LitKind::RawStr(_) => 2,
+                                    LitKind::Bool(_) => 3, _ => return false };
+                let k = if t.is_int() { 0 } else { match t { JrgType::F64 => 1, JrgType::Str => 2, JrgType::Bool => 3, t => return bentuk(t) } };
+                j != k
             }
+            // `{"a": x}` = `::dict::from_pairs([["a", x], ..])`: nilainya dilawankan dengan jenis isi dict lawannya.
+            (Expr::Call { func, args, .. }, JrgType::Dict(v)) if matches!(&**func, Expr::PathExpr { segments, .. }
+                if segments.last().is_some_and(|x| x == "from_pairs")) => match args.first() {
+                Some(Expr::Array { elems, .. }) => elems.iter().any(|kv| matches!(kv, Expr::Array { elems, .. }
+                    if elems.get(1).is_some_and(|x| self.isi_lain_jenis(x, v, true)))),
+                _ => false,
+            },
+            _ => self.peek_expr_type(e).is_some_and(|p| Self::jenis_lain(&p, t, dalam)),
         }
-        matches!(e, Expr::Array { .. }) && beda(e, petunjuk)
+    }
+
+    /// Apakah nilai bertipe `a` tidak bisa menempati tempat bertipe `b` tanpa berganti jenis?
+    fn jenis_lain(a: &JrgType, b: &JrgType, dalam: bool) -> bool {
+        match (a, b) {
+            (_, JrgType::Any) => false,
+            (JrgType::Any, _) => dalam,
+            (JrgType::Dict(x), JrgType::Dict(y)) => **x != JrgType::Nil && Self::jenis_lain(x, y, true),
+            (JrgType::DictCampur(_), JrgType::Dict(_)) => true,
+            (JrgType::Array(_, 0), JrgType::Array(..) | JrgType::Slice(_)) => false,
+            (JrgType::Array(x, _) | JrgType::Slice(x), JrgType::Array(y, _) | JrgType::Slice(y)) => Self::jenis_lain(x, y, true),
+            (JrgType::Tuple(x), JrgType::Tuple(y)) => x.len() != y.len() || x.iter().zip(y).any(|(x, y)| Self::jenis_lain(x, y, true)),
+            _ => (dalam && ((a.is_int() && b.is_float()) || (a.is_float() && b.is_int())))
+                || Self::banding_beda_golongan(&BinaryOp::Eq, a, b).is_some(),
+        }
     }
 
     /// `[a] == [n]` dengan `a: uint`, `n: int`: petunjuk `[]uint` dari kiri dulu memaksa `n` ke `u64` (`-1` gagal "tidak
@@ -496,7 +535,7 @@ impl Codegen {
         let (lv, rv) = if lhs_malleable && !rhs_malleable {
             let rv = self.codegen_expr(rhs, None)?;
             let h = Self::petunjuk_biner(&rv.ty);
-            let h = h.filter(|t| !Self::literal_larik_lain(op, lhs, t)).and_then(|t| isi_tanpa_lebar_pecahan(&t, lhs))
+            let h = h.filter(|t| !self.petunjuk_lain_jenis(op, lhs, t)).and_then(|t| isi_tanpa_lebar_pecahan(&t, lhs))
                 .map(|t| petunjuk_tanpa_panjang(&t, lhs));
             let lv = self.codegen_expr(lhs, h.as_ref())?;
             let lv = self.koersi_dengan_lawan(op, lhs, lv, &rv.ty, h.is_some());
@@ -506,7 +545,7 @@ impl Codegen {
             // Operan kiri milik `var` modul disalin dulu bila operan kanan bisa menulisnya.
             let lv = self.salin_bila_ditulis_sesudahnya(lhs, lv, std::iter::once(rhs));
             let h = Self::petunjuk_biner(&lv.ty);
-            let h = h.filter(|t| !Self::literal_larik_lain(op, rhs, t) && !self.elemen_bertanda_ke_tak_bertanda(op, rhs, t))
+            let h = h.filter(|t| !self.petunjuk_lain_jenis(op, rhs, t) && !self.elemen_bertanda_ke_tak_bertanda(op, rhs, t))
                 .and_then(|t| isi_tanpa_lebar_pecahan(&t, rhs)).map(|t| petunjuk_tanpa_panjang(&t, rhs));
             // `[[1, 2], [3, 4]][0:1] + [[5]]`: panjang elemen kiri tidak dipaksakan ke elemen kanan (#1568).
             let h = h.map(|t| if *op == BinaryOp::Add && !self.panjang_isi_pas(rhs, &t) { super::codegen_any::luruh(&t) } else { t });
@@ -557,9 +596,42 @@ impl Codegen {
             if let Some(h) = self.operator_pengguna_biner(op, &lv, &rv, span)? {
                 return Ok(h);
             }
+            if let Some(h) = self.biner_bertag(op, &lv, &rv, span)? { return Ok(h); }
         }
         if let Some(v) = Self::banding_beda_golongan(op, &lv.ty, &rv.ty) { return Ok(v); }
         self.gabung_nilai(op, lv, rv, span)
+    }
+
+    /// Operator biner yang sisi kirinya bertag dan bisa berisi tipe pemakai ber-operator sendiri (`x == y`, `x + y`,
+    /// #1629): dipilih saat jalan. `None`: tidak ada tipe program yang punya method-nya.
+    pub(crate) fn biner_bertag(&mut self, op: &BinaryOp, lv: &Val, rv: &Val, span: Span) -> Result<Option<Val>, String> {
+        use crate::interpreter::operator as op_tabel;
+        let Some(metode) = op_tabel::nama_biner(op) else { return Ok(None) };
+        if lv.ty != JrgType::Any || !self.ada_metode_program(metode, 1) { return Ok(None); }
+        let banding = op_tabel::pakai_eq(op) || op_tabel::pakai_cmp(op);
+        let tipe = if banding { JrgType::Bool } else { JrgType::Any };
+        let (l, r) = (lv.clone(), rv.clone());
+        self.operator_bertag(lv, metode, std::slice::from_ref(rv), &tipe, |cg| cg.gabung_nilai(op, l, r, span), |cg, h| {
+            let (pred, batas) = match op {
+                BinaryOp::Eq | BinaryOp::Add => return h,
+                BinaryOp::Ne => ("eq", 0), BinaryOp::Lt => ("slt", 0), BinaryOp::Le => ("sle", 0),
+                BinaryOp::Gt => ("sgt", 0), BinaryOp::Ge => ("sge", 0),
+                _ => return h,
+            };
+            let h = cg.coerce(&h, &if *op == BinaryOp::Ne { JrgType::Bool } else { JrgType::int_bawaan() });
+            let c = cg.fresh("opb.");
+            cg.emit(format!("{} = icmp {} {} {}, {}", c, pred, h.ty.llvm_ty(), h.text, batas));
+            cg.from_i1(&c)
+        }).map(Some)
+    }
+
+    /// `biner_bertag` untuk operator awalan; `biasa` jalur bawaannya.
+    fn unary_bertag(&mut self, op: &UnaryOp, v: &Val, tipe: JrgType, biasa: impl FnOnce(&mut Self, Val) -> Result<Val, String>)
+        -> Result<Val, String> {
+        let metode = crate::interpreter::operator::nama_unary(op).unwrap_or_default();
+        let k = v.clone();
+        if !self.ada_metode_program(metode, 0) { return biasa(self, k); }
+        self.operator_bertag(v, metode, &[], &tipe, |cg| biasa(cg, k), |_, h| h)
     }
 
     /// Bulat lawan pecahan dibandingkan TEPAT, bukan lewat `sitofp` yang membulatkan di atas 2^53 (AGI-20261202-03,
@@ -671,7 +743,7 @@ impl Codegen {
                 }
             }
             _ => {
-                let h = Self::petunjuk_biner(&lv.ty);
+                let h = Self::petunjuk_biner(&lv.ty).filter(|t| !self.petunjuk_lain_jenis(&BinaryOp::Eq, &rhs, t));
                 let ok = h.is_some();
                 (h, ok)
             }
@@ -930,6 +1002,12 @@ impl Codegen {
                 | BinaryOp::Gt | BinaryOp::Ge) => (self.lebarkan_tuple(&lv, &t), self.lebarkan_tuple(&rv, &t)),
             _ => (lv, rv),
         };
+        // Dua dict atau dua tuple yang isinya beda jenis (`{"a": 1} == {"a": "x"}`): dibandingkan isinya lewat jalur
+        // kotak seperti acuan; dulu ditolak saat kompilasi (#1628).
+        let wadah = |t: &JrgType| match t { JrgType::Dict(_) | JrgType::DictCampur(_) => 1, JrgType::Tuple(_) => 2, _ => 0 };
+        let (lv, rv) = if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && lv.ty != rv.ty && wadah(&lv.ty) > 0 && wadah(&lv.ty) == wadah(&rv.ty) {
+            (self.coerce_pinjam(&lv), self.coerce_pinjam(&rv))
+        } else { (lv, rv) };
         // Dua array yang cuma beda PANJANG (atau array lawan slice) tetap terbanding: sebagai slice.
         let sebagai_slice = |t: &JrgType| match t {
             JrgType::Array(e, _) | JrgType::Slice(e) => Some(JrgType::Slice(Box::new(super::codegen_any::luruh(e)))),
@@ -1969,11 +2047,11 @@ runtime:\n  %r = call i64 @jrg_upow_u64(i64 %b, i64 %e) cold\n  ret i64 %r\n}\n"
             _ => None,
         };
         let (a, b) = (golongan(l)?, golongan(r)?);
-        // Dua struct BERLAINAN tipe (bukan instans generik yang sama) tidak pernah sama di acuan, juga induk lawan
+        // Dua struct atau enum BERLAINAN tipe (bukan instans generik yang sama) tidak pernah sama di acuan, juga induk lawan
         // turunannya; dulu ditolak saat kompilasi (temuan Yoga). `eq` milik pemakai sudah dicoba sebelum ini.
-        let beda_struct = matches!((l, r), (JrgType::Struct(x), JrgType::Struct(y))
+        let beda_nama = matches!((l, r), (JrgType::Struct(x), JrgType::Struct(y)) | (JrgType::Enum(x), JrgType::Enum(y))
             if super::generik::dasar(x) != super::generik::dasar(y));
-        if a == b && !beda_struct { return None; }
+        if a == b && !beda_nama { return None; }
         Some(Val { text: if matches!(op, BinaryOp::Ne) { "1" } else { "0" }.to_string(), ty: JrgType::Bool })
     }
 

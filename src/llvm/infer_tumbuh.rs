@@ -50,8 +50,10 @@ impl Codegen {
     /// sebagai `int`, jadi nilainya ditolak di `return` (#1583).
     pub(crate) fn lokal_berganti(&self, b: &Block, subst: &TypeSubst, awal: &Lokal) -> Vec<(String, JrgType)> {
         let (ganti, lokal) = lokal_skalar_bentrok(self, b, subst, awal);
-        let mut hasil: Vec<(String, JrgType)> = ganti.into_iter().map(|n| (n, JrgType::Any)).collect();
-        hasil.extend(dict_ditulis_jenis_lain(self, b, subst, lokal));
+        // Yang diganti utuh jenis lain bertag seluruhnya, biarpun elemennya juga ditulisi jenis lain (`x[0] = "b"` lalu `x = 5`).
+        let mut hasil = dict_ditulis_jenis_lain(self, b, subst, lokal);
+        hasil.retain(|(n, _)| !ganti.contains(n));
+        hasil.extend(ganti.into_iter().map(|n| (n, JrgType::Any)));
         hasil
     }
 
@@ -189,6 +191,7 @@ impl Codegen {
                         }
                     }
                 }
+                Stmt::ShortDecl(d) => lokal.extend(self.ikatan_pendek(d, lokal, subst, nama_diri)),
                 _ => {}
             }
             match st {

@@ -278,16 +278,9 @@ impl Codegen {
             }
             Stmt::ShortDecl(sd) => {
                 // Dihitung sebelum namanya dibayangi: `G := G + 1` membaca `G` yang lama.
-                let tipe_sd = sd.values.first().and_then(|v| self.tipe_ekspresi(v, lokal, subst, nama_diri));
+                let ikatan = self.ikatan_pendek(sd, lokal, subst, nama_diri);
                 for n in &sd.names { lokal.remove(n); }
-                // Bentuk jamak (`a, b := f()`) dilewati: memecah tuple hasil
-                // panggilan ke nama-namanya butuh tahu bentuk tuple-nya, dan
-                // menebak salah satu nama saja akan mencatat tipe yang keliru.
-                if sd.names.len() == 1 && sd.values.len() == 1 {
-                    if let Some(t) = tipe_sd {
-                        lokal.insert(sd.names[0].clone(), t);
-                    }
-                }
+                lokal.extend(ikatan);
             }
             Stmt::Return(r) => {
                 // `return` telanjang mengembalikan Unit; ia tidak memberi
@@ -1070,6 +1063,19 @@ impl Codegen {
 
             _ => None,
         }
+    }
+
+    /// Nama dan tipe yang diikat `x := e`, `a, b := e, f`, dan `a, b := tuple`; yang tak terbaca dilewati (#1623).
+    pub(crate) fn ikatan_pendek(&self, d: &ShortDeclStmt, lokal: &Lokal, subst: &TypeSubst, nama_diri: &str) -> Vec<(String, JrgType)> {
+        let tipe: Vec<Option<JrgType>> = match d.values.as_slice() {
+            [v] if d.names.len() > 1 => match self.tipe_ekspresi(v, lokal, subst, nama_diri) {
+                Some(JrgType::Tuple(ts)) if ts.len() == d.names.len() => ts.into_iter().map(Some).collect(),
+                _ => return Vec::new(),
+            },
+            vs if vs.len() == d.names.len() => vs.iter().map(|v| self.tipe_ekspresi(v, lokal, subst, nama_diri)).collect(),
+            _ => return Vec::new(),
+        };
+        d.names.iter().zip(tipe).filter(|(n, _)| *n != "_").filter_map(|(n, t)| Some((n.clone(), t?))).collect()
     }
 
     /// Nama yang diikat pola `p` atas nilai bertipe `t`, beserta tipenya. `None` kalau bentuk
