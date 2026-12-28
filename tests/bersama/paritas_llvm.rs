@@ -10467,6 +10467,37 @@ pub fn main() {
     wok(match o { 3 => "tiga", _ => "bukan" }, match d { 1.5 => "a", _ => "b" }, [d].contains(3), [d].index_of(m))
     wok(cari(d, 3))
 }"#),
+    ("== atas instans generik beda isi, ditulis langsung (#1628)", r#"package main
+struct K<T> { pub v: T }
+enum U<T> { Isi(T), Nol }
+fn beri(k: bool) -> Option<int> { if k { return Some(1) }
+    return None }
+pub fn main() {
+    let a = Some(1)
+    let b = Some("a")
+    let c = Some(1.0)
+    let r: Result<int, string> = Ok(1)
+    let q: Result<int, int> = Ok(1)
+    let n: Option<string> = None
+    let k = K { v: 1 }
+    wok(a == Some("a"), a == Some(1.0), a == Some(1), a == b, a == c, a != c, b == n, n == None, a == None)
+    wok(r == Ok("a"), r == Ok(1), r == Err(1), r == q, r == Err("x"), q == Err(2))
+    wok(k == K { v: "a" }, k == K { v: 1 }, k == K { v: 1.0 }, [a] == [Some("x")], [a] == [Some(1)], (a, 1) == (Some("q"), 1))
+    wok(U::Isi(1) == U::Isi("a"), U::Isi(1) == U::Isi(1), beri(true) == Some(1), beri(false) == None, beri(true) == Some("1"))
+    wok(Some([1]) == Some([1.0]), Some([1]) == Some(["a"]), Some(a) == Some(b), {"a": a} == {"a": b}, {"a": a} == {"a": Some(1)})
+}"#),
+    ("contains: jarum bertag, nil, dan isi generik lain (#1628)", r#"package main
+fn t(k: int) { if k == 0 { return "a" }
+    if k == 1 { return 2 }
+    return [1] }
+pub fn main() {
+    wok([1, 2].contains(t(0)), [1, 2].contains(t(1)), ["a"].contains(t(0)), [[1]].contains(t(2)), [1].contains(nil))
+    wok([Some(1)].contains(Some("a")), [Some(1)].contains(Some(1)), [Some(1)].contains(None), [Some(1), None].contains(None))
+    wok([{"a": 1}].contains({"a": "x"}), [{"a": 1}].contains({"a": 1}), [(1, "a")].contains((1, 2)), [(1, "a")].contains((1, "a")))
+    wok([[1, 2]].contains([]), [[]].contains([]), [1.5].contains(t(1)), [2.0].contains(t(1)), [()].contains(()))
+    let xs = [1, 2, 3]
+    wok(xs.contains(t(1)), xs.index_of(t(1)), arr::contains(xs, t(0)))
+}"#),
     // `x == y` atas struct bertag dulu mengabaikan `fn eq` (jawaban salah tanpa suara), `<`/`+`/`-x` ditolak.
     ("operator milik pemakai atas nilai bertag (#1629)", r#"package main
 struct T { pub n: int }

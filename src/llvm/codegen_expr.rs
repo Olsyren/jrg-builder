@@ -452,7 +452,7 @@ impl Codegen {
 
     /// Pembanding yang petunjuknya (tipe sisi lain) memaksa literal `e` ke jenis lain (`[2] > [1.5]`, `d == 72`, `[d] == [e]`):
     /// petunjuknya tidak dipakai, jadi kedua sisi dibandingkan menurut jenisnya sendiri seperti acuan (#1628).
-    fn petunjuk_lain_jenis(&self, op: &BinaryOp, e: &Expr, petunjuk: &JrgType) -> bool {
+    pub(crate) fn petunjuk_lain_jenis(&self, op: &BinaryOp, e: &Expr, petunjuk: &JrgType) -> bool {
         matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge)
             && self.isi_lain_jenis(e, petunjuk, false)
     }
@@ -480,8 +480,23 @@ impl Codegen {
                     if elems.get(1).is_some_and(|x| self.isi_lain_jenis(x, v, true)))),
                 _ => false,
             },
-            _ => self.peek_expr_type(e).is_some_and(|p| Self::jenis_lain(&p, t, dalam)),
+            // `K { f: x }` lawan instans lain `K<..>`: tiap field dilawankan dengan field bernama sama.
+            (Expr::Struct { fields, .. }, JrgType::Struct(n)) if n.contains('$') => self.types.structs.get(n).is_some_and(|l|
+                fields.iter().any(|f| l.fields.iter().any(|(m, t)| *m == f.name && self.isi_lain_jenis(&f.value, &t.tanpa_kotak(), true)))),
+            _ => match self.muatan_konstruktor(e, t) {
+                Some((args, ts)) => args.iter().zip(&ts).any(|(x, t)| self.isi_lain_jenis(x, &t.tanpa_kotak(), true)),
+                None => self.peek_expr_type(e).is_some_and(|p| Self::jenis_lain(&p, t, dalam)),
+            },
         }
+    }
+
+    /// `Some(x)`/`E::V(x)` lawan enum generik `t` yang punya varian itu: argumennya dan tipe muatan variannya.
+    fn muatan_konstruktor<'a>(&self, e: &'a Expr, t: &JrgType) -> Option<(&'a [Expr], Vec<JrgType>)> {
+        let (Expr::Call { func, args, .. }, JrgType::Enum(n)) = (e, t) else { return None };
+        let nama = match &**func { Expr::Ident(v, _) => v, Expr::PathExpr { segments, .. } => segments.last()?, _ => return None };
+        if !n.contains('$') { return None; }
+        let ts = self.types.enums.get(n)?.variants.iter().find(|v| v.name == *nama)?.payload.field_types();
+        (ts.len() == args.len()).then_some((args.as_slice(), ts))
     }
 
     /// Apakah nilai bertipe `a` tidak bisa menempati tempat bertipe `b` tanpa berganti jenis?
@@ -1002,9 +1017,15 @@ impl Codegen {
                 | BinaryOp::Gt | BinaryOp::Ge) => (self.lebarkan_tuple(&lv, &t), self.lebarkan_tuple(&rv, &t)),
             _ => (lv, rv),
         };
-        // Dua dict atau dua tuple yang isinya beda jenis (`{"a": 1} == {"a": "x"}`): dibandingkan isinya lewat jalur
-        // kotak seperti acuan; dulu ditolak saat kompilasi (#1628).
-        let wadah = |t: &JrgType| match t { JrgType::Dict(_) | JrgType::DictCampur(_) => 1, JrgType::Tuple(_) => 2, _ => 0 };
+        // Dua dict, tuple, atau instans generik yang isinya beda jenis (`{"a": 1} == {"a": "x"}`, `Some(1) == Some("a")`):
+        // dibandingkan isinya lewat jalur kotak seperti acuan; dulu ditolak saat kompilasi (#1628).
+        let wadah = |t: &JrgType| match t {
+            JrgType::Dict(_) | JrgType::DictCampur(_) => 1,
+            JrgType::Tuple(_) => 2,
+            JrgType::Enum(n) if n.contains('$') => 3,
+            JrgType::Struct(n) if n.contains('$') => 4,
+            _ => 0,
+        };
         let (lv, rv) = if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && lv.ty != rv.ty && wadah(&lv.ty) > 0 && wadah(&lv.ty) == wadah(&rv.ty) {
             (self.coerce_pinjam(&lv), self.coerce_pinjam(&rv))
         } else { (lv, rv) };

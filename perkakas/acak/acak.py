@@ -61,6 +61,9 @@ def banding(src, jrgc):
         n = jalankan(["./p.elf"], d)
         if v[0] == "WAKTU" and n[0] == "WAKTU":
             return "tak-sah", "dua-duanya lewat waktu"
+        # Thread mesin uji habis di VM: batas mesinnya, bukan beda jawaban (LLVM memakai korutin).
+        if v[0] != 0 and re.search(r"goroutine tidak bisa dibuat|tidak bisa membuat thread", v[2]) and n[0] in (0, "WAKTU"):
+            return "tak-sah", "thread mesin uji habis"
         rinci = ""
         a, b = v[1].splitlines(), n[1].splitlines()
         for i in range(max(len(a), len(b))):
