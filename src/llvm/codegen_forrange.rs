@@ -38,6 +38,11 @@ impl Codegen {
         if iv.ty == JrgType::Unit && self.slot_bulat_gagal.take().is_some_and(|s| Some(s) == iter_span(iter)) {
             return Ok(());
         }
+        // Yang diiterasi menumpang nama yang ditulis badannya tanpa berakar di sana (`if k $ a : b`, `Some(a)`, `[N]T`):
+        // salinan awalnya yang dijalani, seperti acuan (#1618). Dict disalin loopnya sendiri.
+        let iv = if (Self::nama_akar(iter).is_none() || matches!(iv.ty, JrgType::Array(..) | JrgType::Any))
+            && !matches!(iv.ty, JrgType::Dict(_) | JrgType::DictCampur(_))
+            && self.pinjaman_ditulis(iter, &[&Expr::Block(body.clone())]) { self.ambil_milik(iter, iv)? } else { iv };
         let menumpang = vars.len() == 2 && self.akar_lokal_polos(iter)
             && crate::interpreter::capture::blok_cuma_membaca(body, &vars[1])
             && !crate::interpreter::capture::blok_menulis(body, Self::nama_akar(iter).unwrap_or(""));

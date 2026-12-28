@@ -585,11 +585,15 @@ pub unsafe extern "C" fn jrg_sampah_bersama(titik: *const usize) -> i64 {
     byte_sejak(a, *titik, *titik.add(1)) as i64
 }
 
+/// Pegangan pesan (0/1 = tidak ada) adalah penunjuk: di Android bita teratasnya bertanda, jadi sebagai `i64` ia NEGATIF. Dulu
+/// `h > 1` selalu salah di sana dan tiap pesan channel berisi teks bocor (#1620).
+fn pesan_ada(h: i64) -> bool { h as u64 > 1 }
+
 /// Bita yang ditahan rantai pesan `h` (0/1 = tidak ada).
 #[no_mangle]
 pub unsafe extern "C" fn jrg_pesan_ukuran(h: i64) -> i64 {
     let mut n = 0usize;
-    let mut c = if h > 1 { h as usize } else { 0 };
+    let mut c = if pesan_ada(h) { h as usize } else { 0 };
     while c != 0 { n += *((c + 8) as *const usize) - c; c = *(c as *const usize); }
     n as i64
 }
@@ -700,7 +704,7 @@ pub unsafe extern "C" fn jrg_pesan_masuk_mulai(h: i64) {
 /// Percobaan kirim yang tak terkirim (`ok` bukan 1): salinan pesannya dilepas.
 #[no_mangle]
 pub unsafe extern "C" fn jrg_pesan_batal(ok: i32, h: i64) {
-    if ok != 1 && h > 1 { lepas_rantai(h as usize); }
+    if ok != 1 && pesan_ada(h) { lepas_rantai(h as usize); }
 }
 
 /// Pesan selesai dipakai (sudah disalin masuk, atau tak jadi terkirim): rantainya dilepas.
@@ -708,7 +712,7 @@ pub unsafe extern "C" fn jrg_pesan_batal(ok: i32, h: i64) {
 pub unsafe extern "C" fn jrg_pesan_lepas(h: i64) {
     (*core::ptr::addr_of_mut!(EVAK)).fase = 0;
     PESAN_KEPALA = 0;
-    if h > 1 { lepas_rantai(h as usize); }
+    if pesan_ada(h) { lepas_rantai(h as usize); }
 }
 
 /// Salin `n` bita dari `p` ke arena yang sedang dipakai kalau `p` harus dipindah; selain itu `p` apa adanya.

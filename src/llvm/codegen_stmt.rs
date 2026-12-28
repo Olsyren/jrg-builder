@@ -685,6 +685,15 @@ impl Codegen {
                 | matches!(val_expr, Expr::Ident(n, _) if self.pola_pindah.as_deref() == Some(n.as_str()));
             let v = if milik || tanpa_salin { v }
                 else { self.milik_sebagai(val_expr, v, expected.as_ref().filter(|_| matches!(a.op, AssignOp::Eq)))? };
+            // Dikotakkan SEBELUM tempatnya dibuat: `d["c"] = (d, 1)` dulu menyalin `d` yang sudah berisi kunci baru yang belum
+            // terurut, lalu menandainya terurut (#1619).
+            let v = if matches!(a.op, AssignOp::Eq) && expected == Some(JrgType::Any)
+                && super::codegen_any::tag_untuk(&v.ty) == Some(super::codegen_any::TAG_BURAM) {
+                let lama = self.masuk_span(val_expr.span());
+                let k = self.coerce(&v, &JrgType::Any);
+                self.pulih_span(lama);
+                k
+            } else { v };
             new_vals.push(v);
         }
         if tunda_ya { place_ptrs[0] = Some(self.tempat_tugas(&a.targets[0], &a.op)?); }

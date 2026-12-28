@@ -1104,13 +1104,14 @@ void jrg_ko_jinak_keluar(int8_t *buka) {
 void jrg_ko_jinak_gugur(void) { if (jrg_ko_kini->jinak) jrg_ko_jinak_cabut(); }
 
 // Tunggu yang diam (`codegen_diam.rs`). `ragam` bit 0: titik simpan putarannya ada di wilayah pribadi, jadi wilayahnya wajib aktif;
-// bit 1: tidak ada yang dititipkan. Titipan besar cuma disalin kalau sampahnya jauh lebih besar.
+// bit 1: tidak ada yang dititipkan; bit 2: tanda jinaknya milik fungsi pemanggil, yang nilainya tidak dititipkan di sini.
+// Titipan besar cuma disalin kalau sampahnya jauh lebih besar.
 void jrg_arena_lantai_sini(void);
 int64_t jrg_pesan_ukuran(int64_t h);
 int64_t jrg_sampah_bersama(const void *titik);
 int32_t jrg_ko_diam_mau(int32_t ragam) {
     int wilayah = jrg_wil_aktif();
-    if (!jrg_ko_kini->jinak || ((ragam & 1) && !wilayah)) return 0;
+    if (!jrg_ko_kini->jinak || (ragam & 4) || ((ragam & 1) && !wilayah)) return 0;
     if (!jrg_layan_ada && !jrg_diam_rajin) {
         // Tanpa `dok::serve`: titipan dibayar cuma kalau sampahnya sudah separuh ambang pembersihan.
         int64_t n = jrg_sampah_bersama(jrg_layan_titik);
@@ -1364,7 +1365,7 @@ static JrgSelPtr *jrg_ptr_cari(int64_t id) {
 
 // `h` dari `jrg_pesan_selesai` atas `salin`: 1 = tak bisa disalin, `asli` yang dipegang.
 static void jrg_ptr_isi(JrgSelPtr *s, JrgAny *asli, const JrgAny *salin, int64_t h) {
-    if (s->pesan > 1) jrg_pesan_lepas(s->pesan);
+    if ((uint64_t)s->pesan > 1) jrg_pesan_lepas(s->pesan);
     s->pesan = h;
     s->isi = h == 1 ? *asli : *salin;
     if (h == 1) { jrg_any_salin(&s->isi); jrg_arena_lantai_tetap(); }
@@ -1394,7 +1395,7 @@ static void jrg_ptr_buang(int64_t id) {
     JrgPtrHal *h = jrg_ptr_hal[no];
     JrgSelPtr *s = h->sel[(id - 1) % JRG_PTR_HAL];
     h->sel[(id - 1) % JRG_PTR_HAL] = 0;
-    if (s->pesan > 1) jrg_pesan_lepas(s->pesan);
+    if ((uint64_t)s->pesan > 1) jrg_pesan_lepas(s->pesan);
     free(s);
     // Halaman terakhir masih akan diisi.
     if (--h->hidup == 0 && jrg_ptr_n >= (no + 1) * JRG_PTR_HAL) { free(h); jrg_ptr_hal[no] = 0; }
@@ -1425,7 +1426,7 @@ int32_t jrg_ptr_buka(int64_t id) {
 int64_t jrg_ptr_baca(int64_t id, JrgAny *keluar) {
     JrgSelPtr *s = jrg_ptr_cari(id);
     *keluar = s->isi;
-    if (s->pesan <= 1) jrg_any_salin(keluar);
+    if ((uint64_t)s->pesan <= 1) jrg_any_salin(keluar);
     return s->pesan;
 }
 

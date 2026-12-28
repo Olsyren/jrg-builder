@@ -329,6 +329,18 @@ impl Codegen {
         let (m, c) = (self.fresh("dtm."), self.fresh("dtc."));
         let (titip, diam, tunggu) = (self.fresh_label("diam.titip."), self.fresh_label("diam.mulai."), self.fresh_label("diam.tunggu."));
         let ragam = self.diam.dasar.is_some() as i32 | (ditahan.is_empty() as i32) << 1;
+        // Loop jinak yang tandanya sudah dipasang pemanggil fungsi ini: lokal pemanggil tidak dititipkan, jadi tidak diam (#1616).
+        let ragam = match self.diam.putaran.clone() {
+            Some((_, buka)) => {
+                let (b, x, g, r) = (self.fresh("dtj."), self.fresh("dtj."), self.fresh("dtj."), self.fresh("dtj."));
+                self.emit(format!("{} = load i8, ptr {}", b, buka));
+                self.emit(format!("{} = icmp eq i8 {}, 0", x, b));
+                self.emit(format!("{} = select i1 {}, i32 4, i32 0", g, x));
+                self.emit(format!("{} = or i32 {}, {}", r, g, ragam));
+                r
+            }
+            None => ragam.to_string(),
+        };
         self.emit(format!("{} = call i32 @jrg_ko_diam_mau(i32 {})", m, ragam));
         self.emit(format!("{} = icmp ne i32 {}, 0", c, m));
         self.terminate(format!("br i1 {}, label %{}, label %{}", c, titip, tunggu));

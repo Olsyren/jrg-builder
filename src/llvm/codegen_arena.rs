@@ -145,6 +145,7 @@ impl Codegen {
                         // `let c = make_chan(T, n)`: tipe elemennya tertulis, sama pastinya dengan anotasi.
                         let ty = match (&l.ty, &*l.init) {
                             (None, Expr::MakeChan { ty, .. }) => self.tipe_dari_anotasi(ty, &Default::default()).map(|t| JrgType::Chan(Box::new(t))),
+                            (None, Expr::Call { func, .. }) if self.chan_bawaan(func) => Some(JrgType::Chan(Box::new(JrgType::Any))),
                             _ => tipe(&l.ty),
                         };
                         keluar.push((n, ty));
@@ -163,6 +164,13 @@ impl Codegen {
                 _ => {}
             }
         }
+    }
+
+    /// `Chan::new` / `chan::make` milik bahasa: tanpa anotasi isinya bertag (`chan_bertag`).
+    fn chan_bawaan(&self, func: &Expr) -> bool {
+        matches!(func, Expr::PathExpr { segments, .. } if matches!(segments.as_slice(), [ns, f]
+            if ((ns == "Chan" && f == "new") || (ns == "chan" && f == "make"))
+                && self.unit_alias(ns).is_none() && !self.tables.impls.contains_key(ns.as_str())))
     }
 
     /// Apakah badan ini MUNGKIN mengalokasi di arena? Yang pasti tidak: angka, perbandingan, baca indeks, `len`,

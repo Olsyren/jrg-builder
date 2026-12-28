@@ -27,7 +27,7 @@ impl Codegen {
             Expr::Ident(name, nsp) => {
                 // Argumen yang bisa ditulis argumen sesudahnya disalin dulu (`f(A, ubah())`), seperti jalur bernamespace.
                 let salinan_arg;
-                let args = match self.salin_arg_pertama(args)? { Some(a) => { salinan_arg = a; &salinan_arg[..] } None => args };
+                let args = match self.salin_arg_pertama(args, false)? { Some(a) => { salinan_arg = a; &salinan_arg[..] } None => args };
                 // Sebuah VARIABEL yang memegang fungsi menang atas fungsi
                 // bernama yang kebetulan sama namanya — bayangannya sama
                 // dengan variabel lain, dan acuannya juga begitu.
@@ -173,12 +173,16 @@ impl Codegen {
 
     /// `f(A, .., g())` dengan `A` berakar `var` modul atau tangkapan closure, dan argumen sesudahnya bisa menulisnya:
     /// argumen pertama dievaluasi dan disalin sampai ke dalam lebih dulu (urutannya tetap), lalu dirujuk lewat lokal.
-    pub(crate) fn salin_arg_pertama(&mut self, args: &[Expr]) -> Result<Option<Vec<Expr>>, String> {
+    /// `luas`: juga yang cuma MENUMPANG nama itu (`if k $ A : B`, `Some(A)`, #1618); fungsi program memakai tipe harapannya.
+    pub(crate) fn salin_arg_pertama(&mut self, args: &[Expr], luas: bool) -> Result<Option<Vec<Expr>>, String> {
         let mut baru: Option<Vec<Expr>> = None;
         for i in 0..args.len().saturating_sub(1) {
             // Argumen di depannya harus bebas panggilan: mengevaluasi `args[i]` lebih dulu tidak boleh menggeser urutan.
             if args[..i].iter().any(crate::interpreter::capture::ada_panggilan) { break; }
-            if !self.ditulis_sesudahnya(&args[i], &args[i + 1..]) { continue; }
+            let sesudah: Vec<&Expr> = args[i + 1..].iter().collect();
+            let ditulis = self.ditulis_sesudahnya(&args[i], &args[i + 1..])
+                || (luas && !matches!(args[i], Expr::Closure { .. }) && self.pinjaman_ditulis(&args[i], &sesudah));
+            if !ditulis { continue; }
             let v = self.codegen_expr(&args[i], None)?;
             // Skalar cukup disimpan, tidak disalin; membuang hasilnya berarti `G[u()]` dihitung dua kali (#1562).
             let v = if Self::punya_penunjuk(&v.ty) || self.isi_dalam_perlu_salin(&v.ty) { self.salin_dalam(&v) } else { v };
@@ -322,7 +326,7 @@ impl Codegen {
             // Argumen pertama berakar `var` modul/tangkapan yang bisa DITULIS argumen sesudahnya (`arr::insert(A, 1, ubah())`):
             // disalin dulu ke lokal sementara — dulu dipinjam dan builtin membaca isi yang sudah ditulis (kabar Agus 12-16).
             let salinan_arg;
-            let args = match self.salin_arg_pertama(args)? { Some(a) => { salinan_arg = a; &salinan_arg[..] } None => args };
+            let args = match self.salin_arg_pertama(args, true)? { Some(a) => { salinan_arg = a; &salinan_arg[..] } None => args };
             // Argumen KURANG (kelebihan sudah ditolak parser): argumennya dievaluasi dulu lalu gagal SAAT JALAN, seperti
             // acuan — `arr::map(efek())` dulu ditolak saat kompilasi tanpa menjalankan `efek()` (AGI-20261203-14).
             if let Some(p) = Self::pesan_aritas_bawaan(&qualified, args.len()) {
@@ -1194,7 +1198,8 @@ impl Codegen {
         let bukan_variabel = matches!(obj, Expr::Ident(n, _)
             if self.lookup_local(n).is_none() && !self.var_global.contains_key(&self.k(n)));
         // Penerima yang bisa ditulis argumennya (`b.insert(0, f())`, `f` menulis tangkapan `b`): salinannya yang dipakai.
-        if self.ditulis_sesudahnya(obj, args) {
+        // Juga penerima yang cuma menumpang nama itu (`(if k $ a : b).map(..)`, #1618).
+        if self.ditulis_sesudahnya(obj, args) || (!matches!(obj, Expr::PathExpr { .. }) && self.pinjaman_ditulis(obj, &args.iter().collect::<Vec<_>>())) {
             let v = self.codegen_expr(obj, None)?;
             let v = if Self::punya_penunjuk(&v.ty) || self.isi_dalam_perlu_salin(&v.ty) { self.salin_dalam(&v) } else { v };
             let ty = v.ty.clone();
