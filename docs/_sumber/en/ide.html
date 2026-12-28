@@ -1,0 +1,101 @@
+<section class="panggung lebar">
+  <canvas id="siang" role="img" aria-label="A phone standing in the sun. Its shadow falls across the floor and the wall in the shape of a laptop."></canvas>
+  <div class="judul">
+    <h1>The IDE that turns your phone into a&nbsp;computer.</h1>
+    <p>Write code, run it, and package it as an APK with JRG IDE++. It runs on Linux, macOS, and Windows too.</p>
+    <div class="baris-tombol">
+      <a class="tombol" id="unduh-utama" href="{UNDUH}-android-arm64.apk">Download for Android</a>
+      <a class="tombol biasa" href="#unduh">Other systems</a>
+      <a class="tombol biasa" href="{REPO_IDE}">Source code</a>
+    </div>
+  </div>
+</section>
+
+<section class="tur">
+  <div>
+    <div class="kata"><h2>Every panel, one tap&nbsp;away.</h2>
+    <p class="antar">These are real screens. The interface is in Indonesian for now. Tap the bottom bar, just like in the app.</p></div>
+    <ul class="baris" id="tur-daftar">
+      <li><button type="button" data-l="tulis" aria-pressed="true"><b>Write</b><span>Syntax highlighting, suggestions as you type, and a row of symbols above the phone keyboard.</span></button></li>
+      <li><button type="button" data-l="keluaran" aria-pressed="false"><b>Output</b><span>Press the run button. If a program asks for input, answer it here.</span></button></li>
+      <li><button type="button" data-l="konsol" aria-pressed="false"><b>Console</b><span>A real terminal. <code>vi</code>, <code>top</code>, and Ctrl+C all work.</span></button></li>
+      <li><button type="button" data-l="masalah" aria-pressed="false"><b>Problems</b><span>Errors show up before you run. Tap one and the cursor jumps to that line.</span></button></li>
+      <li><button type="button" data-l="cari" aria-pressed="false"><b>Search</b><span>Find and replace across all files. The old versions are kept in History.</span></button></li>
+      <li><button type="button" data-l="ai" aria-pressed="false"><b>AI</b><span>Use the provider you choose. Nothing changes until you apply a suggestion.</span></button></li>
+    </ul>
+  </div>
+  <div class="hp"><div class="layar" id="layar">
+    <img class="tampil" data-l="tulis" src="aset/ide/layar-tulis.webp" alt="The editor with nilai.jrg open, a 20-line program that averages three students' marks.">
+    <img loading="lazy" data-l="keluaran" src="aset/ide/layar-keluaran.webp" alt="The Output panel: Ani 92, Budi 78, Citra 85, average 85.">
+    <img loading="lazy" data-l="konsol" src="aset/ide/layar-konsol.webp" alt="The Console panel running jrgc nilai.jrg in bash.">
+    <img loading="lazy" data-l="masalah" src="aset/ide/layar-masalah.webp" alt="The Problems panel pointing at line 19: the variable jumalh is unknown.">
+    <img loading="lazy" data-l="cari" src="aset/ide/layar-cari.webp" alt="Searching all files for the word jumlah.">
+    <img loading="lazy" data-l="ai" src="aset/ide/layar-ai.webp" alt="The AI assistant panel with its question box.">
+    <button type="button" data-l="keluaran" aria-label="Run" style="left:84%;top:0;width:16%;height:6.6%"></button>
+    <button type="button" data-l="keluaran" aria-label="Output" style="left:0;bottom:0;width:25%;height:5.4%"></button>
+    <button type="button" data-l="konsol" aria-label="Console" style="left:25%;bottom:0;width:20%;height:5.4%"></button>
+    <button type="button" data-l="masalah" aria-label="Problems" style="left:45%;bottom:0;width:23%;height:5.4%"></button>
+    <button type="button" data-l="cari" aria-label="Search" style="left:68%;bottom:0;width:16%;height:5.4%"></button>
+    <button type="button" data-l="ai" aria-label="AI" style="left:84%;bottom:0;width:16%;height:5.4%"></button>
+  </div></div>
+</section>
+
+<section class="apk lebar" id="apk">
+  <canvas id="lapisan" role="img" aria-label="The five layers of an APK drop and close into one block. The orange layer is your code."></canvas>
+  <div class="muat" id="apk-muat">
+    <div class="atas"><h2>Folder in, APK&nbsp;out.</h2>
+    <p class="antar">It all happens on the phone, without the Android SDK. Start from a JRG, Lua, JavaScript, or SQL program, an HTML site, or a link.</p></div>
+    <div class="bawah"><ul class="baris">
+      <li><b>Manifest</b><span>The name, version, and permissions you fill in.</span></li>
+      <li class="milikmu"><b>Your code</b><span>Your project folder, as it is.</span></li>
+      <li><b>Resources</b><span>The icon files and the table that points to them.</span></li>
+      <li><b>Activity</b><span>The Android app shell.</span></li>
+      <li><b>JRG engine</b><span>The server and the code runner, included.</span></li>
+    </ul>
+    <p class="tutupnya">The result is about 7.5 MB and already signed. The key is made once on your phone, so the next version can install over the old one.</p></div>
+  </div>
+</section>
+
+<section class="gelap lebar" id="malam-mulai"><div>
+  <div class="dua"><h2>There's Ubuntu&nbsp;inside.</h2><p class="antar">On Android, without root. Install it once from the Linux menu, then compilers, Git, and other Ubuntu packages are a <code>pkg&nbsp;install</code> away. On a computer, the terminal uses the shell you already have.</p></div>
+  <ul class="baris perintah">
+    <li><code>pkg install rust</code><span>rustc and cargo from Ubuntu. The run button picks them up.</span></li>
+    <li><code>debian</code><span>Debian 13 can sit next to Ubuntu 24.04. Each terminal session uses one of them.</span></li>
+    <li><code>cd ~/berkas</code><span>The same folder that's open in the editor.</span></li>
+    <li><code>buka main.rs</code><span>Opens the file in a new tab, straight from the terminal.</span></li>
+  </ul>
+</div></section>
+
+<section class="sumber">
+  <div class="dua"><h2>Written in its own&nbsp;language.</h2><p class="antar">The server is 3,847 lines of JRG. The interface is HTML, CSS, and JavaScript with no outside libraries. In this picture, JRG IDE++ has its own source code open.</p></div>
+  <figure><img loading="lazy" width="2000" height="1250" src="aset/ide/laptop-sumber.webp" alt="JRG IDE++ on a laptop screen with its own src/main.jrg open and the file tree on the left."></figure>
+  <ul class="baris berkas">
+    <li style="--p:1.000"><b>main.jrg<span>2,092 lines</span></b>Files, running code, and the language list</li>
+    <li style="--p:0.352"><b>linux.jrg<span>737 lines</span></b>Ubuntu and Debian on Android</li>
+    <li style="--p:0.237"><b>terminal.jrg<span>495 lines</span></b>The PTY terminal, through libc</li>
+    <li style="--p:0.122"><b>git.jrg<span>255 lines</span></b>Status, commits, branches, pull, push</li>
+    <li style="--p:0.066"><b>kunci.jrg<span>139 lines</span></b>Locks the server against other programs</li>
+    <li style="--p:0.062"><b>komputer.jrg<span>129 lines</span></b>The Linux, macOS, and Windows parts</li>
+  </ul>
+</section>
+
+<section>
+  <h2 class="kecil">Eighteen languages, one run&nbsp;button.</h2>
+  <ul class="baris bhs">
+    <li><span>Already in the APK.</span><b>JRG, Shell, Lua, JavaScript, SQL</b></li>
+    <li><span>Downloaded once from inside the IDE, 12 MB at most. After that they work offline.</span><b>Python, TypeScript, CoffeeScript, Ruby, Scheme, Prolog</b></li>
+    <li><span>Through a compiler: from Ubuntu on the phone, or the one already on your computer.</span><b>C, C++, Assembly, Rust, Zig, Fortran, Java</b></li>
+  </ul>
+</section>
+
+<section class="tutup lebar">
+  <canvas id="malam" role="img" aria-label="The same phone at night. The laptop screen on the wall now glows orange."></canvas>
+  <div class="ajakan"><h2>Install JRG&nbsp;IDE++.</h2><p>Version {VERSI_IDE}, free, MIT licensed.</p></div>
+</section>
+<section class="unduh" id="unduh">
+  <details name="os" data-os="android" open><summary><b>Android</b><span>Android 8 and up, arm64</span></summary><div class="cara"><ol><li>Download the APK, about 38&nbsp;MB.</li><li>Open it from your file manager and allow installs from that source.</li><li>Want Ubuntu? Open Lainnya (More), then Linux.</li></ol><a class="tombol" href="{UNDUH}-android-arm64.apk">Download for Android</a></div></details>
+  <details name="os" data-os="linux"><summary><b>Linux</b><span>x86_64, Ubuntu 22.04, Debian 12, or newer</span></summary><div class="cara"><ol><li>Download it, about 22&nbsp;MB, and extract the <code>.tar.gz</code> file.</li><li>Run <code>./jrg-ide</code>. The IDE opens in your browser.</li><li><code>./jrg-ide --menu</code> adds its icon to the app menu.</li></ol><a class="tombol" href="{UNDUH}-linux-x86_64.tar.gz">Download for Linux</a></div></details>
+  <details name="os" data-os="macos"><summary><b>macOS</b><span>macOS 11 and up, Apple Silicon or Intel</span></summary><div class="cara"><ol><li>Pick Apple Silicon for a Mac with an M chip, or Intel. Each is about 20&nbsp;MB.</li><li>Extract it, then open <code>JRG IDE++.app</code>.</li><li>If macOS blocks it, check the checksum first, then go to System Settings, Privacy &amp; Security, Open Anyway.</li></ol><div class="berdua"><a class="tombol" href="{UNDUH}-macos-aarch64.tar.gz">Download for Apple Silicon</a><a class="tombol biasa" href="{UNDUH}-macos-x86_64.tar.gz">Download for Intel</a></div></div></details>
+  <details name="os" data-os="windows"><summary><b>Windows</b><span>Windows 10 and 11</span></summary><div class="cara"><ol><li>Download it, about 21&nbsp;MB, extract everything in the zip, then open <code>JRG IDE++.cmd</code>.</li><li>If Windows shows a warning, check the checksum first, then choose More info, Run anyway.</li><li>The full terminal needs <a href="https://gitforwindows.org">Git for Windows</a>.</li></ol><a class="tombol" href="{UNDUH}-windows-x86_64.zip">Download for Windows</a></div></details>
+  <p class="periksa">The packages aren't certified yet, so Windows and macOS may show a warning. The <a href="{RILIS_IDE}/SHA256SUMS"><code>SHA256SUMS</code></a> file lets you check that your download is intact. <a href="web_dokumentasi/editor.html#checking-the-download">How to check it</a>.</p>
+</section>

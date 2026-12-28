@@ -26,6 +26,10 @@ impl Parser {
     // ── Type parsing ──────────────────────────────────────────────────────
 
     pub(crate) fn parse_type(&mut self) -> Result<TypeExpr, ParseError> {
+        self.dengan_sarang(Self::parse_type_dalam)
+    }
+
+    fn parse_type_dalam(&mut self) -> Result<TypeExpr, ParseError> {
         match self.current().kind.clone() {
             TokenKind::Bang => { self.advance(); Ok(TypeExpr::Never) }
             TokenKind::Star => {
@@ -126,6 +130,10 @@ impl Parser {
                 };
                 if let Some(p) = prim {
                     self.advance();
+                    if matches!(p, PrimTy::F128) && !crate::interpreter::konversi::f128_diterima() {
+                        return Err(ParseError { msg: crate::interpreter::konversi::pesan_f128_belum_ada(),
+                                                span: self.merge_span(lo) });
+                    }
                     return Ok(TypeExpr::Primitive(p));
                 }
                 let _tak_terpakai = match "" {
@@ -165,8 +173,11 @@ pub fn nilai_nol(ty: &TypeExpr, span: Span) -> Option<Expr> {
         TypeExpr::Primitive(p) => match p {
             PrimTy::I8 | PrimTy::I16 | PrimTy::I32 | PrimTy::I64 | PrimTy::I128 | PrimTy::Isize
             | PrimTy::U8 | PrimTy::U16 | PrimTy::U32 | PrimTy::U64 | PrimTy::U128 | PrimTy::Usize
-            | PrimTy::Int | PrimTy::Uint | PrimTy::Byte => lit(LitKind::Int(0)),
-            PrimTy::F32 | PrimTy::F64 | PrimTy::F128 => lit(LitKind::Float(0.0)),
+            | PrimTy::Int | PrimTy::Uint | PrimTy::Byte => lit(LitKind::bulat(0)),
+            // `f32` sungguhan: nolnya `0.0 as f32`, jadi `var a: [4]f32` berisi `f32` seperti anotasi yang ditulis.
+            PrimTy::F32 if crate::interpreter::konversi::f32_sungguhan() => Some(Expr::Cast {
+                expr: Box::new(Expr::Literal(LitKind::pecahan(0.0), span)), ty: Box::new(ty.clone()), span }),
+            PrimTy::F32 | PrimTy::F64 | PrimTy::F128 => lit(LitKind::pecahan(0.0)),
             PrimTy::Bool => lit(LitKind::Bool(false)),
             PrimTy::Str | PrimTy::String_ => lit(LitKind::Str(String::new())),
             PrimTy::Rune => lit(LitKind::Rune('\0')),

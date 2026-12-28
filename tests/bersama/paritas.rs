@@ -2,6 +2,108 @@
 // dibaca `backend_parity.rs` dan `llvm_parity.rs` lewat `include!`, jadi satu tabel dua tes.
 
 const PARITAS: &[(&str, &str)] = &[
+    // Temuan Bayu 2026-12-14: `str(x)` lewat kait `to_string` seperti tiap jalur tampil (dulu `Display` polos di acuan).
+    ("str memakai kait to_string, juga bersarang", "package main\nstruct T { pub n: int }\nimpl T {\n pub fn to_string(self) -> string { return \"T\" + str(self.n) }\n}\npub fn main() {\n let t = T { n: 1 }\n wok(t, str(t), fmt::sprint(t), \"x\" + t, [t], str([t, t]), len(str(t)))\n}\n"),
+    // Temuan Bayu 2026-12-14: modus seri dijawab nilai terkecil, apa pun urutan datanya.
+    ("dok::stat_mode seri tidak bergantung urutan", "package main\npub fn main() {\n wok(dok::stat_mode([1, 2, 2, 3, 3]), dok::stat_mode([3, 3, 2, 2]), dok::stat_mode([5, 1, 5, 1, 9]))\n}\n"),
+    // AGI-20261203-16: sub-pola literal atas field privat di modul pemiliknya — `--vm`/`--jit` dulu menolaknya sendirian.
+    ("pola: sub-pola literal atas field privat di modul pemiliknya", "package main\nstruct Brankas {\n pub label: string,\n pin: int,\n}\nimpl Brankas {\n fn buat() -> Brankas { return Brankas { label: \"utama\", pin: 1337 } }\n}\npub fn main() {\n let b = Brankas::buat()\n wok(match b { Brankas { pin: 1337 } => \"cocok\", _ => \"tidak\" })\n wok(match b { Brankas { pin: 7 } => \"cocok\", _ => \"tidak\" })\n}\n"),
+    // AGI-20261203-16, sisi positif: pola atas field privat di method tipenya (dan turunannya), field `pub` dari luar.
+    ("pola: field privat dari method sendiri dan turunan", r#"package main
+struct Brankas {
+    pub label: string,
+    pin: int,
+}
+impl Brankas {
+    fn buat() -> Brankas { return Brankas { label: "utama", pin: 1337 } }
+    fn cocok(self, n: int) -> bool {
+        let Brankas { pin: p } = self
+        match self {
+            Brankas { pin: 1337 } => p == n,
+            _ => false,
+        }
+    }
+}
+struct Anak: Brankas { warna: string }
+impl Anak {
+    fn intip(self) -> int { let Anak { pin: q, .. } = self
+        return q }
+}
+pub fn main() {
+    let b = Brankas::buat()
+    let Brankas { label: l, .. } = b
+    let m = match b { Brankas { label: "utama" } => "pub-ok", _ => "?" }
+    wok(l, m, b.cocok(1337))
+    wok(Anak::intip(Anak { label: "a", pin: 7, warna: "merah" }))
+}
+"#),
+    // Bulat yang tak terwakili `f128` dibandingkan TEPAT (diukur Yoga 2026-12-13: dulu dibulatkan, `n == m` benar).
+    ("bulat raksasa lawan f128 dibandingkan tepat", r#"pub fn main() {
+    let n: i128 = 100000000000000000000000000000000001
+    let m: f128 = 100000000000000000000000000000000000.0
+    wok(n > m, n == m, n != m, m < n, m == n, n < (0.1 as f128))
+    wok(arr::sort([n, m]), arr::max([m, n]), [n].contains(m))
+    let zs: []f128 = [0.1, 0.2, 0.7]
+    wok(arr::sum(zs), arr::product(zs), arr::sum([1, zs[0]]), zs.sum())
+}"#),
+    ("arr::sum dan statistik atas f32", r#"pub fn main() {
+    let ys: []f32 = [0.1, 0.2, 0.7]
+    wok(arr::sum(ys), arr::product(ys), ys.sum(), arr::sum([0.5, ys[0]]))
+    wok(arr::mean(ys), arr::median(ys), arr::std_dev(ys), arr::variance(ys))
+}"#),
+    // P4.5 (2026-12-12): `f128` sungguhan, dulu ditolak parser (P0) — kedua program ini pindah dari tabel penolakan.
+    ("f128 di anotasi dihitung 128 bit", "package main\npub fn main() { let c: f128 = 1.0 / 3.0\n wok(c) }"),
+    ("f128 sebagai sasaran as dan parameter", "package main\nfn f(x: f128) { wok(x * 3) }\npub fn main() { wok(2 as f128)\n f(0.1) }"),
+    // AGI-20261215-06: `let .. else` dulu membuang pengikat berhuruf kapital dan pola `|`, lalu membaca nama luar.
+    ("let-else: pengikat kapital, alternatif, varian unit yang menguji",
+     "package main\nenum E { A(int), B(int), K }\nfn f(o) { let Some(X) = o else { return -1 }\n return X }\nfn g(e) { let x = 99\n let E::A(x) | E::B(x) = e else { return -1 }\n return x }\nfn h(o) { let Some(K) = o else { return \"bukan K\" }\n return \"K\" }\npub fn main() { let X = 99\n wok(f(Some(42)), X, f(None), g(E::B(7)), g(E::K), h(Some(E::K)), h(Some(E::A(1))))\n let (b, K) = (2, E::K)\n wok(b) }"),
+    // AGI-20261119-04 (#1079): enam anomali sintaks lexer/parser.
+    ("sintaks: closure fn bertipe kembalian, & bitwise rapat, blok berlabel, else-if-let, let-else mut",
+     "package main\npub fn main() {\n let f = fn(x: int) -> int { return x * 2 }\n let mutex = 6\n let mu = 3\n let a = 5\n wok(f(4), a&mutex, a&mu)\n let x = { 'luar: loop { break 'luar }; 99 }\n let o = Some(2)\n if false { wok(0) } else if let Some(v) = o { wok(x, v) } else { wok(0) }\n let (mut p, q) = (1, 2) else { return }\n p = p + 10\n wok(p, q)\n}"),
+    ("ribuan baris kosong dan komentar tidak menghabiskan stack lexer", "package main\npub fn main() {\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n// k\n wok(7)\n}"),
+    // AGI-20261119-02 (#1077): penanda `...` dulu tertimpa panggilan bersarang di dalam argumen dan tergeser.
+    ("spread di samping panggilan bersarang", "package main\nfn show(a, b, c) { return str(a) + \",\" + str(b) + \",\" + str(c) }\nfn tiga(a, b, c) { return a + b + c }\nfn id(x) { return x }\npub fn main() { wok(show(10, id(5), ...[999]))\n wok(tiga(...[1, 2], id(3)))\n wok(show(...[10], id(20), ...[30])) }"),
+    // AGI-20261119-01 (#1076): prefiks basis dilepas tepat sekali — `0x0b1` dulu diam-diam `1`, `0x0b` dan `0Xff` ditolak.
+    ("literal bulat: prefiks basis tepat sekali, huruf besar sah", "package main\npub fn main() { wok(0x0b1, 0x0b0b1, 0x0b0a, 0x0_b1, 0x0b, 0Xff, 0O77, 0B101, 0b0_1) }"),
+    // AGI-20261119-07: header `[..]` ditulis dengan jalur UTUH — dulu jalur di atas 64 karakter dipotong jadi `40…12 (N karakter)`
+    // dan karakter tak terlihat jadi `\u{200b}` (sintaks Rust), jadi `toml::stringify` menulis TOML yang rusak.
+    ("toml::stringify: header tabel panjang dan bertanda samar kembali utuh lewat toml::parse", r#"package main
+pub fn main() {
+    let panjang = str::repeat("abcdefghij", 8)
+    let samar = "a" + str(rune(8203)) + "b"
+    var d = {"aot": [{"n": 1}, {"n": 2}]}
+    d = dict::set(d, panjang, {"x": 1, "dalam": {"y": 2}})
+    d = dict::set(d, samar, {"z": 3})
+    let t = toml::stringify(d).unwrap()
+    wok(str::contains(t, "[" + panjang + "]"), str::contains(t, "…"), str::contains(t, "\\u{"))
+    wok(toml::parse(t).unwrap() == d)
+}
+"#),
+    // Pembaca berkas bertahap: baris `\r\n`, baris akhir tanpa `\n`, potongan, `None`/kosong di ujung, galatnya.
+    ("fs::open dan pembaca bertahap", r#"package main
+pub fn main() {
+    let p = fs::join(fs::temp_dir(), "jrg-bertahap-" + str(proses::pid()) + ".txt")
+    fs::write(p, "satu\r\ndua\ntiga")
+    let n = fs::open(p)
+    var baris = []
+    loop {
+        match fs::read_line(n) { Some(b) => { baris = arr::push(baris, b) }, None => { break } }
+    }
+    wok(baris, fs::read_line(n))
+    fs::close(n)
+    let m = fs::open(p)
+    wok(fs::read_chunk(m, 4), fs::read_chunk(m, 100), fs::read_chunk(m, 3))
+    fs::close(m)
+    fs::delete(p)
+    wok(typeof(m))
+}
+"#),
+    // `dok::password_needs_rehash`: putaran tersimpan dibanding sasaran (bawaan 600000); hash rusak juga `true`.
+    ("dok::password_needs_rehash", "package main\npub fn main() {\n let lama = dok::password_hash(\"s\", 1000)\n \
+     wok(dok::password_needs_rehash(lama), dok::password_needs_rehash(lama, 1000), dok::password_needs_rehash(lama, 2000))\n \
+     wok(dok::password_needs_rehash(\"pbkdf2$sha256$600000$a$b\"), dok::password_needs_rehash(\"bukan-hash\"), \
+     dok::password_needs_rehash(\"pbkdf2$sha256$x$a$b\"))\n \
+     wok(dok::password_verify(\"s\", lama))\n}\n"),
     // Fase J4 (#976): `f.floor` atas bilangan dulu `<native fn>` di `--vm`; acuan dan LLVM membacanya sebagai nilai.
     ("method math:: atas bilangan tanpa kurung", "package main\npub fn main() { let f = 2.5\n let i = -3\n wok(f.floor, i.abs, f.round, (1.0).is_finite)\n wok(f.floor + 1.0) }"),
     // Fase REGEX-LINEAR (#841): `^.*x$` atas `abx` dulu `false` di dua mesin; `a+?` dibaca rakus.
@@ -658,6 +760,10 @@ pub fn main() {
     wok(dok::db_query(db, "SELECT CAST(x'ff41' AS TEXT) AS rusak"))
     wok(dok::db_query(db, "SELECT CAST(CAST(x'ff41' AS TEXT) AS BLOB) AS rusak"))
     dok::db_close(db)
+    let d16 = dok::db_open(":memory:").unwrap()
+    dok::db_exec(d16, "PRAGMA encoding = 'UTF-16le'", []).unwrap()
+    wok(dok::db_query(d16, "SELECT x'41004200' AS b, 'é' AS t"))
+    dok::db_close(d16)
 }
 "#),
     // Fase SEBAR: basis bertipe lain sah selama field-nya bagian dari sasaran.
@@ -694,6 +800,28 @@ pub fn main() {
     wok(fs::try_read(f))
     fs::delete(f)
 }"#),
+    // Fase AMAN-44 (#1021): kunci JSON kembar ditolak — pengurai lain memilih yang pertama (CouchDB CVE-2017-12635).
+    ("dok::json_decode: kunci kembar, lewat escape, bersarang, di objek besar jadi Err; kunci beda tetap", r#"package main
+pub fn main() {
+    wok(dok::json_decode("{\"admin\": false, \"adm\\u0069n\": true}"))
+    wok(dok::json_decode("{\"a\": {\"b\": 1, \"b\": 2}}"))
+    var t = "{"
+    for i in 0..20 { t += "\"k" + str(i) + "\": " + str(i) + ", " }
+    wok(dok::json_decode(t + "\"k3\": 0}"))
+    wok(dok::json_decode(t + "\"k20\": 0}").is_ok(), dok::json_decode("{\"a\": 1, \"A\": 2}"))
+}"#),
+    // Fase AMAN-51 (#1040): struct PROGRAM bernama `Ptr` bukan pegangan pustaka — tetap jadi objek JSON.
+    ("struct program bernama Ptr tetap tersandikan JSON", "package main\nstruct Ptr { pub id: int }\npub fn main() { wok(json::stringify(Ptr { id: 3 }), json::pretty([Ptr { id: 4 }])) }"),
+    // Fase AMAN-44: bacaan berkas utuh berbatas 256 MiB; `/dev/zero` dulu dibaca sampai memori mesin habis.
+    ("bacaan utuh berbatas: perangkat tanpa ujung jadi Err", r#"package main
+pub fn main() {
+    wok(fs::try_read("/dev/zero"))
+    wok(fs::read_base64("/dev/zero"))
+    let f = fs::temp_dir() + "/jrg_paritas_batas.txt"
+    fs::write(f, "kecil")
+    wok(fs::try_read(f), file::read(f))
+    fs::delete(f)
+}"#),
     ("literal struct yang isinya cuma basis sebar",
      "package main\nstruct A { pub x: int, pub y: int }\npub fn main() {\n let a = A { x: 1, y: 2 }\n wok(A { ...a })\n let b = A { ...a }\n wok(b.x + b.y)\n}"),
     // Fase WAJIB: default cuma untuk field yang tidak diisi, sesudah field tertulis, di tempat
@@ -727,8 +855,6 @@ pub fn main() {
      "wok(match 5 { 1.0..=9.0 => \"f\", _ => \"lain\" }, match 9 { 1..9 => \"i\", _ => \"lain\" }, match 1 { ..1.5 => \"bawah\", _ => \"lain\" })\n"),
     ("let: literal yang cocok mengikat sisanya",
      "let (a, 5) = (1, 5)\nlet None = Option::None\nlet [x, 2] = [1, 2]\nlet 7 = 7\nwok(a, x)\n"),
-    ("let: varian unit milik pemakai sebagai pola let",
-     "enum E { A, B }\nlet A = E::A\nwok(\"ok\")\n"),
     ("parameter dan for: pola cocok tetap jalan",
      "fn f((a, 5)) { return a }\nwok(f((9, 5)))\nfor _, (p, 1) in [(3, 1), (4, 1)] { wok(p) }\n"),
     // ── Fase TERM: lebar tampil, mode tanpa terminal, dan `exit` ─────────
@@ -1068,15 +1194,13 @@ pub fn main() {
      "package main\npub fn main() {\n \
       let ch = make_chan(int)\n \
       spawn { ch <- 1\n \
-              var i = 0\n \
-              while i < 200000 { i = i + 1 }\n \
+              time::sleep_ms(300)\n \
               wok(\"goroutine selesai\") }\n \
       wok(<-ch) }"),
     // Tanpa channel sama sekali: goroutine yang cuma mencetak tetap tercetak.
     ("goroutine: tanpa channel pun ditunggu",
      "package main\npub fn main() {\n \
-      spawn { var i = 0\n \
-              while i < 200000 { i = i + 1 }\n \
+      spawn { time::sleep_ms(300)\n \
               wok(\"selesai tanpa channel\") }\n \
       wok(\"utama\") }"),
     ("tugas: is_done berkali lalu await",    "package main\npub fn main() { let a = Future::new(|| { time::sleep_ms(400)\n  return 7 })\n wok(future::is_done(a))\n wok(future::is_done(a))\n wok(future::await(a)) }"),
@@ -2337,8 +2461,8 @@ pub fn main() {
     ("fs::join: semua potongan ikut", "package main\npub fn main() { wok(fs::join(\"a\", \"b\", \"c\"), fs::join(\"a/\", \"b\", \"c\", \"d\"), fs::join(\"a\", \"/b\", \"c\")) }"),
     // Fase JSON: satu pengurai ketat (`json_inti`) untuk `json::parse` dan `dok::json_decode`.
     // Dulu teks non-ASCII rusak (`é` jadi `Ã©`) dan pasangan surrogate hilang.
-    ("json::parse: teks non-ASCII utuh, surrogate, angka, kunci kembar, bolak-balik stringify",
-     "package main\npub fn main() {\n    wok(json::parse(\"{\\\"a\\\": 1, \\\"b\\\": [true, null, 2.5, \\\"x\\\"], \\\"é\\\": \\\"naïve 😀\\\"}\"))\n    wok(json::parse(\"\\\"é\\\"\") == \"é\", len(json::parse(\"\\\"é\\\"\")), json::parse(\"\\\"\\\\ud83d\\\\ude00\\\\u00e9\\\\n\\\\b\\\\f\\\"\"))\n    wok(json::parse(\" [1, -0, 1e3, 123456789012345678901234567890] \"), typeof(json::parse(\"3\")), typeof(json::parse(\"3.0\")), typeof(json::parse(\"null\")))\n    wok(json::parse(\"{\\\"a\\\": 1, \\\"a\\\": 2}\"), json::parse(\"{}\"), json::parse(\"[]\"), json::parse(\"true\"), json::parse(\"false\"))\n    wok(json::parse(json::stringify({\"k\": [\"é\", 1.5, nil, {\"z\": true}]})))\n    wok(dok::json_decode(\"{\\\"a\\\": [1, 2.5, null], \\\"é\\\": \\\"ü\\\"}\"), dok::json_decode(\"tidak\"), dok::json_decode(\"1 2\"))\n}\n"),
+    ("json::parse: teks non-ASCII utuh, surrogate, angka, bolak-balik stringify",
+     "package main\npub fn main() {\n    wok(json::parse(\"{\\\"a\\\": 1, \\\"b\\\": [true, null, 2.5, \\\"x\\\"], \\\"é\\\": \\\"naïve 😀\\\"}\"))\n    wok(json::parse(\"\\\"é\\\"\") == \"é\", len(json::parse(\"\\\"é\\\"\")), json::parse(\"\\\"\\\\ud83d\\\\ude00\\\\u00e9\\\\n\\\\b\\\\f\\\"\"))\n    wok(json::parse(\" [1, -0, 1e3, 123456789012345678901234567890] \"), typeof(json::parse(\"3\")), typeof(json::parse(\"3.0\")), typeof(json::parse(\"null\")))\n    wok(json::parse(\"{}\"), json::parse(\"[]\"), json::parse(\"true\"), json::parse(\"false\"))\n    wok(json::parse(json::stringify({\"k\": [\"é\", 1.5, nil, {\"z\": true}]})))\n    wok(dok::json_decode(\"{\\\"a\\\": [1, 2.5, null], \\\"é\\\": \\\"ü\\\"}\"), dok::json_decode(\"tidak\"), dok::json_decode(\"1 2\"))\n}\n"),
     // Fase JSON-LLVM: `json::` lewat LLVM, dan karakter kendali di-escape oleh penyandinya.
     ("json:: urai, sandi rapat dan rapi, get/has/keys/values, bolak-balik, iterasi hasil urai",
      "package main\npub fn main() {\n    let j = json::parse(\"{\\\"a\\\": 1, \\\"b\\\": [true, null, 2.5, \\\"x\\\"], \\\"é\\\": \\\"naïve 😀\\\", \\\"o\\\": {\\\"z\\\": []}}\")\n    wok(j)\n    wok(json::stringify(j))\n    wok(json::pretty(j))\n    wok(json::pretty([1, 2], 0), json::pretty({\"a\": 1}, 4))\n    wok(json::stringify({\"a\": 1, \"b\": [true, nil, 2.5, \"x\\\"y\\n\"]}), json::stringify([1, 2.0, \"é\"]), json::stringify(1.0), json::stringify(\"teks\"), json::stringify(nil), json::stringify([[1, 2], [3]]))\n    wok(json::get(j, \"a\"), json::get(j, \"tak ada\"), json::has(j, \"b\"), json::has(j, \"q\"), json::keys(j), json::values(json::parse(\"{\\\"b\\\": 1, \\\"a\\\": 2}\")))\n    wok(json::parse(\"[1, -0, 1e3]\"), typeof(json::parse(\"3\")), typeof(json::parse(\"3.0\")), typeof(json::parse(\"null\")), typeof(json::parse(\"\\\"s\\\"\")), typeof(json::parse(\"[]\")), typeof(json::parse(\"{}\")))\n    wok(json::parse(json::stringify({\"k\": [\"é\", 1.5, nil, {\"z\": true}]})))\n    let a = json::parse(\"[10, 20, 30]\")\n    wok(len(a), a[1])\n    for _, x in a { wok(x) }\n}\n"),
@@ -2726,5 +2850,634 @@ pub fn main() {
       var k = K { v: V { x: 1 }, s: \"k\" }\n k.v += V { x: 2 }\n k.s += V { x: 3 }\n wok(k.v.x, k.s)\n\
       var a = [V { x: 1 }]\n a[0] += V { x: 4 }\n var t = \"t\"\n t += V { x: 9 }\n wok(a[0].x, t) }"),
     ("for atas rentang tak berawal 0: indeks, lalu (indeks, nilai)",
-     "for i in 5..8 { wok(i) }\nfor i, x in 5..=7 { wok(i, x) }\nlet a = 3\nfor i, x in a..a + 2 { wok(i, x) }\n"),
+     "for i in 5..8 { wok(i) }\nfor i, x in 5..=7 { wok(i, x) }\nlet a = 3\nfor i, x in a..a + 2 { wok(i, x) }\n"),    ("struct berisi banyak kunci dari json::merge, tulis field, sebar (hasher struct berbatas)",
+     "struct P { pub x: int, pub y: int }\nvar d = dict::new()\nfor i in 0..200 { d = dict::set(d, «k${i}», i) }\n\
+      let m = json::merge(d, P { x: 1, y: 2 })\nvar t = 0\nfor i in 0..200 { t = t + m[«k${i}»] }\n\
+      wok(typeof(m), len(json::keys(m)), t, m.x, m.y)\nvar p = P { x: 3, y: 4 }\np.x = p.x + p.y\n\
+      let q = P { y: 9, ...p }\nwok(p, q, q.x * q.y)\n"),
+    ("struct 20 field lewat batas bentuk rapat, sebar, == lintas jalur, dict literal (J7 bentuk)",
+     "struct B { pub f0: int = 0, pub f1: int = 1, pub f2: int = 2, pub f3: int = 3, pub f4: int = 4, pub f5: int = 5, pub f6: int = 6, pub f7: int = 7, pub f8: int = 8, pub f9: int = 9, pub f10: int = 10, pub f11: int = 11, pub f12: int = 12, pub f13: int = 13, pub f14: int = 14, pub f15: int = 15, pub f16: int = 16, pub f17: int = 17, pub f18: int = 18, pub f19: int = 19 }\nstruct P { pub x: int, pub y: int }\npub fn main() {\n    var b = B { f3: 30, f19: 190 }\n    b.f7 = b.f3 + b.f19\n    wok(b.f0, b.f3, b.f7, b.f19, len(json::keys(b)))\n    let c = B { f1: 11, ...b }\n    wok(c.f1, c.f7, c == b, B {} == B {})\n    let p = P { x: 1, y: 2 }\n    let q = json::merge(dict { y: 2 }, P { x: 1, y: 0 })\n    wok(p, q, p == P { y: 2, x: 1 }, q.y)\n    let d = dict { a: 1, b: 2 }\n    wok(d, typeof(d), d[\"a\"] + d.b)\n    var r = P { x: 5, y: 6 }\n    r.y = r.x * r.y\n    wok(r, r.y)\n}\n"),
+    ("pola literal adalah uji == (2 cocok dengan 2.0, seperti rentang), juga di lengan atau",
+     "fn k(v) { match v { 2 => 7, _ => 13 } }\nfn f(v) { match v { 2.0 => 7, _ => 13 } }\nfn s(v) { match v { \"a\" => 1, \"x\" => 2, _ => 3 } }\nfn n(v) { match v { -5 => 1, 0 => 2, _ => 3 } }\nfn c(v) { match v { 'a' => 1, 97 => 2, _ => 3 } }\nfn b(v) { match v { true => 1, 1 => 2, _ => 3 } }\nwok(k(2.0), k(2), f(2), f(2.0), f(2.5))\nwok(s(\"a\"), s(\"x\"), s(1))\nwok(n(-5), n(-5.0), n(0.0), n(nil))\nwok(c('a'), c(97), c(97.0))\nwok(b(true), b(1), b(1.0), b(false))\nlet x = 2.0\nwok(match x { 1 | 2 | 3 => \"dua\", 4..=8 => \"rentang\", _ => \"lain\" })\n"),
+    // `const` lokal dan fungsi bernama di ekor blok: LLVM dulu membuang `const` lokal (pakai
+    // `const` modul yang bernama sama), VM membaca fungsi modul dari ekor blok `for`/`if`/`{ }`.
+    ("const lokal: membayangi const modul, cakupan blok, closure, fungsi bersarang, anotasi",
+     "package main\nconst KOTA = \"jakarta\"\nconst K = 1\nfn tanpa_anotasi() { const K = 7; K * 2 }\nfn dalam() -> int { fn bantu() -> int { const Q = 3; Q + 1 }  bantu() }\npub fn main() {\n  const KOTA = \"bogor\"\n  wok(KOTA)\n  let n = 1\n  { const n = 2; wok(n) }\n  wok(n)\n  let f = |x| { const T = 10; x + T + K }\n  wok(f(5))\n  const S = \"luar\"\n  let g = || S\n  wok(g(), tanpa_anotasi(), dalam())\n  for i in 0..2 { const L = i * 10; wok(L) }\n  let m = match 2 { 2 => { const Q = \"lengan\"; Q }, _ => \"x\" }\n  const A: float = 2.5\n  wok(m, A + 1.0, K)\n}\n"),
+    ("fungsi bernama di blok dipanggil dari ekor blok: blok polos, for, if, if bernilai, lengan match",
+     "package main\nfn sapa() -> string { \"modul\" }\npub fn main() {\n  { fn a() -> int { b() + 1 }  fn b() -> int { 40 }  wok(a()) }\n  { fn sapa() -> string { \"blok\" }  wok(sapa()) }\n  for i in 0..1 { fn sapa() -> string { \"for\" } wok(sapa()) }\n  if true { fn sapa() -> string { \"if\" } wok(sapa()) }\n  while true { fn sapa() -> string { \"while\" }  wok(sapa()); break }\n  let v = if true { fn h() -> int { 9 } h() } else { 0 }\n  let m = match 2 { 2 => { fn j() -> string { \"lengan\" } j() }, _ => \"x\" }\n  wok(v, m, sapa())\n}\n"),
+    ("fungsi bernama di blok polos sebagai ekor main",
+     "package main\nfn sapa() -> string { \"modul\" }\npub fn main() { { fn sapa() -> string { \"blok\" }  wok(sapa()) } }\n"),
+    // Fase AMAN-43: `let r = arr::pop(a)` yang `a`-nya ditimpa pernyataan berikutnya memindahkan `a`; yang dibaca lagi,
+    // ditangkap closure, atau disebut di kanan tetap salinan.
+    ("pop yang ditimpa sesudahnya memindahkan larik, yang dibaca lagi tidak",
+     "pub fn main() {\n  var a = [1, 2, 3]\n  let r = arr::pop(a)\n  wok(a, r)\n  let q = a.pop()\n  a = q[0]\n  wok(a, q[1])\n  var b = [4, 5]\n  let t = b.pop()\n  b = b + t[0]\n  wok(b)\n  var c = [7, 8]\n  let f = || len(c)\n  let u = arr::pop(c)\n  c = u[0]\n  wok(c, f())\n  var d = []\n  let w = arr::pop(d)\n  d = w[0]\n  wok(d, w[1])\n  var e = [1, 2, 3]\n  var x = Option::None\n  e, x = e.pop()\n  wok(e, x)\n  var g = [9]\n  for i in 0..3 { let z = arr::pop(g)\n    g = z[0] + [i]\n    if i == 1 { continue } }\n  wok(g)\n}\n"),
+    // Fase AMAN-41 (kelas CVE-2026-123871 Node.js): sandi di URL tidak sampai ke pesan galat.
+    ("kredensial URL disamarkan di pesan galat klien dan url::parse",
+     "pub fn main() {\n  for _, u in [\"http://andi:SANDIRAHASIA@127.0.0.1:1/x\", \"https://SANDIRAHASIA@h/\", \"http://a:SANDIRAHASIA@@h/\"] {\n    match http::get(u) { Ok(_) => wok(\"ok?\")  Err(e) => wok(str::contains(e, \"SANDIRAHASIA\"), e) }\n    match dok::http_get(u) { Ok(_) => wok(\"ok?\")  Err(e) => wok(str::contains(e, \"SANDIRAHASIA\"), e) }\n    match url::parse(u) { Ok(x) => wok(\"parse\", x.host)  Err(e) => wok(str::contains(e, \"SANDIRAHASIA\"), e) }\n  }\n}\n"),
+    // Keputusan pemilik 2026-11-14: `select` dengan beberapa lengan siap memilih ACAK di empat mesin (dulu
+    // `--vm`/`--jit`/LLVM selalu lengan pertama); LLVM dulu mengevaluasi ekspresi kanal tiap putaran tunggu.
+    ("select: tiap lengan siap pernah terpilih, default tidak selagi ada yang siap, break di lengan",
+     "pub fn main() {\n  let a = make_chan(int, 1)\n  let b = make_chan(int, 1)\n  let c = make_chan(int, 1)\n  var n = [0, 0, 0, 0]\n  for i in 0..600 {\n    a <- 1\n    b <- 2\n    select {\n      case x := <-a: { n[0] += 1\n        <-b }\n      case y := <-b: { n[1] += 1\n        <-a }\n      case c <- 9: { n[2] += 1\n        <-c\n        <-a\n        <-b }\n      default: { n[3] += 1 }\n    }\n  }\n  wok(\"tiap lengan siap terpilih 100+ dari 600, default tak pernah:\", n[0] > 100 && n[1] > 100 && n[2] > 100 && n[3] == 0)\n  var s = 0\n  for i in 0..10 {\n    a <- i\n    select {\n      case x := <-a: { if x == 5 { break }\n        s += x }\n      default: { s += 1000 }\n    }\n  }\n  wok(\"break di lengan:\", s)\n}\n"),
+    ("select: ekspresi kanal dievaluasi sekali walau select menunggu",
+     "package main\nvar N = 0\nfn kanal(c) { N = N + 1\n  return c }\npub fn main() {\n  let a = make_chan(int)\n  spawn { time::sleep_ms(50)\n    a <- 1 }\n  select { case x := <-kanal(a): { wok(\"dapat\", x) } }\n  wok(\"ekspresi kanal dievaluasi\", N == 1 $ \"sekali\" : \"berulang\")\n}\n"),
+    // `tangkap(f)` (surat 11.30): galat saat jalan jadi `Err(Galat)`, `defer` dulu, tulisan sebelum galat tetap,
+    // bersarang, stack habis juga tertangkap.
+    ("tangkap: galat saat jalan jadi Err(Galat)", r#"package main
+fn dalam(n: int) -> int {
+    defer wok("defer dalam jalan")
+    let a = [1, 2]
+    return a[n]
+}
+fn bagi(a: int, b: int) -> int { return a / b }
+pub fn main() {
+    wok(tangkap(|| dalam(1)))
+    match tangkap(|| dalam(5)) {
+        Ok(v) => wok("tidak mungkin", v),
+        Err(g) => wok(g.pesan, str::ends_with(g.berkas, ".jrg"), g.baris, g.kolom),
+    }
+    match tangkap(|| panik("sengaja")) { Err(g) => wok(g.pesan, g.baris, g.kolom), Ok(_) => wok("?") }
+    match tangkap(|| { let d = {"a": 1}
+        d["b"] }) { Err(g) => wok(g.baris, g.pesan), Ok(_) => wok("?") }
+    match tangkap(|| bagi(1, 0)) { Err(g) => wok(g.baris), Ok(_) => wok("?") }
+    var n = 0
+    let r = tangkap(|| { n = 5
+        panik("x") })
+    wok(n, r.is_err())
+    match tangkap(|| tangkap(|| panik("dalam"))) { Ok(Err(g)) => wok("bersarang:", g.pesan), _ => wok("?") }
+    match tangkap(|| 40 + 2) { Ok(x) => wok(x), Err(_) => wok("?") }
+    let p = tangkap(|| assert_eq(1, 2))
+    wok(p.is_err(), typeof(p))
+}
+"#),
+    ("tangkap: stack habis tertangkap dan berlokasi", r#"package main
+fn turun(n: int) -> int { return turun(n + 1) + 1 }
+pub fn main() {
+    match tangkap(|| turun(0)) { Err(g) => wok("stack habis tertangkap, berlokasi:", g.baris > 0), Ok(_) => wok("?") }
+    wok("lanjut")
+}
+"#),
+    ("std/mesin menolak NaN, dt negatif dan klik bukan bool (AGI-20261120-21)", r#"
+import "std/mesin/sprite"
+import "std/mesin/masukan"
+fn coba(f) { match tangkap(f) { Ok(v) => wok("ok"), Err(g) => wok(g.pesan) } }
+fn main() {
+    coba(|| sprite::animasi([1, 2], math::NAN, true))
+    coba(|| sprite::animasi([1, 2], 10, true).maju(-0.4))
+    coba(|| sprite::animasi([1, 2], 10, true).maju(0.25).petak())
+    coba(|| masukan::buatan_tetikus(masukan::kosong(), [], 0, 0, [1, 2, 3]))
+}
+"#),
+    ("dok::render: tag penutup mentah dan komentar mengikuti HTML5 (AGI-20261119-17)", r#"
+fn coba(t) {
+    match dok::render(t, {"x": "nilai"}) { Ok(s) => wok("OK  ", s), Err(e) => wok("TOLAK", str::substr(e, 0, 60)) }
+}
+fn main() {
+    coba("<script>var a = \"</script\" + \">\"; {{ x }}</script>")
+    coba("<script>var a = 1;</scriptx> {{ x }}</script>")
+    coba("<script>1</script> <p>{{ x }}</p>")
+    coba("<script>1</script\n> <p>{{ x }}</p>")
+    coba("<!--> <script>{{ x }}</script>")
+    coba("<!---> <a onclick=\"{{ x }}\">")
+    coba("<!-- a --!> <script>{{ x }}</script>")
+    coba("<!-- a --> <p>{{ x }}</p>")
+    coba("<!-- <script>{{ x }}</script> -->")
+}
+"#),
+    ("dok::mat_* menolak matriks bergerigi dan ukuran tak sah, dok::json_* menghormati field privat (AGI-20261119-20)", r#"
+struct Akun { pub nama: string, saldo: int }
+fn coba(f) { match tangkap(f) { Ok(v) => wok("ok", v), Err(g) => wok("err", g.pesan) } }
+fn main() {
+    coba(|| dok::mat_mul([[1.0, 2.0], [3.0]], [[1.0], [2.0]]))
+    coba(|| dok::mat_transpose([[1.0, 2.0], [3.0]]))
+    coba(|| dok::mat_new(-1, 2))
+    coba(|| dok::mat_new(100000, 100000))
+    coba(|| dok::mat_get([[1.0]], 18446744073709551616, 0))
+    coba(|| dok::mat_get([[1.0, 2.0]], 0, 1))
+    let a = Akun { nama: "x", saldo: 5 }
+    coba(|| dok::json_keys(a))
+    coba(|| dok::json_get(a, "saldo"))
+    coba(|| dok::json_get(a, "nama"))
+    coba(|| dok::json_set(a, "saldo", 999))
+    coba(|| dok::json_get(ptr::new(1), "id"))
+}
+"#),
+    ("re:: kelas tumpang-tindih dirapikan, kelas besar berulang tidak meledak (AGI-20261119-25)", r#"
+fn main() {
+    wok(re::find_all("[a-cb-ex]+", "zzabcdexyz"), re::test("^[^0-9a-f]+$", "ghz"), re::test("^[^0-9a-f]+$", "gh1"))
+    wok(re::find_all("[\\w-]+", "a-b c_d"), re::test("[\\d\\s]", "x 1"), re::test("^[ -/]$", "a"))
+    let besar = "(" + "[" + str::repeat("b", 3000) + "a]{0,50}){10}z"
+    wok(re::test(besar, str::repeat("a", 100)), re::test(besar, str::repeat("a", 20) + "z"))
+}
+"#),
+    ("enum program bervarian Ok/Err/Some/None tidak mewarisi method dan `?` Option/Result (AGI-20261120-09)", r#"
+enum Status { Ok, Err(string) }
+enum Choice { Some(int), None }
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn f() { let x = Status::Err("custom")?
+ return 1 }
+fn main() {
+    coba(|| typeof(Status::Err("bad")))
+    coba(|| typeof(Choice::Some(42)))
+    coba(|| Status::Ok.is_ok())
+    coba(|| Status::Ok.unwrap(1, 2, 3))
+    coba(|| Status::Ok.map(|x| x))
+    coba(|| Choice::Some(42).map(|x| x + 1))
+    coba(|| Choice::Some(42).unwrap())
+    coba(|| Status::Ok.foo())
+    coba(|| f())
+}
+"#),
+    ("wokwok::det atas NaN/tak hingga bukan 0 (AGI-20261120-15)", r#"
+fn main() {
+    wok(wokwok::det(wokwok::array([[0.0 / 0.0]])), wokwok::det(wokwok::array([[1.0 / 0.0]])))
+    wok(wokwok::det(wokwok::array([[1.0, 0.0 / 0.0], [2.0, 3.0]])), wokwok::det(wokwok::array([[1.0, 2.0], [2.0, 4.0]])))
+}
+"#),
+    ("str::format dengan { literal, kombinator Option/Result memeriksa argumennya (AGI-20261120-11)", r#"
+fn main() {
+ wok(str::format("{\"x\": {}}", 5))
+ wok(str::format("a { b {}", 1))
+ wok(str::format("{{}}", 2))
+ wok(str::format("{x} {}", 3))
+ main2()
+}
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main2() {
+ coba(|| Some(1).xor(42))
+ coba(|| None.xor(42))
+ coba(|| None.or(42))
+ coba(|| Some(1).and(42))
+ coba(|| Err(1).or(42))
+ coba(|| Ok(1).and(42))
+ coba(|| Some(1).or(None))
+ coba(|| Ok(1).and(Ok(2)))
+}
+"#),
+    ("wokwok:: bulat di atas 2^53 tetap persis: array, pembanding, argmax, argsort (AGI-20261120-25)", r#"
+fn main() {
+    wok(wokwok::array([9007199254740993]), wokwok::array([9223372036854775806]))
+    let k = wokwok::array([[true, false], [false, true]])
+    wok(wokwok::where(k, wokwok::array([[10, 20]]), wokwok::array([[100], [200]])))
+    let a = wokwok::add(wokwok::array([9007199254740992]), wokwok::array([0]))
+    let b = wokwok::add(wokwok::array([9007199254740992]), wokwok::array([1]))
+    wok(wokwok::eq(a, b), wokwok::lt(a, b))
+    wok(wokwok::argmax(wokwok::array([9007199254740992, 9007199254740993])), wokwok::argsort(wokwok::array([9007199254740993, 9007199254740992])))
+}
+"#),
+    ("url::build menolak port/host yang memilih host atau port lain, url::parse menyamarkan sandi di galat (AGI-20261119-39)", r#"
+fn main() {
+    wok(url::build({"skema": "http", "host": "trusted.com", "port": "80@evil.com:8443", "jalur": "/api"}))
+    wok(url::build({"skema": "https", "host": "internal.svc:6379", "jalur": "/cmd"}))
+    wok(url::build({"skema": "http", "host": "[::1]", "port": "8080", "jalur": "/x"}))
+    wok(url::parse("//alice:SUPERSECRET@host"))
+    wok(url::parse("http:alice:SUPERSECRET@host"))
+}
+"#),
+    ("dok::password_verify menolak bentuk hash lain, dok::render tidak membaca field privat (AGI-20261119-40)", r#"
+fn sandi_uji() {
+ let h = dok::password_hash("rahasia")
+ wok(dok::password_verify("rahasia", h), dok::password_verify("salah", h), dok::password_needs_rehash(h))
+ wok(dok::password_verify("x", "pbkdf2$sha256$1000$$AA"), dok::password_needs_rehash("pbkdf2$sha256$600000$$AA"))
+}
+struct Akun { pub nama: string, sandi: string }
+fn main() {
+ sandi_uji()
+ let a = Akun { nama: "budi", sandi: "rahasia" }
+ wok(dok::render("{{ nama }}|{{ sandi }}|{{ a.sandi }}|{{ a.nama }}", dict { nama: "x", a: a }))
+ wok(dok::render("{{ nama }}-{{ sandi }}", a))
+}
+"#),
+    ("channel tanpa penyangga tetap sehat sesudah kebuntuan ditangkap (AGI-20261119-41)", r#"
+fn main() {
+    let ch2 = Chan::new(0)
+    let r2 = tangkap(|| { ch2.send(99) })
+    wok(r2.is_err())
+    wok(ch2.try_recv())
+    let ch1 = Chan::new(0)
+    let r1 = tangkap(|| { <-ch1 })
+    wok(r1.is_err())
+    wok(ch1.try_send(5))
+}
+"#),
+    ("std/shlex, glob, path, ini: NUL lewat \\, jalur absolut, ekstensi dotfile, BOM (AGI-20261119-33)", r#"
+import "std/shlex"
+import "std/glob"
+import "std/uang"
+import "std/hitung"
+import "std/path"
+import "std/ini"
+fn main() {
+    wok(shlex::split("a\\\u0000b").is_err())
+    wok(glob::cocok("etc/*", "/etc/passwd"), glob::cocok("etc/*", "etc/passwd"))
+    wok(path::extension(".config.json"), path::extension(".bashrc"), path::stem(".config.json"))
+    wok(ini::stringify({"": {"\uFEFFa": "1"}}).is_err())
+}
+"#),
+    ("std/csv, dotenv, bungkus, log: kutip, komentar nilai kosong, lebar lebar, log json (AGI-20261119-45)", r#"
+import "std/csv"
+import "std/dotenv"
+import "std/bungkus"
+import "std/log"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    coba(|| csv::parse("\"unclosed,still"))
+    coba(|| csv::parse("a\"b,c\"d"))
+    coba(|| csv::parse("a,b\rc,d"))
+    coba(|| csv::parse("a,b\r\nc,\"x\r\ny\"\r\n"))
+    env_uji()
+    potong_uji()
+    log_uji()
+}
+
+fn env_uji() {
+ wok(dotenv::parse("A= #komentar\nB=#bukan\nexport\tC=3\nD = \"x y\" # k\nE=nilai # k"))
+}
+
+fn potong_uji() {
+ wok(bungkus::potong("日本語", 2), bungkus::potong("日本語", 3), bungkus::potong("abcdef", 4), bungkus::potong("ab", 1))
+}
+
+fn log_uji() {
+    var p = log::baru("app role=admin")
+    p.waktu = false
+    wok(log::baris(p, "info", "masuk", dict::new()))
+    var j = log::baru("app")
+    j.waktu = false
+    j.format = "json"
+    wok(log::baris(j, "info", "a\u202Eb", {"x": 0.0 / 0.0}))
+}
+"#),
+    ("is_numeric satu definisi, sort satu NaN, jangkauan cap waktu (AGI-20261119-51)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    wok(" ".is_numeric(), "1.2.3".is_numeric(), "-".is_numeric(), "-3.5".is_numeric(), " 42 ".is_numeric())
+    wok(str::is_numeric(" "), str::is_numeric("1.2.3"), str::is_numeric("-"))
+    wok(arr::sort([0.0 / 0.0]))
+    coba(|| time::year(9000000000000000))
+    coba(|| time::format(9000000000000000, "%Y"))
+    coba(|| time::hour(-9000000000000000))
+    wok(time::hour(3600000), time::year(8640000000000000))
+}
+"#),
+    ("select: case let menguji polanya seperti let, penugasan menulis variabel luar (AGI-20261119-52)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn terima_let(isi) {
+    let ch = Chan::new(1)
+    ch <- isi
+    var hasil = "kosong"
+    select {
+        case let Some(x) = <-ch: { hasil = "dapat " + str(x) }
+    }
+    return hasil
+}
+fn terima_tuple(isi) {
+    let ch = Chan::new(1)
+    ch <- isi
+    var hasil = 0
+    select {
+        case let (a, 5) = <-ch: { hasil = a }
+    }
+    return hasil
+}
+fn main() {
+    coba(|| terima_let(Some(3)))
+    coba(|| terima_let(Result::Ok(3)))
+    coba(|| terima_let(None))
+    coba(|| terima_tuple((1, 5)))
+    coba(|| terima_tuple((1, 6)))
+    let ch = Chan::new(1)
+    ch <- 99
+    var x = 0
+    select {
+        case x = <-ch: {}
+    }
+    wok(x)
+}
+"#),
+    ("select satu case bertemu select lain di kanal tanpa penyangga (AGI-20261119-52)", r#"
+fn main() {
+    let ch = Chan::new(0)
+    let selesai = Chan::new(0)
+    spawn {
+        select { case ch <- 42: {} }
+        selesai <- "kirim lewat select"
+    }
+    select { case v := <-ch: { wok("terima", v) } }
+    wok(<-selesai)
+    let a = Chan::new(0)
+    let b = Chan::new(0)
+    spawn { b <- 7 }
+    for i in 0..1 {
+        select {
+            case v := <-a: { wok("a", v) }
+            case w := <-b: { wok("b", w) }
+        }
+    }
+}
+"#),
+    ("kunci yang ditunggu lalu dilepas tidak dikira buntu (AGI-20261119-44)", r#"
+fn main() {
+    let m = Mutex::new()
+    let ch = Chan::new(0)
+    m.lock()
+    spawn { m.lock(); ch <- 1; m.unlock() }
+    time::sleep(0.2)
+    m.unlock()
+    wok(<-ch)
+}
+"#),
+    ("ptr::update ulang dari aktor yang sama ditolak, update serentak sah, tangkap memegang kunci pemanggil (AGI-20261120-17, AGI-20261119-13)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+fn sibuk() {
+    let p = ptr::new(1)
+    coba(|| ptr::update(p, |x| ptr::get(p)))
+    coba(|| ptr::update(p, |x| ptr::update(p, |y| y + 1)))
+    coba(|| ptr::update(p, |x| x + 10))
+    wok(ptr::get(p))
+}
+
+fn kunci_tangkap() {
+    let m = Mutex::new()
+    m.lock()
+    coba(|| m.lock())
+    m.unlock()
+    coba(|| { m.lock(); return 42 })
+    m.unlock()
+    wok("lepas di luar berhasil")
+    coba(|| m.unlock())
+}
+
+fn main() {
+    sibuk()
+    kunci_tangkap()
+    let p = ptr::new(0)
+    let selesai = Chan::new(4)
+    for i in 0..4 { spawn { for j in 0..50 { ptr::update(p, |x| x + 1) }; selesai <- true } }
+    for i in 0..4 { <-selesai }
+    wok(ptr::get(p))
+}
+"#),
+    ("await/join/timeout serentak atas tugas yang sama: satu dapat, yang lain gagal sudah diambil (AGI-20261119-38)", r#"
+fn ganda() {
+    let f = Future::new(|| { time::sleep_ms(30); return 42 })
+    let done = Chan::new(2)
+    go { let r = tangkap(|| future::await(f)); done.send(r.is_ok()) }
+    go { let r = tangkap(|| future::await(f)); done.send(r.is_ok()) }
+    let a = done.recv()
+    let b = done.recv()
+    wok(a != b)
+    let t = Task::spawn(|| { time::sleep_ms(30); return 7 })
+    go { let r = tangkap(|| task::join(t)); done.send(r.is_ok()) }
+    go { let r = tangkap(|| task::join(t)); done.send(r.is_ok()) }
+    let c = done.recv()
+    let d = done.recv()
+    wok(c != d)
+}
+
+fn main() {
+    ganda()
+    let f = Future::new(|| { time::sleep_ms(30); return 42 })
+    let done = Chan::new(2)
+    go { let r = tangkap(|| future::await(f)); done.send("await " + str(r.is_ok())) }
+    go { let r = tangkap(|| future::timeout(f, 2000)); done.send("timeout " + str(r.is_ok())) }
+    let a = done.recv()
+    let b = done.recv()
+    wok(a != b)
+}
+"#),
+    ("defer di let/penugasan/return/larik, defer atas closure var modul, salin nilai bertag bersarang dalam (AGI-20261119-15)", r#"
+package main
+var cb = || wok("awal")
+fn pakai() {
+    defer cb()
+    cb = || wok("akhir")
+    wok("badan")
+}
+fn nilai() -> int {
+    let x = { defer wok("tunda di let"); 42 }
+    var y = 0
+    y = { defer wok("tunda di penugasan"); 7 }
+    return x + y + { defer wok("tunda di return"); 1 }
+}
+fn dalam() {
+    var x = json::parse("[1]")
+    var i = 0
+    while i < 100000 { x = [x]; i = i + 1 }
+    var y = x
+    wok("salin dalam", len(y))
+}
+pub fn main() {
+    dalam()
+    pakai()
+    wok(nilai())
+    wok([1, { defer wok("tunda di larik"); 2 }])
+}
+"#),
+    ("kanvas: sudut raksasa, garis/segitiga/lingkaran/grid raksasa tidak panik atau macet, clip jenuh (AGI-20261119-09)", r#"
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok"), Result::Err(g) => wok("err", g.pesan) } }
+fn main() {
+    let c = Canvas::new(4, 4, "uji")
+    coba(|| c.draw_arc(2.0, 2.0, 2.0, 0.0, 1e30, 0xFFFFFF))
+    coba(|| c.draw_arc(2.0, 2.0, 2.0, 0.0, 1e40, 0xFFFFFF))
+    coba(|| c.line_aa(16777216.0, 0.0, 16777220.0, 0.0, 0xFFFFFF))
+    coba(|| c.draw_line(0, 0, -2147483648, 1, 0xFFFFFF))
+    coba(|| c.clip(2, 2, 2147483647, 2147483647))
+    c.draw_pixel(3, 3, 0xFF0000)
+    wok(c.get_pixel(3, 3))
+    c.clip_reset()
+    coba(|| c.fill_triangle(0, -2147483648, 2, 0, 4, 2147483647, 0xFFFFFF))
+    coba(|| c.fill_circle(0, 0, 2000000000, 0x00FF00))
+    coba(|| c.draw_circle(0, 0, 2000000000, 0x00FF00))
+    coba(|| c.draw_grid(100000000, 1, 100, 1, 0xFFFFFF))
+    coba(|| c.draw_grid(-3, -3, 0, 0, 0xFFFFFF))
+    wok(c.get_pixel(1, 1))
+}
+"#),
+    ("fn bersarang terlihat dari closure dan go, indeks penugasan dihitung kiri ke kanan (AGI-20261120-03)", r#"
+package main
+fn coba(f) { match tangkap(f) { Result::Ok(v) => wok("ok", v), Result::Err(g) => wok("err", g.pesan) } }
+var hitung = 0
+fn berikut() -> int { hitung += 1; return hitung - 1 }
+fn bersarang() {
+    fn kali2(x) { return x * 2 }
+    coba(|| kali2(21))
+    wok(arr::map([1, 2, 3], |x| kali2(x)))
+    let ch = Chan::new(1)
+    go { ch <- kali2(7) }
+    wok(<-ch)
+}
+pub fn main() {
+    bersarang()
+    var grid = [[0, 0], [0, 0]]
+    grid[berikut()][berikut()] = 9
+    wok(grid)
+}
+"#),
+    ("dua select banyak case berhadapan di kanal tanpa penyangga bertemu lewat tawaran (AGI-20261119-52)", r#"
+fn main() {
+    let data = Chan::new(0)
+    let quit = Chan::new(0)
+    let selesai = Chan::new(0)
+    spawn {
+        var n = 0
+        var jalan = true
+        while jalan {
+            select {
+                case data <- n: { n += 1 }
+                case <-quit: { jalan = false }
+            }
+        }
+        selesai <- n
+    }
+    var jumlah = 0
+    for i in 0..50 {
+        select {
+            case v := <-data: { jumlah += v }
+            case <-selesai: { wok("tidak boleh") }
+        }
+    }
+    quit <- true
+    wok(jumlah, <-selesai)
+}
+"#),
+    // AGI-20261201-24: `|>` satu penurunan untuk semua mesin.
+    ("pipa: argumen, urutan, bernama, sebar", r#"package main
+fn tambah(a: int, b: int) -> int { return a + b }
+fn jumlah(a: int, b: int, c: int) -> int { return a + b + c }
+var log = ""
+fn kiri() -> int {
+    log += "L"
+    return 10
+}
+pub fn main() {
+    let fs = [|x: int| x + 1]
+    let res = kiri() |> fs[{ log += "R"; 0 }]
+    wok(res, log, 10 |> tambah(5), 10 |> tambah(b: 5), 10 |> jumlah(...[2, 3]), 3 |> str)
+    let r = tangkap(|| { return 10 |> tambah(b: 5) })
+    wok(r)
+}
+"#),
+    // AGI-20261201-23: indeks yang gagal sesudah `a.pop()`/`.push()` tidak meninggalkan binding setengah diubah.
+    ("ubah di tempat: indeks gagal di tangkap", r#"package main
+var g = [1, 2, 3]
+pub fn main() {
+    var a = [1, 2, 3]
+    var b = [1, 2, 3]
+    var c = [1, 2, 3]
+    let r1 = tangkap(|| { a = a.pop()[9] })
+    let r2 = tangkap(|| { b = b.reverse()[99] })
+    let r3 = tangkap(|| { c = c.push(4)[2.0] })
+    let r4 = tangkap(|| { g = g.pop()[9] })
+    wok(a, b, c, g)
+    for _, r in [r1, r2, r3, r4] { match r { Err(e) => wok(e.baris, e.kolom), Ok(_) => wok("ok") } }
+    a = a.pop()[0]
+    wok(a)
+}
+"#),
+    // AGI-20261202-01: `spawn` menyalin variabel walau sudah dibagi dengan closure.
+    ("spawn menyalin variabel yang ditangkap closure", r#"package main
+pub fn main() {
+    var y = 1
+    let _ = || y
+    let mulai = make_chan(int)
+    let keluar = make_chan(int)
+    spawn {
+        let _ = <-mulai
+        keluar <- y
+    }
+    y = 99
+    mulai <- 1
+    wok("salinan:", <-keluar, y)
+}
+"#),
+    // Keputusan pemilik 2026-12-02: serialisasi menghormati visibilitas — field privat tidak bocor, tidak dibuang diam.
+    ("json::stringify menolak struct berfield privat", r#"package main
+struct Akun { pub nama: string, sandi: string }
+impl Akun { fn ke_json(self) -> string { return json::stringify(dict { nama: self.nama }) } }
+struct Titik { pub x: int, pub y: int }
+fn pesan(r) { match r { Err(g) => wok("ditolak:", g.pesan), Ok(v) => wok("lolos:", v) } }
+pub fn main() {
+    let a = Akun { nama: "bayu", sandi: "rahasia" }
+    wok(json::stringify(Titik { x: 1, y: 2 }), a.ke_json())
+    pesan(tangkap(|| json::stringify(a)))
+    pesan(tangkap(|| json::pretty([a])))
+    pesan(tangkap(|| dok::json_encode(dict { isi: a })))
+}
+"#),
+    // Keputusan pemilik 2026-12-02: `Option` berurutan seperti Rust (`None` < `Some`, lalu isinya).
+    ("urutan Option", r#"package main
+fn cari(xs: []int, n: int) -> Option<int> {
+    for i, x in xs { if x == n { return Some(i) } }
+    return None
+}
+fn pesan(r) { match r { Err(g) => wok("ditolak:", g.pesan), Ok(v) => wok("ok:", v) } }
+pub fn main() {
+    let a: Option<int> = None
+    wok(Some(1) < Some(2), Some(2) <= Some(2), None < Some(0), Some(0) > a, a >= a, Some(5) > Some(3), a < a)
+    wok(Some("b") > Some("a"), Some((1, 2)) < Some((1, 3)))
+    let xs = [5, 7, 9]
+    var hasil = [cari(xs, 9), cari(xs, 1), cari(xs, 5), cari(xs, 7)]
+    wok(hasil.sort(), arr::max(hasil), arr::min(hasil))
+    wok(hasil.sort_desc())
+    pesan(tangkap(|| Some(0.0 / 0.0) < Some(1.0)))
+}
+"#),
+    // AGI-20261202-03: bulat lawan pecahan TEPAT di atas 2^53 (juga jalur native JIT).
+    ("bulat lawan pecahan dibandingkan tepat", r#"package main
+pub fn main() {
+    let a = 9007199254740993
+    let b = 9007199254740992.0
+    wok(a == b, a != b, a < b, a <= b, a > b, a >= b, b < a, b >= a)
+    wok(9007199254740993 == 9007199254740992.0, 9007199254740993 > 9007199254740992.0, 1 == 1.0, 2 < 2.5, 3 >= 3.0)
+    let n = 0.0 / 0.0
+    wok(a == n, a < n, a >= n, n <= a, -5 < -4.5, -5 > -5.5, 5 <= 5.0)
+    wok([a, 1.5, b, 0, -2.5].sort())
+    wok(match a { 9007199254740992.0 => "cocok", _ => "tidak" })
+}
+"#),
+    // #1585: indeks sasaran dihitung sebelum wadahnya dipinjam — `--vm` dulu menulis ke wadah LAMA kalau indeksnya menggantinya.
+    ("sasaran: indeks yang mengganti wadahnya", "package main\nvar A = [1, 2, 3]\nvar D = {\"a\": {\"x\": 1}}\nfn f() -> int { A = [7, 8, 9]\n return 0 }\nfn k() -> string { D[\"a\"] = {\"x\": 5}\n return \"x\" }\npub fn main() { A[f()] = 42\n wok(A)\n A = [1, 2, 3]\n A[f()] += 10\n wok(A)\n D[\"a\"][k()] += 1\n wok(D)\n var xs = [[1], [2]]\n let ganti = || { xs = [[5], [6]]\n  0 }\n xs[ganti()][0] = 9\n wok(xs)\n xs = [[1], [2]]\n xs[0][ganti()] += 100\n wok(xs) }"),
+    ("sasaran: indeks bertingkat yang mengganti wadahnya", r#"package main
+struct P { pub isi: []int, pub d: dict }
+var A = [[1], [2]]
+var D = {"a": {"x": 1}}
+var Q = P { isi: [1, 2], d: {"x": 1} }
+fn f() -> int { A = [[5], [6]]
+ return 0 }
+fn k() -> string { D["a"] = {"x": 5}
+ return "x" }
+fn g() -> int { Q = P { isi: [7, 8], d: {"x": 5} }
+ return 0 }
+fn h() -> string { Q = P { isi: [7, 8], d: {"x": 5} }
+ return "x" }
+pub fn main() {
+ A[0][f()] = 9
+ wok("1", A)
+ A = [[1], [2]]
+ A[0][f()] += 100
+ wok("2", A)
+ A = [[1], [2]]
+ A[f()][0] += 100
+ wok("3", A)
+ D["a"][k()] = 9
+ wok("4", D)
+ D["a"] = {"x": 1}
+ D["a"][k()] += 1
+ wok("5", D)
+ Q.isi[g()] = 9
+ wok("6", Q)
+ Q = P { isi: [1, 2], d: {"x": 1} }
+ Q.isi[g()] += 9
+ wok("7", Q)
+ Q = P { isi: [1, 2], d: {"x": 1} }
+ Q.d[h()] += 9
+ wok("8", Q)
+ var z = 0
+ A = [[1], [2]]
+ A[0][f()], z = 3, 4
+ wok("9", A, z)
+}"#),
+    ("sasaran: indeks berefek dihitung sekali, kiri ke kanan", "package main\nvar URUT = \"\"\nfn i(n: int) -> int { URUT = URUT + str(n)\n return n }\npub fn main() { var m = [[1, 2], [3, 4]]\n m[i(1)][i(0)] = i(9)\n m[i(0)][i(1)] += i(5)\n wok(m, URUT) }"),
+    // #1586: nama di nilai bawaan field milik berkas struct-nya, bukan lokal di tempat literalnya ditulis.
+    ("bawaan field: lokal pemanggil tidak terlihat", "package main\nconst N = 1\nfn dasar() -> int { return N + 10 }\nstruct K { pub a: int = N, pub b: int = dasar(), pub c: [2]int = [N, dasar()] }\nstruct L : K { pub d: int = N * 3 }\nfn buat(N: int) -> K { return K { b: N } }\npub fn main() { let N = 5\n let k = K { }\n wok(k.a, k.b, k.c)\n wok(buat(7).a, buat(7).b)\n let l = L { a: N }\n wok(l.a, l.d)\n let f = || K { a: 2, ...k }\n wok(f().a, f().b, N) }"),
 ];

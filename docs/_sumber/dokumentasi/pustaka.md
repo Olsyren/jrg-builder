@@ -1,6 +1,6 @@
 ---
 judul: Pustaka bawaan
-ringkas: {BUILTIN} fungsi bawaan dalam namespace, ditambah 14 modul std/ yang ditulis dalam JRG.
+ringkas: {BUILTIN} fungsi bawaan dalam namespace, ditambah 58 modul std/ yang ditulis dalam JRG.
 ---
 ## Menemukan fungsi
 
@@ -33,6 +33,7 @@ wok(str::title("budi santoso"), str::words("satu dua  tiga"))
 
 let j = json::parse("{\"nama\": \"Ani\", \"nilai\": [90, 85]}")
 wok(j["nama"], j["nilai"][1], json::stringify({"ok": true}))
+// json::stringify atas struct berfield privat ditolak: field privat tidak bocor dan tidak dibuang diam-diam.
 
 wok(re::test("[0-9]+", "kode 4521"), re::replace_all("[0-9]", "x9y8", "#"))
 
@@ -123,6 +124,16 @@ barang     jumlah
 kopi            3
 teh manis      12
 ```
+
+Modul lainnya, menurut kegunaannya:
+
+- **Berkas dan data:** `yaml`, `ini`, `dotenv`, `markdown`, `templat`, `diff`, `glob`, `base32`, `uuid`.
+- **Angka:** `desimal`, `pecahan`, `matriks`, `statistik`, `rentang`, `romawi`, `ukuran`, `hitung`, `acak`.
+- **Waktu:** `tanggal`, `durasi`, `relatif`, `hari_kerja`, `cron`.
+- **Teks:** `ejaan`, `mirip`, `terbilang`, `urut_alami`, `bungkus`.
+- **Struktur data:** `bitset`, `trie`, `graf`, `lru`.
+- **Pemeriksaan:** `validasi`, `cek_digit`, `nik`, `sandi`, `izin`, `batas`.
+- **Program dan jaringan:** `cli`, `shlex`, `log`, `os`, `ip`, `geo`.
 
 Berkas `.jrg` milikmu sendiri menang atas nama ini: kalau ada `set.jrg` di folder program, `import "set"` memuat
 berkas itu, sedangkan `import "std/set"` tetap memuat pustaka standar.

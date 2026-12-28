@@ -85,6 +85,8 @@ pub(crate) struct Lexer<'src> {
     comment_depth: u32,
     // Auto-semicolon: insert ';' after certain tokens at newline
     last_token_auto_semi: bool,
+    /// Diminta `next_token` mengulang: baris kosong/komentar dilewati lewat loop, bukan rekursi (AGI-20261119-03).
+    ulang: bool,
     // Rentang tiap komentar yang DILEWATI, dicatat apa adanya.
     komentar: Vec<Komentar>,
 }
@@ -101,7 +103,7 @@ pub struct Komentar {
 pub(crate) fn triggers_auto_semi(kind: &TokenKind) -> bool {
     matches!(kind,
         TokenKind::Ident(_)
-        | TokenKind::IntLit(_) | TokenKind::FloatLit(_)
+        | TokenKind::IntLit(_) | TokenKind::FloatLit(..)
         | TokenKind::ImaginaryLit(_) | TokenKind::RuneLit(_)
         | TokenKind::StringLit(_) | TokenKind::RawStringLit(_)
         | TokenKind::BoolLit(_) | TokenKind::NilLit

@@ -45,7 +45,7 @@ mencetak `double` dengan format terpendek yang sama dengan Rust dan JRG.
 - Selisih waktu di bawah sekitar 6–10% tidak bisa dibedakan dari derau. Jalankan beberapa putaran dan bandingkan
   waktu terbaik.
 - Rasio bisa memburuk karena pembandingnya membaik. Baca kedua kolom, bukan rasionya saja.
-- Sebagian kernel memakai bilangan `u64` yang membungkus, yang ditolak interpreter dan VM. Kernel-kernel itu hanya
-  berjalan lewat `--emit-llvm`.
+- Kernelnya JRG biasa, jadi jalan juga di interpreter dan `--vm`, tapi jauh lebih lama: jumlah putarannya disetel untuk
+  kode native.
 
 Angka terbaru ada di halaman [Benchmark](https://jrg-lang.org/web_dokumentasi/benchmark.html).

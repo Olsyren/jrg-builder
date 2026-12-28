@@ -1,6 +1,6 @@
 # Model memori JRG
 
-Aturan tentang siapa memiliki sebuah nilai, sampai kapan, dan kapan ia dibebaskan. Aturan ini berlaku di ketiga mesin;
+Aturan tentang siapa memiliki sebuah nilai, sampai kapan, dan kapan ia dibebaskan. Aturan ini berlaku di semua mesin;
 cara mewujudkannya di dalam `jrgc` boleh berubah selama aturannya tetap.
 
 ## Nilai tidak pernah berbagi

@@ -121,10 +121,29 @@ impl Codegen {
             (koleksi, elem, x)
         } else {
             let (koleksi, elem) = self.arg_koleksi(&args[0], "push", span)?;
-            let x = self.codegen_expr(&args[1], Some(&elem))?;
+            // `A = arr::push(A, ubah())` dengan `ubah` menulis `A`: yang didorong `A` LAMA, seperti dua mesin lain dan
+            // `A + ubah()` — dulu LLVM menjawab tulisan `ubah` (`[55, 8, [8]]`).
+            let koleksi = self.salin_bila_ditulis_sesudahnya(&args[0], koleksi, args[1..].iter());
+            // Elemen berpanjang tetap: panjangnya milik literal penerima, bukan tuntutan bagi yang didorong.
+            let petunjuk = if matches!(args[1], Expr::Array { .. }) { elem.clone() } else { super::codegen_any::luruh(&elem) };
+            let x = self.codegen_expr(&args[1], Some(&petunjuk))?;
+            if x.ty != elem && x.ty == petunjuk && matches!(elem, JrgType::Array(..)) {
+                (self.coerce(&koleksi, &JrgType::Slice(Box::new(petunjuk.clone()))), petunjuk, x)
+            } else if x.ty != elem && matches!((&x.ty, &elem), (JrgType::Array(..), JrgType::Array(..)))
+                && super::codegen_any::luruh(&x.ty) == super::codegen_any::luruh(&elem) {
+                // Literal larik lain panjang (`[[38]].push([36, 37])`): isinya tetap `[]int`, bukan nilai bertag.
+                let e = super::codegen_any::luruh(&elem);
+                (self.coerce(&koleksi, &JrgType::Slice(Box::new(e.clone()))), e.clone(), self.coerce(&x, &e))
+            } else { (koleksi, elem, x) }
+        };
+        let (koleksi, elem, x) = if super::codegen_any::ganti_jenis_isi(&elem, &x.ty) {
+            let k = self.coerce(&koleksi, &JrgType::Slice(Box::new(JrgType::Any)));
+            let x = self.coerce(&x, &JrgType::Any);
+            (k, JrgType::Any, x)
+        } else {
+            let x = self.coerce(&x, &elem);
             (koleksi, elem, x)
         };
-        let x = self.coerce(&x, &elem);
 
         // Bungkus `x` jadi array satu elemen, lalu sambung.
         let satu_ty = JrgType::Array(Box::new(elem.clone()), 1);
@@ -142,6 +161,7 @@ impl Codegen {
     /// `gabung_nilai` yang sama dengan `a + b` dan dengan `arr::push`.
     fn arr_concat(&mut self, args: &[Expr], span: Span) -> Result<Val, String> {
         let (a, _) = self.arg_koleksi(&args[0], "concat", span)?;
+        let a = self.salin_bila_ditulis_sesudahnya(&args[0], a, args[1..].iter());
         let (b, _) = self.arg_koleksi(&args[1], "concat", span)?;
         self.gabung_nilai(&BinaryOp::Add, a, b, span)
     }
@@ -158,6 +178,11 @@ impl Codegen {
                 _ => None,
             };
             let v = self.codegen_expr(e, harap.as_ref())?;
+            // Nilai bertag dibuka sebagai array bertag (yang bukan array gagal saat jalan), seperti `arg_koleksi` —
+            // dulu ditolak menyebut penanda internal `<any: ..>` (AGI-20261120-23).
+            let v = if v.ty == JrgType::Any {
+                match self.buka_terperiksa(&v, &JrgType::Slice(Box::new(JrgType::Any))) { Some(b) => b, None => v }
+            } else { v };
             if !matches!(v.ty, JrgType::Array(_, _) | JrgType::Slice(_)) {
                 return Err(super::galat::tandai(span,
                     crate::interpreter::pesan_sebar_bukan_array(&v.ty.nama_typeof())));
@@ -173,6 +198,51 @@ impl Codegen {
     fn arr_lipat(&mut self, args: &[Expr], span: Span, kali: bool) -> Result<Val, String> {
         let nama = if kali { "product" } else { "sum" };
         let (koleksi, elem) = self.arg_koleksi(&args[0], nama, span)?;
+        // Larik campur (`[1, 2.5, 3]`): dilipat lewat aritmetika bertag, tiap elemennya harus angka (AGI-20261120-23).
+        if elem == JrgType::Any {
+            let (ptr, len) = self.bagian_koleksi_pub(&koleksi, &elem);
+            let awal = Val { text: if kali { "1" } else { "0" }.into(), ty: JrgType::int_bawaan() };
+            let awal = self.kotak_any(&awal, span)?;
+            let akum = self.alloca_typed("suma.", &JrgType::Any);
+            self.emit(format!("store %JrgAny {}, ptr {}", awal.text, akum));
+            let pesan = crate::interpreter::pesan_elemen_bukan_angka(&format!("arr::{}", nama), "\u{1}");
+            self.loop_koleksi(&ptr, &len, &elem, |cg, nilai| {
+                // Bilangan apa pun yang dijumlah acuan: `int`, `float`, `f32`, `f128`.
+                let t = cg.tag_any(&nilai);
+                let mut d = "true".to_string();
+                for tag in [super::codegen_any::TAG_INT, super::codegen_any::TAG_FLOAT, super::codegen_any::TAG_F32,
+                            super::codegen_any::TAG_F128] {
+                    let (q, r) = (cg.fresh("suma."), cg.fresh("suma."));
+                    cg.emit(format!("{} = icmp ne i32 {}, {}", q, t.text, tag));
+                    cg.emit(format!("{} = and i1 {}, {}", r, d, q));
+                    d = r;
+                }
+                let kotak = nilai.clone();
+                let pola = pesan.clone();
+                cg.gagal_bila(&d, |cg| cg.panik_tipe_any(&kotak, |t| pola.replace('\u{1}', t)));
+                let lama = cg.load_place(&akum, &JrgType::Any);
+                let op = if kali { BinaryOp::Mul } else { BinaryOp::Add };
+                let baru = cg.gabung_nilai(&op, lama, nilai, span)?;
+                let baru = cg.kotak_any(&baru, span)?;
+                cg.emit(format!("store %JrgAny {}, ptr {}", baru.text, akum));
+                Ok(())
+            })?;
+            return Ok(self.load_place(&akum, &JrgType::Any));
+        }
+        // `[]f128`: dilipat kiri ke kanan dengan operator `f128` (`biner_f128`), seperti `float`.
+        if elem == JrgType::F128 {
+            let (ptr, len) = self.bagian_koleksi_pub(&koleksi, &elem);
+            let akum = self.alloca_raw("sumq.", "fp128", Some(16));
+            let awal = super::codegen_f128::konstanta_f128(if kali { 0x3fff_u128 << 112 } else { 0 });
+            self.emit(format!("store fp128 {}, ptr {}, align 16", awal, akum));
+            self.loop_koleksi(&ptr, &len, &elem, |cg, nilai| {
+                let lama = cg.load_place(&akum, &JrgType::F128);
+                let baru = cg.biner_f128(if kali { &BinaryOp::Mul } else { &BinaryOp::Add }, &lama, &nilai, span)?;
+                cg.emit(format!("store fp128 {}, ptr {}, align 16", baru.text, akum));
+                Ok(())
+            })?;
+            return Ok(self.load_place(&akum, &JrgType::F128));
+        }
         if !elem.is_numeric() {
             return Err(super::galat::tandai(span, format!(
                 "`arr::{}` butuh elemen berupa angka, bukan `{}`", nama, elem.display_name())));
@@ -201,18 +271,36 @@ impl Codegen {
     /// `arr::contains(a, x)` — apakah `x` ada di dalamnya.
     fn arr_contains(&mut self, args: &[Expr], span: Span) -> Result<Val, String> {
         let (koleksi, elem) = self.arg_koleksi(&args[0], "contains", span)?;
-        let x = self.codegen_expr(&args[1], Some(&elem))?;
-        // Bulat lawan pecahan dibandingkan sebagai pecahan, per elemen — dulu jarumnya
-        // dikoersi ke tipe elemen, jadi `arr::contains([1, 2], 1.5)` menjawab `true`.
-        let campur = x.ty.is_numeric() && elem.is_numeric() && x.ty.is_float() != elem.is_float();
-        let x = if campur { x } else { self.coerce(&x, &elem) };
+        let petunjuk = super::codegen_expr::petunjuk_tanpa_panjang(&elem, &args[1]);
+        let petunjuk = Some(petunjuk).filter(|t| !self.petunjuk_lain_jenis(&BinaryOp::Eq, &args[1], t));
+        let x = self.codegen_expr(&args[1], petunjuk.as_ref())?;
+        // Jarum dari golongan lain (`arr::contains(["a"], 1)`) `false` seperti acuan, dulu ditolak saat kompilasi;
+        // bulat lawan pecahan dibandingkan sebagai pecahan (dulu `arr::contains([1, 2], 1.5)` menjawab `true`).
+        if let Some(v) = Self::banding_beda_golongan(&BinaryOp::Eq, &elem, &x.ty) { return Ok(v); }
+        let angka = |t: &JrgType| t.is_numeric() || *t == JrgType::F128;
+        // `f128` lawan bilangan lain: dibandingkan apa adanya (bulat raksasa TEPAT, `f128::urutan_angka`).
+        let campur = (x.ty.is_numeric() && elem.is_numeric() && x.ty.is_float() != elem.is_float())
+            || (x.ty != elem && angka(&x.ty) && angka(&elem) && (x.ty == JrgType::F128 || elem == JrgType::F128));
+        // Bulat beda tanda/lebar (`[]uint` lawan `-1`): dibandingkan nilainya di tipe yang memuat keduanya, bukan
+        // jarumnya dipaksa ke tipe elemen (dulu gagal "tidak muat di `u64`").
+        let bersama = Self::int_bersama(&x.ty, &elem).filter(|_| x.ty != elem);
+        // Selain itu jarum berjenis lain (beda panjang larik, isi generik lain, nilai bertag) dibandingkan apa adanya:
+        // `gabung_nilai` yang menyatukannya, bukan jarumnya yang dipaksa jadi tipe elemen (#1624, #1628).
+        let apa_adanya = campur || (x.ty != elem && bersama.is_none() && elem != JrgType::Any);
+        let x = if apa_adanya { x } else if let Some(t) = &bersama { self.coerce_longgar(&x, t) } else { self.coerce(&x, &elem) };
         let (ptr, len) = self.bagian_koleksi_pub(&koleksi, &elem);
 
         let slot = self.alloca_raw("has.", "i8", Some(1));
         self.emit("store i8 0, ptr ".to_string() + &slot);
         self.loop_koleksi(&ptr, &len, &elem, |cg, nilai| {
-            let (kiri, kanan) = cg.naikkan_campuran(nilai, x.clone());
-            let sama = cg.gabung_nilai(&BinaryOp::Eq, kiri, kanan, span)?;
+            let nilai = match &bersama { Some(t) => cg.coerce_longgar(&nilai, t), None => nilai };
+            let sama = match cg.banding_bulat_pecahan(&BinaryOp::Eq, &nilai, &x) {
+                Some(h) => h,
+                None => {
+                    let (kiri, kanan) = cg.naikkan_campuran(nilai, x.clone());
+                    cg.gabung_nilai(&BinaryOp::Eq, kiri, kanan, span)?
+                }
+            };
             let lama = cg.fresh("hasl.");
             cg.emit(format!("{} = load i8, ptr {}", lama, slot));
             let baru = cg.fresh("hasn.");
@@ -228,11 +316,11 @@ impl Codegen {
         let (koleksi, elem) = self.arg_koleksi(&args[0], "swap", span)?;
         let mut ix = Vec::new();
         for a in &args[1..] {
-            let v = self.codegen_expr(a, Some(&JrgType::I64))?;
+            let v = self.codegen_expr(a, Some(&JrgType::int_bawaan()))?;
             if !v.ty.is_int() {
                 return Err(super::galat::tandai(span, crate::interpreter::pesan_bukan_bulat("arr::swap", &v.ty.display_name(), None)));
             }
-            ix.push(self.coerce_longgar(&v, &JrgType::I64));
+            ix.push(self.jenuh_i64(&v));
         }
         let (ptr, len) = self.bagian_koleksi_pub(&koleksi, &elem);
         // Kalimatnya dari definisi acuan; angka penanda diganti bita 1 (indeks) dan 2 (panjang).
@@ -252,11 +340,11 @@ impl Codegen {
     fn arr_ambil(&mut self, item: &str, args: &[Expr], span: Span) -> Result<Val, String> {
         let nama = format!("arr::{}", item);
         let (koleksi, elem) = self.arg_koleksi(&args[0], item, span)?;
-        let n = self.codegen_expr(&args[1], Some(&JrgType::I64))?;
+        let n = self.codegen_expr(&args[1], Some(&JrgType::int_bawaan()))?;
         if !n.ty.is_int() {
             return Err(super::galat::tandai(span, crate::interpreter::pesan_bukan_bulat(&nama, &n.ty.display_name(), None)));
         }
-        let n = self.coerce_longgar(&n, &JrgType::I64);
+        let n = self.jenuh_i64(&n);
         self.tolak_negatif(&nama, "jumlah", &n);
         let (ptr, len) = self.bagian_koleksi_pub(&koleksi, &elem);
         let lebih = self.fresh("amb.");
@@ -308,7 +396,12 @@ impl Codegen {
         self.emit(format!("store i64 0, ptr {}", idx));
         let kty = ke.llvm_ty();
         self.loop_koleksi(&ptr, &len, elem, |cg, nilai| {
-            let k = cg.coerce(&nilai, ke);
+            let k = if nilai.ty == JrgType::Any && *ke != JrgType::Any {
+                cg.buka_any(&nilai, ke, crate::lexer::Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 })?
+            } else if matches!(ke, JrgType::Slice(_) | JrgType::Tuple(_)) && nilai.ty != *ke {
+                // Isi bersarang beda lebar bilangan (`lebar_bersama`): dilebarkan per elemen.
+                cg.lebarkan(&nilai, ke)
+            } else { cg.coerce(&nilai, ke) };
             if k.ty != *ke { return Err("elemen tidak bisa diubah".to_string()); }
             let i = cg.fresh("ktv.");
             cg.emit(format!("{} = load i64, ptr {}", i, idx));
@@ -401,11 +494,19 @@ impl Codegen {
         let (koleksi, elem) = self.arg_koleksi(&args[0], "sort", span)?;
         if elem == JrgType::Any { return Ok(self.urut_slice_any(&koleksi)); }
         let (fungsi, tipe_ptr) = match &elem {
+            // `u64` diurutkan tak bertanda: `u64::MAX` dulu jadi -1 dan naik ke depan (AGI-20261120-02).
+            t if t.is_int() && t.int_bits() == Some(64) && !t.is_signed_int() => ("jrg_sort_u64", "i64"),
             t if t.is_int() && t.int_bits() == Some(64) => ("jrg_sort_i64", "i64"),
+            // Bulat lebar lain (`i32`, `i128`, `u8`…): lewat pembanding yang dibangkitkan, seperti tipe gabungan.
+            t if t.is_int() => return self.urut_dgn_pembanding(&koleksi, &elem),
             JrgType::F64 => ("jrg_sort_f64", "double"),
+            // `f32` (rencana pecahan P2): pembanding yang dibangkitkan di IR, tanpa fungsi runtime baru.
+            JrgType::F32 | JrgType::F128 => return self.urut_dgn_pembanding(&koleksi, &elem),
             JrgType::Str => ("jrg_sort_str", "i8"),
             // Elemen gabungan (array, tuple): diurutkan stabil lewat pembanding yang dibangkitkan.
             JrgType::Array(..) | JrgType::Slice(_) | JrgType::Tuple(_) => return self.urut_dgn_pembanding(&koleksi, &elem),
+            // `Option` berurutan sejak keputusan pemilik 2026-12-02: lewat pembanding yang sama.
+            JrgType::Enum(en) if self.option_args.contains_key(en) => return self.urut_dgn_pembanding(&koleksi, &elem),
             other => return Err(super::galat::tandai(span, format!(
                 "`arr::sort` belum bisa mengurutkan elemen bertipe `{}`\n\
                  bantuan: yang didukung `int`, `float`, dan `string`\n\
@@ -583,21 +684,21 @@ impl Codegen {
         Some((|| {
             let panjang = self.panjang_koleksi(v, span)?;
             let idx = match metode {
-                "first" => Val { text: "0".into(), ty: JrgType::I64 },
+                "first" => Val { text: "0".into(), ty: JrgType::lebar_mesin() },
                 "last" => {
                     let r = self.fresh("lastix.");
                     self.emit(format!("{} = sub i64 {}, 1", r, panjang.text));
-                    Val { text: r, ty: JrgType::I64 }
+                    Val { text: r, ty: JrgType::lebar_mesin() }
                 }
                 _ => {
                     // Aturan `a[i]`: negatif dihitung dari belakang; di luar batas tetap `None`/cadangan.
-                    let i = self.codegen_expr(&args[0], Some(&JrgType::I64))?;
+                    let i = self.codegen_expr(&args[0], Some(&JrgType::int_bawaan()))?;
                     let i = self.bulat_arg(&i, &format!("arr::{}", metode), span)?;
                     let (neg, tambah, r) = (self.fresh("ixneg."), self.fresh("ixplus."), self.fresh("ixn."));
                     self.emit(format!("{} = icmp slt i64 {}, 0", neg, i.text));
                     self.emit(format!("{} = add i64 {}, {}", tambah, i.text, panjang.text));
                     self.emit(format!("{} = select i1 {}, i64 {}, i64 {}", r, neg, tambah, i.text));
-                    Val { text: r, ty: JrgType::I64 }
+                    Val { text: r, ty: JrgType::lebar_mesin() }
                 }
             };
             // Di dalam batas? `first`/`last` pada koleksi kosong menjawab
@@ -615,6 +716,11 @@ impl Codegen {
             } else {
                 JrgType::Enum(self.instantiate_option(elem))
             };
+            // Cadangan `get_or` dievaluasi SEBELUM cabang, seperti argumen lain di acuan (AGI-20261120-02).
+            let cadangan = if metode == "get_or" {
+                let d = self.codegen_expr(&args[1], Some(elem))?;
+                Some(self.coerce(&d, elem))
+            } else { None };
             let slot = self.alloca_typed("okslot.", &hasil_ty);
             let l_ada = self.fresh_label("ok.ada.");
             let l_tidak = self.fresh_label("ok.tidak.");
@@ -640,9 +746,8 @@ impl Codegen {
             self.terminate(format!("br label %{}", l_end));
 
             self.start_block(l_tidak);
-            let kosong = if metode == "get_or" {
-                let d = self.codegen_expr(&args[1], Some(elem))?;
-                self.coerce(&d, elem)
+            let kosong = if let Some(d) = cadangan {
+                d
             } else {
                 let en = self.instantiate_option(elem);
                 self.build_enum_unit_variant(&en, "None")?
@@ -659,7 +764,7 @@ impl Codegen {
 impl Codegen {
     /// Ubah `i64` yang memakai `-1` sebagai "tidak ketemu" jadi `Option<int>`.
     pub fn indeks_ke_option(&mut self, r: &str) -> Result<Val, String> {
-        let elem = JrgType::I64;
+        let elem = JrgType::int_bawaan();
         let en = self.instantiate_option(&elem);
         let hasil_ty = JrgType::Enum(en.clone());
         let slot = self.alloca_typed("ixopt.", &hasil_ty);
@@ -676,7 +781,7 @@ impl Codegen {
             .ok_or_else(|| "layout Option tidak terdaftar".to_string())?;
         let vs = layout.variant("Some").cloned()
             .ok_or_else(|| "variant Some tidak ada".to_string())?;
-        let isi = Val { text: r.to_string(), ty: JrgType::I64 };
+        let isi = Val { text: r.to_string(), ty: JrgType::int_bawaan() };
         let some = self.build_enum_value(&en, &layout, &vs, &[isi])?;
         self.emit(format!("store {} {}, ptr {}", hasil_ty.llvm_ty(), some.text, slot));
         self.terminate(format!("br label %{}", l_end));
@@ -691,7 +796,12 @@ impl Codegen {
     }
 
     /// `a.pop()` — `(sisa, Option<terakhir>)`.
-    pub fn metode_pop(&mut self, v: &Val, elem: &JrgType, span: Span)
+    pub fn metode_pop(&mut self, v: &Val, elem: &JrgType, span: Span) -> Result<Val, String> {
+        self.metode_pop_dgn(v, elem, span, false)
+    }
+
+    /// `berbagi`: sisa larik memakai penyangga `v` (pemanggil menjamin `v` tidak dipakai lagi).
+    pub fn metode_pop_dgn(&mut self, v: &Val, elem: &JrgType, span: Span, berbagi: bool)
         -> Result<Val, String>
     {
         let panjang = self.panjang_koleksi(v, span)?;
@@ -714,7 +824,7 @@ impl Codegen {
 
         self.start_block(l_ada);
         let tempat = self.spill_to_place(v);
-        let ix = Val { text: baru_n.clone(), ty: JrgType::I64 };
+        let ix = Val { text: baru_n.clone(), ty: JrgType::lebar_mesin() };
         let (ep, ety) = self.get_index_place(&tempat, &v.ty, &ix, span)?;
         let ev = self.load_place(&ep, &ety);
         let ev = self.coerce(&ev, elem);
@@ -734,8 +844,15 @@ impl Codegen {
         self.start_block(l_end);
         let opt = self.load_place(&slot_opt, &opt_ty);
 
-        // Sisanya sebuah slice atas buffer SENDIRI.
-        let irisan = self.iris_awal(v, &Val { text: n_aman, ty: JrgType::I64 }, elem, span)?;
+        // Sisanya sebuah slice atas buffer SENDIRI, kecuali `berbagi`.
+        let irisan = if berbagi && matches!(v.ty, JrgType::Slice(_)) {
+            let t = v.ty.llvm_ty();
+            let r = self.fresh("popbg.");
+            self.emit(format!("{} = insertvalue {} {}, i64 {}, 1", r, t, v.text, n_aman));
+            Val { text: r, ty: v.ty.clone() }
+        } else {
+            self.iris_awal(v, &Val { text: n_aman, ty: JrgType::lebar_mesin() }, elem, span)?
+        };
         let tup_ty = JrgType::Tuple(vec![irisan.ty.clone(), opt_ty.clone()]);
         let slot = self.alloca_typed("poptup.", &tup_ty);
         let p0 = self.fresh("poptf.");

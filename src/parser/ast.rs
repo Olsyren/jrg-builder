@@ -440,6 +440,9 @@ pub struct AssignStmt {
     pub op:      AssignOp,
     pub values:  Vec<Expr>,
     pub span:    Span,
+    /// N2 rencana pecahan: anotasi `f32` tempat sasaran tunggal ini (dari deklarasinya, diisi pemeriksa lingkup
+    /// pengurai di bawah `JRG_F32=1`); kosong = penugasan biasa.
+    pub bentuk_f32: std::sync::OnceLock<TypeExpr>,
 }
 
 #[derive(Debug, Clone)]
@@ -555,6 +558,19 @@ pub struct Block {
 // ── Expressions ───────────────────────────────────────────────────────────
 
 impl Expr {
+    /// `Expr::Binary` dengan `lit_pecahan` dihitung dari operandnya — satu-satunya cara membangunnya.
+    pub fn biner(op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr>, span: Span) -> Expr {
+        fn lit(e: &Expr) -> bool {
+            match e {
+                Expr::Literal(LitKind::Float(..), _) => true,
+                Expr::Unary { op: UnaryOp::Neg, expr, .. } => lit(expr),
+                _ => false,
+            }
+        }
+        let lit_pecahan = lit(&lhs) || lit(&rhs);
+        Expr::Binary { op, lhs, rhs, span, lit_pecahan }
+    }
+
     /// Rentang sumber ekspresi ini.
     pub fn span(&self) -> Span {
         match self {
@@ -596,7 +612,9 @@ pub enum Expr {
     Literal(LitKind, Span),
     Ident(String, Span),
     Unary  { op: UnaryOp, expr: Box<Expr>, span: Span },
-    Binary { op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr>, span: Span },
+    /// `lit_pecahan`: salah satu operand literal pecahan (boleh bertanda) — dihitung pengurai, supaya aturan L rencana
+    /// pecahan cuma dibayar operator yang memang punya literal pecahan (`Expr::biner` mengisinya).
+    Binary { op: BinaryOp, lhs: Box<Expr>, rhs: Box<Expr>, span: Span, lit_pecahan: bool },
     Ternary { cond: Box<Expr>, then: Box<Expr>, else_: Box<Expr>, span: Span },
     Pipe   { lhs: Box<Expr>, rhs: Box<Expr>, span: Span },
     Cast   { expr: Box<Expr>, ty: Box<TypeExpr>, span: Span },
@@ -606,7 +624,8 @@ pub enum Expr {
     Slice  { obj: Box<Expr>, lo: Option<Box<Expr>>, hi: Option<Box<Expr>>, span: Span },
     Call   { func: Box<Expr>, args: Vec<Expr>, span: Span },
     Await  { expr: Box<Expr>, span: Span },
-    Propagate { expr: Box<Expr>, span: Span }, // `expr?`
+    /// `expr?`; `keluarga` = keluarga kembalian yang ditulis fungsi/closure pemiliknya (diisi parser).
+    Propagate { expr: Box<Expr>, keluarga: Keluarga, span: Span },
     /// `ret` adalah anotasi `-> T` yang boleh ditulis sesudah parameter.
     /// Seperti tiap anotasi tipe di JRG ia DIPERIKSA NAMANYA dan tidak
     /// ditegakkan; yang memakainya cuma inferensi backend LLVM.
@@ -645,8 +664,27 @@ pub enum TemplatePart {
 
 #[derive(Debug, Clone)]
 pub enum LitKind {
-    Int(u128), Float(f64), Imag(f64), Rune(char),
+    Int(u128, LabelBulat), Float(f64, LabelPecahan), Imag(f64), Rune(char),
     Str(String), RawStr(String), Bool(bool), Nil,
+}
+
+/// Tipe literal bulat. Sekarang cuma `Bawaan` (`int`); backend LLVM menerjemahkannya lewat
+/// `JrgType::int_bawaan()`, interpreter dan VM mengabaikannya (`dokumentasi/src/llvm/rencana-int-bawaan.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LabelBulat { Bawaan }
+
+/// Literal pecahan: nilai `float` (`f64`) bawaan plus TEKS sumbernya, supaya tempat `f32` membulatkannya SEKALI dari
+/// desimalnya (desimal → `f64` → `f32` kadang beda satu ulp). `None` untuk literal sintetis (tidak pernah ditulis).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LabelPecahan { pub teks: Option<std::sync::Arc<str>> }
+
+impl LitKind {
+    /// Literal bulat berlabel bawaan — bentuk yang ditulis pemakai tanpa akhiran tipe.
+    pub fn bulat(n: u128) -> LitKind { LitKind::Int(n, LabelBulat::Bawaan) }
+    /// Literal pecahan sintetis (dibangun penurun, tanpa teks).
+    pub fn pecahan(v: f64) -> LitKind { LitKind::Float(v, LabelPecahan { teks: None }) }
+    /// Literal pecahan yang ditulis pemakai, dengan teksnya.
+    pub fn pecahan_teks(v: f64, teks: std::sync::Arc<str>) -> LitKind { LitKind::Float(v, LabelPecahan { teks: Some(teks) }) }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -665,3 +703,18 @@ pub enum BinaryOp {
 pub enum Visibility { Public, Private }
 
 pub type Ident = String;
+
+/// Keluarga nilai kembalian yang DITULIS fungsi pemilik sebuah `?`: `?` yang meneruskan keluarga lain
+/// (`None` dari fungsi `-> Result`) gagal saat jalan, di tiga mesin. Tanpa anotasi: `Bebas`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keluarga { Bebas, Option, Result }
+
+impl Keluarga {
+    pub fn dari_anotasi(t: Option<&TypeExpr>) -> Keluarga {
+        match t {
+            Some(TypeExpr::Named(n)) if n.package.is_none() && n.modul.is_none() && n.name == "Option" => Keluarga::Option,
+            Some(TypeExpr::Named(n)) if n.package.is_none() && n.modul.is_none() && n.name == "Result" => Keluarga::Result,
+            _ => Keluarga::Bebas,
+        }
+    }
+}

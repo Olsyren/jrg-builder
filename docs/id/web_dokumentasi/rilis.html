@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Catatan rilis 0.7.0 — Dokumentasi JRG</title>
+<meta name="description" content="Yang baru di JRG 0.7.0, lalu isi 0.6.5 dan 0.6.4.">
+<link rel="canonical" href="https://jrg-lang.org/id/web_dokumentasi/rilis.html">
+<link rel="alternate" hreflang="en" href="https://jrg-lang.org/web_dokumentasi/rilis.html">
+<link rel="alternate" hreflang="id" href="https://jrg-lang.org/id/web_dokumentasi/rilis.html">
+<link rel="alternate" hreflang="x-default" href="https://jrg-lang.org/web_dokumentasi/rilis.html">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="JawaRustGo++ (JRG)">
+<meta property="og:locale" content="id_ID">
+<meta property="og:title" content="Catatan rilis 0.7.0 — Dokumentasi JRG">
+<meta property="og:description" content="Yang baru di JRG 0.7.0, lalu isi 0.6.5 dan 0.6.4.">
+<meta property="og:url" content="https://jrg-lang.org/id/web_dokumentasi/rilis.html">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/svg+xml" href="../../aset/favicon.svg?v=71c6821a99">
+<link rel="icon" type="image/png" sizes="96x96" href="../../aset/favicon-96.png?v=52bbdb054e">
+<link rel="apple-touch-icon" href="../../aset/apple-touch-icon.png?v=2ccb05de19">
+<link rel="preload" href="../../aset/huruf/hanken-grotesk.woff2?v=e9201eddf1" as="font" type="font/woff2" crossorigin>
+<meta property="og:image" content="https://jrg-lang.org/aset/banner.jpg">
+<script>try{var t=localStorage.getItem('jrg-tema')}catch(e){}document.documentElement.dataset.tema=t||(matchMedia('(prefers-color-scheme: dark)').matches?'gelap':'terang')</script>
+<style>/* Tema bersama situs JawaRustGo++: kepala, kaki, dokumentasi, dan kelas. Beranda dan profil menambah gayanya sendiri. */
+@font-face { font-family: Hanken; src: url("../../aset/huruf/hanken-grotesk.woff2?v=e9201eddf1") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: JBM; src: url("../../aset/huruf/jetbrains-mono.woff2?v=18be452724") format("woff2"); font-weight: 100 800; font-display: swap; }
+:root {
+  --kertas: #f2f2f1; --panel: #e6e6e4; --garis: #d6d6d3;
+  --tinta: #17191c; --tinta-2: #54585e; --tinta-3: #63676d;
+  --tombol-teks: #fff; --tanda: #e2521d; --tanda-teks: #b8400f; --hijau: #38703f; --merah: #b23a2b; --toska: #1f7f7a; --kuning: #c08a00;
+  --kode-bg: #17191c; --kode-teks: #e4e4df; --kode-redup: #989ca2;
+  --k-kunci: #f08a5d; --k-str: #b9c7a4; --k-ang: #e4e4df; --k-tipe: #a9bdd0; --k-ns: #e4e4df; --k-fn: #fff; --k-kom: #7f848a;
+  --sans: Hanken, system-ui, sans-serif;
+  --mono: JBM, ui-monospace, Menlo, monospace;
+  --tambah: polygon(33% 0, 67% 0, 67% 33%, 100% 33%, 100% 67%, 67% 67%, 67% 100%, 33% 100%, 33% 67%, 0 67%, 0 33%, 33% 33%);
+  --kepala-t: 64px;
+  color-scheme: light;
+}
+:root[data-tema="gelap"] {
+  --kertas: #1a1c21; --panel: #26292f; --garis: #33373e;
+  --tinta: #f1f1ee; --tinta-2: #b1b4b6; --tinta-3: #93979b;
+  --tombol-teks: #141618; --tanda: #f0683a; --tanda-teks: #f0683a; --hijau: #7dbb88; --merah: #ec7b6b; --toska: #57b8b0; --kuning: #e3b341;
+  --kode-bg: #111317;
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-padding-top: calc(var(--kepala-t) + 24px); -webkit-text-size-adjust: 100%; }
+body { margin: 0; padding-top: var(--kepala-t); background: var(--kertas); color: var(--tinta); font: 17px/1.6 var(--sans); }
+a { color: var(--tinta); text-underline-offset: 4px; text-decoration-thickness: 1px; }
+img, svg { max-width: 100%; }
+code, kbd, pre { font-family: var(--mono); font-variant-ligatures: none; }
+:focus-visible { outline: 2px solid var(--tanda); outline-offset: 3px; }
+.lewati { position: absolute; left: 12px; top: -60px; z-index: 300; background: var(--tinta); color: var(--kertas); padding: 8px 14px; border-radius: 4px; }
+.lewati:focus { top: 10px; }
+.logo-jrg { display: block; max-width: 100%; height: auto; }
+
+/* ── kepala ── */
+.kepala { position: fixed; inset: 0 0 auto; height: var(--kepala-t); z-index: 100; display: flex; align-items: center; gap: 14px;
+  padding: 0 max(24px, calc(50vw - 560px)); background: var(--kertas); border-bottom: 1px solid var(--garis); }
+.merek { display: flex; align-items: center; color: var(--tinta); text-decoration: none; }
+.kepala .merek .logo-jrg { width: 88px; height: 25px; max-width: none; stroke: none; }
+.situs { display: flex; gap: 2px; margin-left: 20px; }
+.situs a { padding: 6px 12px; border-radius: 6px; color: var(--tinta-2); text-decoration: none; font-size: 15px; white-space: nowrap; }
+.situs a:hover { background: var(--panel); color: var(--tinta); }
+.situs a.aktif { color: var(--tinta); font-weight: 600; }
+.versi { padding: 1px 8px; font-size: 14px; color: var(--tinta-3); }
+.kepala-kanan { margin-left: auto; display: flex; align-items: center; gap: 6px; }
+.tombol-ikon, .tombol-cari, .tombol-bahasa { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 36px;
+  border: 1px solid transparent; border-radius: 8px; background: none; color: var(--tinta-2); cursor: pointer; font: inherit; font-size: 14px; text-decoration: none; }
+.tombol-ikon { width: 36px; padding: 0; }
+.tombol-cari { min-width: 150px; padding: 0 10px; justify-content: flex-start; background: var(--panel); }
+.tombol-cari kbd { margin-left: auto; padding: 0 5px; border: 1px solid var(--garis); border-radius: 4px; font-size: 11px; }
+.tombol-bahasa { min-width: 36px; padding: 0 8px; font-size: 13px; font-weight: 600; letter-spacing: .03em; }
+.tombol-ikon:hover, .tombol-cari:hover, .tombol-bahasa:hover { color: var(--tinta); }
+.kepala svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+/* Tiga garis bertingkat yang berubah jadi silang saat panel samping terbuka. */
+.tombol-menu { display: none; position: relative; }
+.tombol-menu span { position: absolute; right: 8px; height: 2px; background: currentColor; transition: transform .28s, width .28s, opacity .18s, top .28s; }
+.tombol-menu span:nth-child(1) { top: 11px; width: 18px; }
+.tombol-menu span:nth-child(2) { top: 17px; width: 11px; }
+.tombol-menu span:nth-child(3) { top: 23px; width: 15px; }
+.sisi-buka .tombol-menu { color: var(--tinta); }
+.sisi-buka .tombol-menu span:nth-child(1) { top: 17px; width: 18px; transform: rotate(45deg); }
+.sisi-buka .tombol-menu span:nth-child(2) { opacity: 0; }
+.sisi-buka .tombol-menu span:nth-child(3) { top: 17px; width: 18px; transform: rotate(-45deg); }
+
+/* ── tombol ── */
+.tombol { display: inline-block; padding: 11px 20px; border: 1px solid var(--tinta); border-radius: 4px; background: var(--tinta); color: var(--tombol-teks);
+  font: 600 15px var(--sans); text-decoration: none; cursor: pointer; }
+.tombol:hover { background: var(--tinta-2); border-color: var(--tinta-2); color: var(--kertas); }
+.tombol.biasa { padding-inline: 8px; border-color: transparent; background: none; color: var(--tinta);
+  text-decoration: underline 1px var(--tinta-3); text-underline-offset: 5px; }
+.tombol.biasa:hover { text-decoration-color: var(--tanda); }
+.tombol:disabled { opacity: .6; cursor: default; }
+.baris-tombol { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+
+/* ── tata letak dokumentasi dan kelas ── */
+.tata { display: grid; grid-template-columns: 216px minmax(0, 1fr) 176px; gap: 0 56px; max-width: 1168px; margin: 0 auto; padding: 0 24px; }
+body[data-situs="mtk"] .tata { grid-template-columns: 232px minmax(0, 1fr); gap: 0 72px; }
+.sisi { position: sticky; top: var(--kepala-t); height: calc(100vh - var(--kepala-t)); overflow-y: auto; padding: 44px 0 48px; font-size: 15px; scrollbar-width: thin; }
+.sisi ul { list-style: none; margin: 0 0 26px; padding: 0; }
+.sisi a { display: block; padding: 4px 0; color: var(--tinta-2); text-decoration: none; line-height: 1.45; }
+.sisi a:hover { color: var(--tinta); }
+.sisi a.aktif { color: var(--tinta); font-weight: 600; }
+.sisi a.aktif::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 9px; background: var(--tanda); clip-path: var(--tambah); }
+.sisi a.selesai::after { content: "✓"; float: right; padding-right: 6px; color: var(--hijau); font-weight: 600; }
+.sisi-grup { margin: 0 0 4px; font-weight: 600; }
+.sisi-situs { display: none; }
+.isi { min-width: 0; padding: 44px 0 40px; }
+.artikel, .isi > .langkah, .isi > .kaki { max-width: 704px; }
+.di-halaman { position: sticky; top: calc(var(--kepala-t) + 44px); align-self: start; max-height: calc(100vh - var(--kepala-t) - 60px); margin-top: 44px;
+  overflow-y: auto; font-size: 14px; scrollbar-width: thin; }
+.di-halaman p { margin: 0 0 6px; font-weight: 600; }
+.di-halaman ol { list-style: none; margin: 0; padding: 0; }
+.di-halaman a { display: block; padding: 3px 0; color: var(--tinta-3); text-decoration: none; line-height: 1.45; }
+.di-halaman a:hover, .di-halaman a.aktif { color: var(--tinta); }
+
+/* ── tipografi artikel ── */
+.rel { margin: 0 0 10px; font-size: 15px; color: var(--tinta-3); }
+.artikel h1 { margin: 0; font-weight: 600; font-size: clamp(34px, 4.3vw, 54px); line-height: 1.06; letter-spacing: -.035em; text-wrap: balance; }
+.ringkas { margin: 18px 0 40px; font-size: 19.5px; line-height: 1.5; color: var(--tinta-2); text-wrap: pretty; }
+.artikel h2 { margin: 64px 0 14px; font-weight: 600; font-size: clamp(25px, 2.5vw, 31px); line-height: 1.18; letter-spacing: -.026em; text-wrap: balance; }
+.artikel h3 { margin: 36px 0 8px; font-weight: 600; font-size: 19.5px; line-height: 1.35; letter-spacing: -.012em; }
+.artikel .jangkar { color: inherit; text-decoration: none; }
+.artikel .jangkar:hover::after { content: " #"; color: var(--tinta-3); }
+.artikel p, .artikel li { text-wrap: pretty; }
+.artikel ul, .artikel ol { padding-left: 20px; }
+.artikel li { margin: 6px 0; }
+.artikel li::marker { color: var(--tinta-3); }
+.artikel a:hover { text-decoration-color: var(--tanda); }
+.artikel :not(pre) > code { font-size: .87em; padding: .12em .34em; border-radius: 3px; background: var(--panel); overflow-wrap: anywhere; }
+.artikel strong { font-weight: 600; }
+.artikel hr { margin: 40px 0; border: 0; border-top: 1px solid var(--garis); }
+.artikel kbd { padding: 1px 6px; border: 1px solid var(--garis); border-radius: 4px; font-size: .82em; white-space: nowrap; }
+.lencana { display: block; margin-bottom: 6px; font-weight: 400; font-size: 15px; letter-spacing: 0; color: var(--tinta-3); }
+
+/* ── kode ── */
+.kode { margin: 24px 0 28px; border-radius: 6px; overflow: hidden; background: var(--kode-bg); color: var(--kode-teks); }
+.kode figcaption { display: flex; align-items: center; gap: 10px; min-height: 46px; padding: 0 8px 0 20px; border-bottom: 1px solid rgba(255, 255, 255, .08);
+  font: 13px var(--mono); color: var(--kode-redup); }
+.kode .alat { margin-left: auto; display: flex; gap: 2px; }
+.kode figcaption button { min-height: 32px; padding: 0 10px; border: 0; border-radius: 4px; background: none; color: var(--kode-redup); font: 13.5px var(--sans); cursor: pointer; }
+.kode figcaption button:hover { color: #fff; }
+.kode figcaption button.utama { background: #f1f1ee; color: #17191c; font-weight: 600; }
+.kode figcaption button.utama:hover { background: #fff; color: #17191c; }
+.kode pre, .kode textarea { margin: 0; padding: 18px 20px; font: 13.5px/1.75 var(--mono); tab-size: 4; }
+.kode pre { overflow-x: auto; }
+.kode textarea { display: block; width: 100%; min-height: 120px; border: 0; outline: 0; resize: vertical; background: none; color: inherit; }
+.kode .keluaran { padding-top: 14px; border-top: 1px solid rgba(255, 255, 255, .08); }
+.kode .keluaran::before { content: "keluaran"; display: block; margin-bottom: 4px; font: 13px var(--sans); color: var(--kode-redup); }
+.kode .keluaran.berjalan::before { content: "menjalankan…"; }
+:lang(en) .kode .keluaran::before { content: "output"; }
+:lang(en) .kode .keluaran.berjalan::before { content: "running…"; }
+.kode .galat { color: #f3a594; }
+.lokal { font: 13px var(--sans); }
+.k-kunci { color: var(--k-kunci); } .k-str { color: var(--k-str); } .k-ang { color: var(--k-ang); } .k-tipe { color: var(--k-tipe); }
+.k-ns { color: var(--k-ns); } .k-fn { color: var(--k-fn); } .k-kom { color: var(--k-kom); }
+
+/* ── tabel, catatan ── */
+.tabel { margin: 24px 0 32px; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 15.5px; line-height: 1.5; }
+th, td { padding: 11px 18px 11px 0; text-align: left; vertical-align: top; border-bottom: 1px solid var(--garis); }
+th { padding-top: 0; font-weight: 600; border-bottom-color: var(--tinta); }
+th:last-child, td:last-child { padding-right: 0; }
+td code { white-space: nowrap; }
+.catatan { margin: 28px 0; padding: 18px 22px; border-radius: 6px; background: var(--panel); }
+.catatan p { margin: 0 0 10px; }
+.catatan > :last-child, .catatan > div > :last-child { margin-bottom: 0; }
+.catatan > div > :first-child { margin-top: 0; }
+.catatan .catatan-judul { margin-bottom: 4px; font-weight: 600; }
+/* Warna tanda tambahnya punya arti tetap; dijelaskan di halaman awal kelas. */
+.catatan-judul::before { content: ""; display: inline-block; width: 12px; height: 12px; margin-right: 10px; background: var(--jenis, var(--tanda)); clip-path: var(--tambah); }
+.catatan-info, .catatan-tip { --jenis: var(--toska); }
+.catatan-bug { --jenis: var(--merah); }
+.catatan-real, .catatan-fun { --jenis: var(--kuning); }
+.catatan code { background: var(--kertas) !important; }
+
+/* ── langkah dan kaki ── */
+.langkah { display: grid; grid-template-columns: 1fr 1fr; gap: 0 32px; margin-top: 80px; }
+.langkah a { min-width: 0; padding: 18px 0 20px; border-top: 1px solid var(--tinta); text-decoration: none; }
+.langkah small { display: block; font-size: 14.5px; color: var(--tinta-3); }
+.langkah strong { font-weight: 600; font-size: 21px; line-height: 1.25; letter-spacing: -.018em; }
+.langkah a:hover strong { text-decoration: underline 1px var(--tanda); text-underline-offset: 5px; }
+.ke-kanan { grid-column: 2; text-align: right; }
+.kaki { display: flex; flex-wrap: wrap; gap: 8px 20px; justify-content: space-between; margin-top: 56px; padding: 24px 0 8px; border-top: 1px solid var(--garis);
+  font-size: 15px; color: var(--tinta-3); }
+.kaki a { color: var(--tinta-2); }
+.kaki-merek { display: flex; align-items: center; gap: 12px; }
+.kaki .logo-jrg { width: 98px; color: var(--tinta); }
+
+/* ── cari ── */
+.dialog-cari { position: fixed; inset: 0; z-index: 400; display: flex; justify-content: center; align-items: flex-start; padding: 10vh 16px 16px; background: rgba(14, 16, 19, .55); }
+.dialog-cari[hidden] { display: none; }
+.kotak-cari { width: min(640px, 100%); overflow: hidden; border-radius: 8px; background: var(--kertas); }
+.kotak-cari input { width: 100%; padding: 18px 20px; border: 0; border-bottom: 1px solid var(--garis); outline: none; background: none; color: var(--tinta); font: 18px var(--sans); }
+.hasil-cari { list-style: none; max-height: 60vh; margin: 0; padding: 8px; overflow-y: auto; }
+.hasil-cari a { display: block; padding: 9px 12px; border-radius: 4px; text-decoration: none; line-height: 1.4; }
+.hasil-cari small { display: block; font-size: 14px; color: var(--tinta-3); }
+.hasil-cari .pilih a, .hasil-cari a:hover { background: var(--panel); }
+.hasil-cari .kosong { padding: 12px; color: var(--tinta-3); }
+
+/* ── kelas matematika ── */
+.progres { margin: 0 12px 26px 0; }
+.progres-batang { height: 3px; background: var(--garis); }
+.progres-batang div { width: 0; height: 100%; background: var(--tanda); transition: width .3s; }
+.progres p { margin: 8px 0 0; font-size: 14px; color: var(--tinta-3); }
+.rumus { margin: 28px 0; padding: 20px 0; border-block: 1px solid var(--garis); }
+.rumus-persamaan { margin: 4px 0; font-weight: 600; font-size: 24px; line-height: 1.4; letter-spacing: -.015em; }
+.rumus-langkah { margin: 4px 0; color: var(--tinta-2); }
+.rumus span { color: var(--tanda-teks); font-weight: 600; }
+.daftar-bentuk { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 0 32px; margin: 24px 0; }
+.bentuk { padding: 12px 0 14px; border-top: 1px solid var(--garis); }
+.bentuk b { display: block; font-weight: 600; }
+.bentuk span { font: 14px var(--mono); color: var(--tinta-2); }
+.batang-persen { margin: 20px 0; background: linear-gradient(var(--garis), var(--garis)) 0 0 / 100% 10px no-repeat; }
+.batang-persen div { height: 10px; background: var(--tanda); }
+.batang-persen span { display: block; padding-top: 8px; font-size: 15px; color: var(--tinta-2); }
+.latihan { margin: 28px 0; border-block: 1px solid var(--garis); }
+.latihan summary { display: flex; align-items: center; justify-content: space-between; padding: 16px 0; font-weight: 600; cursor: pointer; list-style: none; }
+.latihan summary::-webkit-details-marker { display: none; }
+.latihan summary::after { content: ""; width: 15px; height: 15px; margin-right: 4px; background: var(--tanda); clip-path: var(--tambah); transition: transform .4s cubic-bezier(.65, 0, .15, 1); }
+.latihan[open] summary::after { transform: rotate(45deg); }
+.latihan > div { padding-bottom: 18px; }
+.latihan > div > :first-child { margin-top: 0; }
+.math-box { margin-top: 12px; padding: 12px 18px; border-radius: 4px; background: var(--panel); }
+.math-step span { font-weight: 600; }
+.kuis { margin: 40px 0; padding-top: 18px; border-top: 1px solid var(--tinta); }
+.kuis-label { margin: 0; font-size: 15px; color: var(--tinta-3); }
+.kuis-tanya { margin: 2px 0 16px; font-weight: 600; font-size: 19.5px; line-height: 1.4; letter-spacing: -.012em; }
+.kuis-pilihan { display: grid; gap: 8px; }
+.kuis-pilihan button { position: relative; width: 100%; padding: 11px 14px 11px 36px; border: 1px solid var(--garis); border-radius: 4px;
+  background: none; color: var(--tinta); font: inherit; text-align: left; cursor: pointer; }
+.kuis-pilihan button > span:first-child { position: absolute; left: 14px; font: 14px/27px var(--mono); color: var(--tinta-3); }
+.kuis-pilihan button:hover:not(:disabled) { border-color: var(--tinta); }
+.kuis-pilihan button.benar { border-color: var(--hijau); background: color-mix(in srgb, var(--hijau) 13%, transparent); }
+.kuis-pilihan button.salah { border-color: var(--merah); background: color-mix(in srgb, var(--merah) 11%, transparent); }
+.kuis-pilihan button:disabled { cursor: default; }
+.kuis-umpan { margin: 14px 0 0; }
+.kuis-umpan.benar { color: var(--hijau); }
+.kuis-umpan.salah { color: var(--merah); }
+.mentah { margin: 24px 0; }
+.nl-wrap { overflow-x: auto; padding: 12px 0; }
+.nl-inner { display: flex; min-width: 520px; border-top: 2px solid var(--tinta); }
+.nl-tick { flex: 1; position: relative; padding-top: 8px; text-align: center; }
+.nl-tick::before { content: ""; position: absolute; top: -7px; left: 50%; height: 12px; border-left: 2px solid var(--tinta); }
+.nl-n { font: 14px var(--mono); }
+.nl-n.neg { color: var(--merah); } .nl-n.pos { color: var(--hijau); } .nl-n.zero, .nl-n.zer { font-weight: 700; }
+.nl-bar, .nl-t { display: none; }
+.pembuka { margin: 0 0 56px; }
+.pembuka .baris-tombol { margin-top: 28px; }
+.angka-kelas { display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px 24px; margin-top: 32px; }
+.angka-kelas b { display: block; font-weight: 600; font-size: 44px; line-height: 1; letter-spacing: -.035em; }
+.angka-kelas span { display: block; margin-top: 6px; font-size: 15px; line-height: 1.35; color: var(--tinta-2); }
+.frac-vis { display: inline-flex; flex-direction: column; margin: 0 .15em; vertical-align: middle; text-align: center; font-size: .85em; line-height: 1.15; }
+.frac-n { padding: 0 .2em; border-bottom: 1.5px solid currentColor; }
+.frac-d { padding: 0 .2em; }
+.badge { display: inline-block; padding: 0 7px; border-radius: 3px; background: var(--panel); font-size: 14.5px; }
+.badge.bgg { color: var(--hijau); } .badge.bgr { color: var(--merah); } .badge.bgo { color: var(--tanda-teks); }
+
+/* ── layar sempit ── */
+@media (max-width: 1180px) {
+  .tata { grid-template-columns: 216px minmax(0, 1fr); }
+  .di-halaman { display: none; }
+}
+@media (min-width: 861px) and (max-width: 960px) { .versi { display: none; } .tombol-cari { min-width: 110px; } }
+@media (max-width: 860px) {
+  .kepala { padding: 0 20px; }
+  .tombol-menu { display: inline-flex; }
+  .tombol-luar, .situs, .versi { display: none; }
+  .tombol-cari { width: 36px; min-width: 0; padding: 0; justify-content: center; background: none; }
+  .tombol-cari span, .tombol-cari kbd { display: none; }
+  .tata, body[data-situs="mtk"] .tata { display: block; padding: 0 20px; }
+  .sisi { position: fixed; z-index: 90; top: var(--kepala-t); right: 0; width: min(320px, 88vw); padding: 24px 24px 48px; font-size: 16px; background: var(--kertas);
+    border-left: 1px solid var(--garis); transform: translateX(102%); visibility: hidden; transition: transform .25s cubic-bezier(.2, .8, .2, 1), visibility .25s; }
+  .sisi a { padding: 7px 0; }
+  .sisi-buka .sisi { transform: none; visibility: visible; }
+  .sisi-buka::after { content: ""; position: fixed; inset: 0; z-index: 80; background: rgba(14, 16, 19, .45); }
+  .sisi-situs { display: block; margin-bottom: 26px; padding-bottom: 18px; border-bottom: 1px solid var(--garis); }
+  .isi { padding: 32px 0 24px; }
+}
+@media (max-width: 560px) {
+  table { font-size: 15px; }
+  th, td { padding-right: 14px; }
+  td code { white-space: normal; overflow-wrap: break-word !important; }
+  /* Tabel "kode, penjelasan" ditumpuk: di layar sempit kodenya butuh baris sendiri. */
+  table:has(td:first-child:nth-last-child(2) > code:first-child) :is(tr, td) { display: block; }
+  table:has(td:first-child:nth-last-child(2) > code:first-child) thead { display: none; }
+  table:has(td:first-child:nth-last-child(2) > code:first-child) tr { padding: 11px 0 12px; border-bottom: 1px solid var(--garis); }
+  table:has(td:first-child:nth-last-child(2) > code:first-child) tr:first-child { border-top: 1px solid var(--garis); }
+  table:has(td:first-child:nth-last-child(2) > code:first-child) td { padding: 0 0 3px; border: 0; }
+  .ringkas { font-size: 18.5px; margin-bottom: 32px; }
+  .artikel h2 { margin-top: 52px; }
+  .kode { margin-inline: -20px; border-radius: 0; }
+  .kode pre, .kode textarea { font-size: 13px; }
+  .kode textarea { font-size: 16px; }
+  .langkah { grid-template-columns: 1fr; }
+  .ke-kanan { grid-column: 1; text-align: left; }
+  .langkah span:empty { display: none; }
+  .angka-kelas { grid-template-columns: 1fr 1fr; }
+  .baris-tombol { gap: 8px 24px; }
+  .baris-tombol .tombol:not(.biasa) { flex: 1 0 100%; padding: 13px 18px; text-align: center; }
+  .baris-tombol .biasa { padding: 8px 0; }
+  .kaki { flex-direction: column; align-items: flex-start; }
+}
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; } }
+@media print {
+  .kepala, .sisi, .di-halaman, .langkah, .kode .alat { display: none !important; }
+  body { padding: 0; } .tata { display: block; }
+}
+</style>
+</head>
+<body data-situs="dok">
+<a class="lewati" href="#isi">Lewati ke isi</a>
+<header class="kepala">
+  <a class="merek" href="../index.html" aria-label="JRG++ beranda"><svg class="logo-jrg" viewBox="12 6 406 116" width="84" height="24" aria-hidden="true"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg></a>
+  <nav class="situs" aria-label="Situs"><a class="aktif" aria-current="page" href="../web_dokumentasi/index.html">Dokumentasi</a><a href="../ide.html">IDE</a><a href="../matematika_x_jrg/index.html">Matematika × JRG</a><a href="../profil.html">Profil</a></nav>
+  <span class="versi">v0.7.0</span>
+  <div class="kepala-kanan">
+    <button class="tombol-cari" type="button" data-aksi="cari" aria-label="Cari"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Cari</span><kbd>/</kbd></button>
+    <a class="tombol-bahasa" href="../../web_dokumentasi/rilis.html" hreflang="en" lang="en" aria-label="English">EN</a>
+    <button class="tombol-ikon" type="button" data-aksi="tema" aria-label="Ganti tema terang atau gelap"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
+    <a class="tombol-ikon tombol-luar" href="https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U" rel="noopener" aria-label="Saluran WhatsApp JRG" title="Saluran WhatsApp JRG"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 20.5l1.2-4.3A8.5 8.5 0 1 1 8 19.4z"/><path d="M9 8.5c0 3.3 3 6.5 6.5 6.5l1-1.6-2-1-1 .9c-1-.4-2.2-1.6-2.6-2.6l.9-1-1-2z"/></svg></a>
+    <a class="tombol-ikon tombol-luar" href="https://github.com/Olsyren/jrg" aria-label="Kode sumber di GitHub"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 19c-4 1.3-4-2-6-2.5m12 4.5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1-.3-3.4 1.3a11.6 11.6 0 0 0-6 0C6.8 2.8 5.8 3.1 5.8 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4.4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg></a>
+    <button class="tombol-ikon tombol-menu" type="button" aria-label="Buka navigasi" aria-expanded="false" data-aksi="menu"><span></span><span></span><span></span></button>
+  </div>
+</header>
+<div class="tata">
+<aside class="sisi" aria-label="Navigasi dokumentasi"><nav class="sisi-situs" aria-label="Situs"><a href="../web_dokumentasi/index.html">Dokumentasi</a><a href="../ide.html">IDE</a><a href="../matematika_x_jrg/index.html">Matematika × JRG</a><a href="../profil.html">Profil</a></nav><nav><p class="sisi-grup">Mulai</p><ul><li><a href="index.html">Pengantar</a></li><li><a href="pasang.html">Pasang</a></li><li><a href="tur.html">Tur singkat</a></li></ul><p class="sisi-grup">Bahasa</p><ul><li><a href="nilai.html">Nilai dan tipe</a></li><li><a href="kendali.html">Kendali alur</a></li><li><a href="fungsi.html">Fungsi dan closure</a></li><li><a href="tipe.html">Struct, enum, trait</a></li><li><a href="pola.html">Pola</a></li><li><a href="galat.html">Option dan Result</a></li><li><a href="modul.html">Modul</a></li><li><a href="konkuren.html">Konkurensi</a></li></ul><p class="sisi-grup">Pustaka</p><ul><li><a href="pustaka.html">Pustaka bawaan</a></li><li><a href="web.html">Web dan data</a></li><li><a href="grafis.html">Kanvas, suara, numerik</a></li><li><a href="game.html">Mesin game</a></li><li><a href="ffi.html">Bahasa lain</a></li></ul><p class="sisi-grup">Perkakas</p><ul><li><a href="jrgc.html">jrgc</a></li><li><a href="jrgm.html">jrgm</a></li><li><a href="editor.html">Editor dan IDE</a></li><li><a href="android.html">Aplikasi Android</a></li></ul><p class="sisi-grup">Di balik layar</p><ul><li><a href="mesin.html">Enam mesin</a></li><li><a href="memori.html">Model memori</a></li><li><a href="diagnostik.html">Diagnostik</a></li><li><a href="benchmark.html">Benchmark</a></li><li><a href="batasan.html">Yang belum jadi</a></li><li><a class="aktif" aria-current="page" href="rilis.html">Catatan rilis</a></li></ul></nav></aside>
+<main id="isi" class="isi">
+<article class="artikel">
+<p class="rel">Di balik layar</p>
+<h1>Catatan rilis 0.7.0</h1>
+<p class="ringkas">Yang baru di JRG 0.7.0, lalu isi 0.6.5 dan 0.6.4.</p>
+<h2 id="0-7-0"><a class="jangkar" href="#0-7-0">0.7.0</a></h2>
+<p><code>f32</code> dan <code>f128</code> sungguhan, vektor SIMD, biner <code>--release</code> dan <code>-g</code>, 21 modul <code>std/</code> baru, dan <code>--emit-llvm</code> yang tidak lagi menumpuk memori.</p>
+<h3 id="memutus"><a class="jangkar" href="#memutus">Memutus</a></h3>
+<ul><li><strong><code>f32</code> sekarang pecahan 32 bit sungguhan</strong> di semua mesin; dulu cuma nama lain <code>float</code>. <code>let x: f32 = 0.1</code> dibulatkan ke 32 bit, <code>f32</code> lawan <code>float</code> menghasilkan <code>float</code>, dan bilangan bulat yang tidak tepat di 32 bit ditolak.</li><li><strong><code>let POLA = e else { .. }</code> mengikat semua nama di polanya.</strong> Dulu nama berhuruf kapital dan pola <code>|</code> dilewati tanpa pesan, jadi nilai lama yang terbaca.</li></ul>
+<h3 id="ditambah"><a class="jangkar" href="#ditambah">Ditambah</a></h3>
+<ul><li><strong><code>f128</code></strong>, pecahan 128 bit, di semua mesin kecuali <code>--jit</code>.</li><li><strong>Vektor SIMD</strong> (<code>f32x4</code>, <code>f64x2</code>, <code>i32x8</code>, ..): aritmetika per lajur, <code>load</code>/<code>store</code>, <code>shuffle</code>, dan reduksi. Luapan lajur bulat diperiksa seperti <code>int</code>.</li><li><strong><code>jrgc --release</code></strong>, juga <code>jrgm build --release</code>: biner native dengan optimasi penuh. <code>jrgm run</code>, <code>build</code> dan <code>test</code> menerima <code>--emit-llvm</code>.</li><li><strong><code>-g</code></strong>: info debug, jadi <code>gdb</code> dan <code>perf</code> menyebut nama fungsi, baris, dan isi variabel JRG.</li><li><strong>21 modul <code>std/</code> baru</strong>: <code>acak</code>, <code>bitset</code>, <code>cek_digit</code>, <code>desimal</code>, <code>durasi</code>, <code>ejaan</code>, <code>geo</code>, <code>hari_kerja</code>, <code>matriks</code>, <code>nik</code>, <code>pecahan</code>, <code>relatif</code>, <code>rentang</code>, <code>romawi</code>, <code>statistik</code>, <code>terbilang</code>, <code>trie</code>, <code>ukuran</code>, <code>urut_alami</code>, <code>validasi</code>, <code>yaml</code>.</li><li><strong><code>jrgm lint</code> memperingatkan <code>s[0] == &quot;-&quot;</code></strong>: isi teks per indeks adalah <code>rune</code>, jadi pembandingannya selalu <code>false</code>. Tulis <code>&#x27;-&#x27;</code>.</li><li><strong><code>jrgc --version</code> menyebut tanggal bangunnya</strong> di biner rilis.</li><li><strong>Ikon berkas.</strong> Pemasang ikut mendaftarkan logo JRG untuk berkas <code>.jrg</code> di pengelola berkas Linux, macOS, dan Windows, dan untuk <code>jrgm.toml</code> di Linux. Dicabut dengan <code>ikon/pasang.sh --copot</code> atau <code>ikon\pasang.ps1 -Copot</code> dari arsip rilis.</li><li><strong>Pemasang Windows</strong>: <code>irm https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.ps1 | iex</code> memeriksa checksum, memasang untuk satu pemakai tanpa hak administrator, dan menambah <code>PATH</code>.</li></ul>
+<h3 id="diperbaiki"><a class="jangkar" href="#diperbaiki">Diperbaiki</a></h3>
+<ul><li><strong>Memori program <code>--emit-llvm</code> tidak lagi menumpuk</strong> di loop panjang, closure yang menulis tangkapannya, goroutine, channel, dan <code>dok::serve</code>. Beberapa pemakaian memori yang sudah dilepas ikut ditutup.</li><li><strong>Jawaban salah tanpa pesan di <code>--emit-llvm</code></strong>: membaca kunci dict yang tidak ada tidak lagi menyisipkannya, <code>d[&quot;z&quot;] += 2</code> atas kunci yang belum ada ditolak, dan argumen dihitung tepat sekali.</li><li><strong><code>--emit-llvm</code> di macOS</strong> gagal untuk program yang memakai pustaka bawaan <code>jrgc</code>, karena paketnya menunjuk ke folder mesin pembangunnya.</li><li><strong>Tulisan lewat indeks hilang di <code>--vm</code>, <code>--jit</code>, dan <code>--emit-llvm</code></strong> kalau indeksnya sendiri mengganti wadahnya (<code>a[f()] = 42</code> dengan <code>f</code> mengisi ulang <code>a</code>).</li><li><strong>Nilai bawaan field dihitung di berkas struct-nya.</strong> Dulu <code>struct K { a: int = N }</code> membaca <code>N</code> milik tempat <code>K {}</code> ditulis, dan modul yang nilai bawaannya memakai nama privat tidak bisa dipakai dari luar.</li><li><strong><code>str(x)</code> memakai <code>to_string</code> milik tipenya</strong>, seperti <code>wok(x)</code>.</li><li><strong><code>--jit</code></strong>: baca dan tulis ke memori larik yang sudah dilepas.</li><li><strong><code>dok::serve</code></strong> tidak memutar CPU penuh atau memutus klien saat jatah berkas habis.</li><li>Semua halaman <code>--help</code> lengkap dalam bahasa Inggris.</li></ul>
+<h3 id="keamanan"><a class="jangkar" href="#keamanan">Keamanan</a></h3>
+<ul><li><code>jrgm update</code> memeriksa dependensi dengan aturan yang sama dengan <code>build</code>: paket git tidak bisa menarik folder di luar salinannya.</li><li>Arsip <code>tar</code> jahat tidak lagi mematikan program.</li></ul>
+<h3 id="platform"><a class="jangkar" href="#platform">Platform</a></h3>
+<ul><li>Biner Linux jalan di glibc 2.35 ke atas (Ubuntu 22.04, Debian 12), dan biner Windows tidak butuh paket Visual C++. Rilis dibatalkan kalau salah satunya berubah.</li></ul>
+<h3 id="batas-yang-diketahui"><a class="jangkar" href="#batas-yang-diketahui">Batas yang diketahui</a></h3>
+<ul><li>Di interpreter dan <code>--vm</code>, <code>u128</code> mulai dari 2^127 tampil sebagai bilangan negatif. <code>--emit-llvm</code> benar.</li><li><code>--emit-llvm</code> di Windows belum diuji.</li></ul>
+<h2 id="0-6-5"><a class="jangkar" href="#0-6-5">0.6.5</a></h2>
+<p>Rilis perawatan. Perilaku program tidak berubah: IR LLVM yang dihasilkan untuk 667 program uji sama persis byte demi byte dengan 0.6.4.</p>
+<ul><li><strong>Backend <code>--emit-llvm</code> menjadi mesin utama JRG.</strong> Pengembangan berikutnya dipusatkan di sana; interpreter, VM, JIT dan WebAssembly tetap didukung dan diuji, tapi untuk sementara tidak mendapat fitur baru.</li><li><strong>Langkah pertama menuju bilangan bulat berlebar pilihan.</strong> Lebar <code>int</code> milik program sekarang diputuskan di satu tempat di dalam kompilator LLVM, persiapan untuk <code>i32</code> dan <code>i128</code> di samping <code>int</code> 64 bit. Untuk sekarang <code>int</code> tetap 64 bit di backend itu.</li><li>Repo sumber: <code>cargo test</code> di salinan publik tidak lagi gagal karena pesan bawaan berbahasa Inggris.</li></ul>
+<h2 id="0-6-4"><a class="jangkar" href="#0-6-4">0.6.4</a></h2>
+<p>0.6.4 membawa <code>--bebas</code> (program JRG sebagai kernel tanpa sistem operasi), backend <code>--emit-llvm</code> yang jauh lebih dekat ke interpreter dan VM, <code>--jit</code> yang lebih cepat, dan sekitar seratus perbaikan keamanan dari audit. Beberapa perubahan bisa membuat program lama berperilaku lain; daftarnya di bawah.</p>
+<h3 id="baru"><a class="jangkar" href="#baru">Baru</a></h3>
+<ul><li><strong><code>--bebas</code>: program JRG jadi kernel x86_64 tanpa sistem operasi.</strong> <code>jrgc f.jrg --bebas</code> menyusun program jadi kernel yang boot di QEMU; <code>--img</code> membuat image UEFI untuk flashdisk, <code>--layar</code> memakai konsol framebuffer, <code>--berkas DIR</code> menanam sistem berkas RAM. <code>asli::</code> menyentuh port, memori, MSR, interupsi, tabel halaman dan layar; papan ketik PS/2 dan USB (xHCI) terbaca lewat <code>tok()</code>.</li><li><strong><code>Option</code> bisa diurutkan</strong>, seperti di Rust: <code>None &lt; Some(..)</code>, dua <code>Some</code> dibandingkan isinya. <code>&lt;</code>, <code>sort</code>, <code>sort_desc</code>, <code>min</code>/<code>max</code> atas daftar hasil yang mungkin kosong sekarang jalan.</li><li><strong><code>jrgm lint</code> memperingatkan SQL yang disusun dari data</strong> (<code>&quot;SELECT .. &quot; + nama</code>, templat) <strong>dan perintah lewat <code>sh -c</code></strong>, dengan lokasi dan jalan keluarnya (<code>?</code> dan argumen terpisah).</li><li><strong>LSP</strong>: <code>references</code>, <code>documentHighlight</code>, <code>prepareRename</code>, <code>rename</code>.</li><li><strong>Pesan menuntun untuk kebiasaan bahasa lain</strong> (<code>elif</code>, <code>def</code>, <code>function</code>, <code>for (;;)</code>, ternary <code>?:</code>): satu galat yang menyebut padanan JRG, bukan galat beruntun.</li><li>Mesin <a href="../index.html">Praktik</a> di situs ini memakai VM bytecode di WebAssembly, jadi rekursi dalam jalan di peramban.</li></ul>
+<h3 id="bisa-memutus-program-lama"><a class="jangkar" href="#bisa-memutus-program-lama">Bisa memutus program lama</a></h3>
+<ul><li><strong><code>json::stringify</code>, <code>json::pretty</code> dan <code>dok::json_encode</code> menolak struct yang punya field privat.</strong> Dulu field privat ikut tertulis ke JSON (mis. hash sandi), padahal <code>json::get</code>/<code>keys</code> menyembunyikannya. Sekarang tidak ada yang bocor dan tidak ada yang dibuang diam-diam: pesannya menyebut field-nya dan jalan keluarnya (beri <code>pub</code>, atau susun dict berisi field yang boleh keluar).</li><li><strong><code>int</code> lawan <code>float</code> dibandingkan tepat.</strong> <code>9007199254740993 == 9007199254740992.0</code> dulu <code>true</code>, karena bilangan bulat dibulatkan dulu ke <code>float</code>; jadi <code>==</code> tidak transitif dan <code>sort</code> atas angka campur bisa salah urut.</li><li><strong><code>a |&gt; f(x)</code> berarti <code>f(a, x)</code> di semua mesin, dan <code>a</code> dievaluasi lebih dulu.</strong> <code>--vm</code>/<code>--jit</code> dulu menjalankannya sebagai <code>(f(x))(a)</code>; argumen bernama dan sebar (<code>a |&gt; f(b: 1)</code>, <code>a |&gt; f(...xs)</code>) sekarang benar.</li><li><strong><code>spawn |x| { .. }</code> menolak nama yang belum ada</strong>, dan <code>spawn { .. }</code> selalu membawa SALINAN variabel.</li><li><strong>Lebar, panjang dan jumlah negatif disebut apa adanya</strong> (<code>str::center: lebar tidak boleh negatif</code>), bukan "index tidak boleh negatif".</li></ul>
+<h3 id="lebih-cepat-dan-lebih-konsisten"><a class="jangkar" href="#lebih-cepat-dan-lebih-konsisten">Lebih cepat dan lebih konsisten</a></h3>
+<ul><li><code>--emit-llvm</code> menjawab sama dengan interpreter dan VM di 651 dari 690 program uji (dulu 629); sisanya ditolak keras dengan alasan yang disebut, terutama <code>int</code> 64 bit di backend itu. Di antaranya <code>a.fill(v)</code> yang dulu menjawab salah tanpa pesan, <code>s.parse_int()</code>, sebar varian enum ke struct, dan <code>defer</code> dengan argumen bernama.</li><li><code>--jit</code>: tujuh dari sembilan kernel acuan dalam 1,3 kali waktu <code>--emit-llvm</code>; angkanya di <a href="benchmark.html">Benchmark</a>.</li></ul>
+<h3 id="keamanan-2"><a class="jangkar" href="#keamanan-2">Keamanan</a></h3>
+<p>Sekitar seratus temuan audit ditutup sejak 0.6.1, di antaranya:</p>
+<ul><li><code>--emit-llvm</code> dan <code>--bebas</code>: beberapa use-after-free (arena yang dipulihkan di loop, pola alternasi yang ditangkap closure, pelepasan handle FFI), nilai <code>let</code> yang ikut berubah lewat salinan dangkal, field privat yang terbaca lewat wadah campur, dan <code>var f: fn</code> belum diisi yang dipanggil.</li><li><code>--bebas</code>: <code>asli::</code> tidak bisa lagi melepas atau memetakan ulang bingkai yang masih dipakai atau halaman penjaga; sistem berkas RAM tidak menyimpan penunjuk basi; <code>--berkas</code> tidak mengikuti tautan simbolik keluar folder.</li><li><code>dok::serve</code>/WebSocket: satu koneksi tidak bisa lagi menghabiskan anggaran badan server; <code>HEAD</code>/<code>204</code> tanpa badan.</li><li><code>dok::render</code> tidak bisa diputari lewat <code>&lt;!-- &lt;script&gt;</code> di dalam <code>&lt;script&gt;</code> atau entitas angka (<code>&amp;#58</code>).</li><li><code>re::</code> tidak lagi beku pada pengulangan bersarang atas pola kosong; <code>jwt::verify</code> tidak lagi kuadratik.</li><li><code>wasm::batas_langkah</code> tidak bisa diputari; LEB128 kepanjangan ditolak.</li><li>Field privat tidak lagi bisa disalin lewat sebar ke struct atau varian lain.</li><li><code>let</code>/<code>const</code> tidak bisa lagi ditulis ulang di dalam <code>select ... default</code>, kapasitas <code>make_chan</code> atau nilai bawaan field.</li></ul>
+<p>Rincian lengkapnya di <a href="https://github.com/Olsyren/jrg/blob/main/CHANGELOG.md">CHANGELOG.md</a>.</p>
+<h2 id="memasang"><a class="jangkar" href="#memasang">Memasang</a></h2>
+<p>Lihat <a href="pasang.html">Pasang</a>. Biner tersedia untuk Linux (x86_64, aarch64), macOS (Intel, Apple Silicon), Windows (x86_64), dan Termux, masing-masing dengan checksum SHA-256. Arsipnya sudah membawa runtime untuk <code>--emit-llvm</code>, jadi yang perlu dipasang sendiri cuma <code>clang</code>.</p>
+<h2 id="yang-belum"><a class="jangkar" href="#yang-belum">Yang belum</a></h2>
+<p>Lihat <a href="batasan.html">Yang belum jadi</a>.</p>
+</article>
+<nav class="langkah" aria-label="Halaman berurutan"><a class="ke-kiri" href="batasan.html"><small>Sebelumnya</small><strong>Yang belum jadi</strong></a><span></span></nav>
+<footer class="kaki"><span class="kaki-merek"><svg class="logo-jrg" viewBox="12 6 406 116" width="98" height="28" role="img" aria-label="JRG++"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg><span>versi 0.7.0</span></span><span><a href="../web_dokumentasi/pasang.html">Pasang</a> · <a href="../web_dokumentasi/rilis.html">Catatan rilis</a> · <a href="../profil.html">Profil</a> · <a href="https://github.com/Olsyren/jrg">Kode sumber</a> · <a href="https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U" rel="noopener">Saluran WhatsApp</a></span></footer>
+</main>
+<nav class="di-halaman" aria-label="Di halaman ini"><p>Di halaman ini</p><ol><li><a href="#0-7-0">0.7.0</a></li><li><a href="#0-6-5">0.6.5</a></li><li><a href="#0-6-4">0.6.4</a></li><li><a href="#memasang">Memasang</a></li><li><a href="#yang-belum">Yang belum</a></li></ol></nav>
+</div>
+<div class="dialog-cari" hidden><div class="kotak-cari" role="dialog" aria-label="Cari">
+  <input type="search" placeholder="Cari di dokumentasi dan kelas…" aria-label="Kata yang dicari">
+  <ol class="hasil-cari"></ol>
+</div></div>
+<script defer src="../../aset/cari-id.js?v=063b633997"></script>
+<script defer src="../../aset/situs.js?v=f71f1341e6"></script>
+</body>
+</html>

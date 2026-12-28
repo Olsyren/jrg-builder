@@ -29,7 +29,12 @@ impl Interpreter {
         // `fn` bernama di dalam blok di-hoist duluan, persis seperti `fn` top-level.
         self.hoist_block_fns(block, env);
         let result = (|| -> EvalResult {
-            for stmt in &block.stmts { self.exec_stmt(stmt, env)?; }
+            for (i, stmt) in block.stmts.iter().enumerate() {
+                match (stmt, crate::interpreter::capture::pindah_sebelum_ditimpa(stmt, block.stmts.get(i + 1))) {
+                    (Stmt::Let(l), Some(a)) => { self.exec_let_pindah(l, &a, env)?; }
+                    _ => { self.exec_stmt(stmt, env)?; }
+                }
+            }
             if let Some(tail) = &block.tail { self.eval_expr(tail, env) }
             else { Ok(Value::Unit) }
         })();
@@ -100,6 +105,11 @@ impl Interpreter {
                     return runtime_err!("{}", crate::interpreter::pesan_konstruktor_argumen(
                         &type_name, &variant, arity, args.len()));
                 }
+                // N5: payload beranotasi `f32` menyempit.
+                let args = if crate::interpreter::konversi::ada_varian_f32() {
+                    crate::interpreter::konversi::sempit_payload(&type_name, &variant, args)
+                        .map_err(|m| Signal::RuntimeError(RuntimeError::new(m)))?
+                } else { args };
                 let payload = match args.len() {
                     0 => None,
                     1 => Some(Box::new(args.into_iter().next().unwrap())),
@@ -117,6 +127,19 @@ impl Interpreter {
 
     pub(crate) fn call_jrg(&mut self, func: impl Into<std::sync::Arc<JrgFunction>>, args: Vec<Value>) -> EvalResult {
         let func: std::sync::Arc<JrgFunction> = func.into();
+        // Dua salinan: fungsi tanpa anotasi `f32` (`bentuk_f32` kosong) memakai salinan yang sama sekali tidak memuat
+        // N3/N4 rencana pecahan — bingkainya terukur membesar 96 byte kalau kode itu ikut di salinan yang sama.
+        if func.bentuk_f32.is_some() { self.call_jrg_f32(func, args) } else { self.call_jrg_isi::<false>(func, args) }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_jrg_f32(&mut self, func: std::sync::Arc<JrgFunction>, args: Vec<Value>) -> EvalResult {
+        self.call_jrg_isi::<true>(func, args)
+    }
+
+    #[inline(always)]
+    fn call_jrg_isi<const F32: bool>(&mut self, func: std::sync::Arc<JrgFunction>, args: Vec<Value>) -> EvalResult {
         // `pemilik` hanya terisi kalau method ini dicapai lewat bentuk path
         // (`P::tambah`). Pemanggilan method biasa membiarkannya `None`, jadi
         // jalur terpanas tidak membayar apa pun di sini.
@@ -193,6 +216,8 @@ impl Interpreter {
         } else { None };
         let mut args_it = args.into_iter();
         let mut bind_err: Option<Signal> = None;
+        // Dibaca SEKALI per panggilan (N3/N4 rencana pecahan; `None` untuk fungsi tanpa anotasi `f32`).
+        let bentuk = if F32 { func.bentuk_f32.as_deref() } else { None };
         for (i, name) in func.params.iter().enumerate() {
             let val = if func.variadic && i + 1 == n {
                 pengumpul.take().unwrap_or_else(|| Value::Array(Vec::new().into()))
@@ -211,9 +236,17 @@ impl Interpreter {
                     }
                 }
             };
+            // N3 (rencana pecahan): parameter beranotasi `f32` menyempit sesudah argumennya dievaluasi; fungsi tanpa
+            // anotasi `f32` (`bentuk_f32` kosong) tidak menyentuh nilainya.
             ce.define(name, val);
         }
 
+        // N3: parameter beranotasi `f32` menyempit sesudah semuanya terikat — satu cabang per panggilan.
+        if let (Some(b), None) = (bentuk, &bind_err) {
+            if let Err(m) = crate::interpreter::konversi::sempit_param(b, &func.params, &mut ce) {
+                bind_err = Some(Signal::RuntimeError(RuntimeError::new(m)));
+            }
+        }
         // Frame `defer` dibuka SETELAH parameter terikat (sebuah default parameter
         // tidak bisa memuat `defer`) dan ditutup di jalur keluar yang sama untuk …
         self.defer_frames.push(Vec::new());
@@ -222,6 +255,9 @@ impl Interpreter {
             None    => self.exec_fn_body(&func.body, &mut ce),
         };
         let r = self.run_defers(r);
+        // N4: kembalian beranotasi `f32` — dipindah cuma kalau fungsinya punya anotasi itu.
+        let mut r = r;
+        if let Some(b) = bentuk { crate::interpreter::konversi::sempit_kembali(b, &mut r); }
         ce.pop_scope();
         // ── Profiler: catat keluar (selalu dipanggil, termasuk saat error) ─
         crate::profiler::exit();
@@ -251,6 +287,39 @@ impl Interpreter {
         ruang: Option<std::sync::Arc<String>>,
         args: Vec<Value>,
     ) -> EvalResult {
+        // Dua salinan seperti `call_jrg`: kode N3/N4 closure `f32` tidak ikut membesarkan salinan biasa.
+        if crate::interpreter::konversi::ada_closure_f32() {
+            self.call_closure_f32(params, body, captures, globals, ruang, args)
+        } else {
+            self.call_closure_isi::<false>(params, body, captures, globals, ruang, args)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn call_closure_f32(
+        &mut self,
+        params: std::sync::Arc<Vec<String>>,
+        body: std::sync::Arc<Expr>,
+        captures: Vec<(String, std::sync::Arc<std::sync::Mutex<Value>>)>,
+        globals: crate::interpreter::Globals,
+        ruang: Option<std::sync::Arc<String>>,
+        args: Vec<Value>,
+    ) -> EvalResult {
+        self.call_closure_isi::<true>(params, body, captures, globals, ruang, args)
+    }
+
+    #[inline(always)]
+    fn call_closure_isi<const F32: bool>(
+        &mut self,
+        params: std::sync::Arc<Vec<String>>,
+        body: std::sync::Arc<Expr>,
+        captures: Vec<(String, std::sync::Arc<std::sync::Mutex<Value>>)>,
+        globals: crate::interpreter::Globals,
+        ruang: Option<std::sync::Arc<String>>,
+        args: Vec<Value>,
+    ) -> EvalResult {
+        let bentuk = if F32 { crate::interpreter::konversi::bentuk_closure_f32(&body) } else { None };
         if params.len() != args.len() {
             // Diperiksa SEBELUM `enter`, jadi jalur gagal ini tidak pernah
             // meninggalkan frame yang tidak pernah ditutup.
@@ -281,11 +350,22 @@ impl Interpreter {
         // membayangi tangkapannya.
         cap.push_scope();
         for (name, val) in params.iter().zip(args) { cap.define(name, val); }
+        // N3 closure beranotasi `f32`.
+        let sempit = match &bentuk {
+            Some(b) => crate::interpreter::konversi::sempit_param(b, &params, &mut cap)
+                .map_err(|m| Signal::RuntimeError(RuntimeError::new(m))),
+            None => Ok(()),
+        };
         // `defer` di dalam badan closure ikut aturan yang sama dengan
         // fungsi biasa: dijalankan waktu closure-nya selesai.
         self.defer_frames.push(Vec::new());
-        let r = self.eval_expr(&body, &mut cap);
-        let r = self.run_defers(r);
+        let r = match sempit { Ok(()) => self.eval_expr(&body, &mut cap), Err(e) => Err(e) };
+        let mut r = self.run_defers(r);
+        // N4: `return` di badan closure dibuka dulu supaya nilainya ikut disempitkan.
+        if let Some(b) = &bentuk {
+            if let Err(Signal::Return(v)) = r { r = Ok(v); }
+            crate::interpreter::konversi::sempit_kembali(b, &mut r);
+        }
         cap.pop_scope();
         cap.pop_scope();
         // Dipasangkan dengan `enter` di atas, di jalur keluar yang SAMA untuk sukses

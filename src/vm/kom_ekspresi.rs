@@ -53,11 +53,26 @@ impl Compiler {
             self.chunk.emit_arg(OpCode::Const, proto);
             return Ok(());
         }
+        // N5: payload beranotasi `f32` menyempit di sini (literal dari teksnya).
+        let kunci = format!("{}::{}", enum_name, variant);
+        let ty = |i: usize| if crate::interpreter::konversi::ada_varian_f32() {
+            crate::interpreter::konversi::tipe_payload_f32(&kunci, i)
+        } else { None };
+        // Galatnya di pemanggilan konstruktor (span yang sedang berlaku), sama dengan interpreter dan LLVM.
+        let sp = self.chunk.spans.get(self.chunk.span_kini as usize).copied();
+        let f32_sungguhan = crate::interpreter::konversi::f32_sungguhan();
         if payload_exprs.len() == 1 {
-            self.compile_expr(&payload_exprs[0])?;
+            match ty(0) {
+                Some(t) if f32_sungguhan => self.kompil_bentuk(&payload_exprs[0], &t, 0, sp)?,
+                _ => self.compile_expr(&payload_exprs[0])?,
+            }
         } else {
             for (i, e) in payload_exprs.iter().enumerate() {
-                self.dgn_temp(i, |c| c.compile_expr(e))?;
+                let t = ty(i);
+                self.dgn_temp(i, |c| match &t {
+                    Some(t) if f32_sungguhan => c.kompil_bentuk(e, t, 0, sp),
+                    _ => c.compile_expr(e),
+                })?;
             }
             self.chunk.emit_arg(OpCode::BuildTuple, payload_exprs.len() as u32);
         }
@@ -87,7 +102,7 @@ impl Compiler {
         spread: Option<&Expr>,
         varian: Option<(&str, &[String])>,
     ) -> CR<()> {
-        let declared_fields = resolved_struct_fields(type_name);
+        let (declared_fields, asal): (Vec<_>, Vec<_>) = super::compiler::field_dan_asal(type_name).into_iter().unzip();
 
         if let Some(base) = spread {
             // Basisnya diperiksa begitu selesai dievaluasi, seperti di interpreter.
@@ -102,17 +117,19 @@ impl Compiler {
             self.chunk.emit_arg(OpCode::Const, ci);
             let di = self.chunk.add_constant(daftar);
             self.chunk.emit_arg(OpCode::Const, di);
-            self.chunk.emit_arg(OpCode::Call, 3);
+            // Tipe pemilik method yang menulis literalnya: siapa yang boleh membaca field privat basis.
+            let diri = self.chunk.tipe_self.as_deref().map_or(VmValue::Nil, VmValue::str);
+            let ti = self.chunk.add_constant(diri);
+            self.chunk.emit_arg(OpCode::Const, ti);
+            // Field yang ditulis literalnya tidak dibaca dari basis (AGI-20261201-20).
+            let tulis = VmValue::array(fields.iter().map(|f| VmValue::str(&f.name)).collect());
+            let li = self.chunk.add_constant(tulis);
+            self.chunk.emit_arg(OpCode::Const, li);
+            self.chunk.emit_arg(OpCode::Call, 5);
         }
-        // Prototipe membawa label struct-nya; yang di atasnya cuma pasangan field.
+        // Prototipe (argumen `BuildStruct`) membawa label dan nama field berurutan; stack cuma nilainya.
         // `dict { a: 1 }` membangun dict sungguhan, bukan struct berlabel "dict".
-        let proto = self.chunk.add_constant(if type_name == "dict" && varian.is_none() {
-            VmValue::map(Default::default())
-        } else {
-            VmValue::struktur(type_name, Default::default())
-        });
-        self.chunk.emit_arg(OpCode::Const, proto);
-
+        let mut kunci: Vec<crate::vm::value::Kunci> = Vec::new();
         for (i, field) in fields.iter().enumerate() {
             // Field liar gagal saat JALAN, di gilirannya, seperti di interpreter.
             if !declared_fields.is_empty() && !declared_fields.iter().any(|d| d.name == field.name) {
@@ -124,38 +141,48 @@ impl Compiler {
                 self.chunk.emit_arg(OpCode::Const, pesan);
                 self.chunk.emit(OpCode::Panic);
             }
-            let field_key = self.chunk.add_constant(VmValue::str(&field.name));
-            self.chunk.emit_arg(OpCode::Const, field_key);
+            kunci.push(field.name.as_str().into());
             // Nilai field juga penyerahan nilai: `P { isi: a }` tidak boleh membuat
             // struct yang field-nya beralias ke `a`.
-            let tumpuk = spread.is_some() as usize + 1 + i * 2 + 1;
-            self.dgn_temp(tumpuk, |c| c.compile_value_expr(&field.value))?;
+            let tumpuk = spread.is_some() as usize + i;
+            // N5: field beranotasi `f32` menyempit di sini (literal dari teksnya), tanpa biaya saat jalan.
+            let ty = match varian {
+                Some((sebutan, _)) if crate::interpreter::konversi::ada_varian_f32() =>
+                    crate::interpreter::konversi::tipe_field_varian_f32(sebutan, &field.name),
+                Some(_) => None,
+                None => declared_fields.iter().find(|d| d.name == field.name).map(|d| d.ty.clone()),
+            };
+            self.dgn_temp(tumpuk, |c| c.compile_value_dgn_bentuk(&field.value, ty.as_ref()))?;
         }
         // Default sesudah field yang ditulis, sama dengan dua mesin lain.
         let mut default_count = 0usize;
         if spread.is_none() {
-            for declared in &declared_fields {
+            for (declared, asal) in declared_fields.iter().zip(&asal) {
                 if fields.iter().any(|field| field.name == declared.name) {
                     continue;
                 }
                 if let Some(default) = &declared.default {
-                    let field_key = self.chunk.add_constant(VmValue::str(&declared.name));
-                    self.chunk.emit_arg(OpCode::Const, field_key);
-                    let tumpuk = 1 + (fields.len() + default_count) * 2 + 1;
-                    self.dgn_temp(tumpuk, |c| c.compile_expr(default))?;
+                    kunci.push(declared.name.as_str().into());
+                    let tumpuk = fields.len() + default_count;
+                    let ty = declared.ty.clone();
+                    let ty = crate::interpreter::konversi::memuat_f32(&ty).then_some(&ty);
+                    self.dgn_temp(tumpuk, |c| c.compile_bawaan_field(default, ty, asal))?;
                     default_count += 1;
                 }
             }
         }
 
-        self.chunk.emit_arg(
-            OpCode::BuildStruct,
-            (default_count + fields.len()) as u32,
-        );
+        let label = if type_name == "dict" && varian.is_none() {
+            crate::vm::value::Label::Dict
+        } else {
+            crate::vm::value::Label::Struct(VmValue::intern_nama_struct(type_name))
+        };
+        let proto = self.chunk.add_constant(VmValue::Map(std::sync::Arc::new(crate::vm::value::Peta::prototipe(label, kunci))));
+        self.chunk.emit_arg(OpCode::BuildStruct, proto);
         if spread.is_some() {
             self.chunk.emit(OpCode::MergeMap);
             // Default untuk field yang tidak dibawa basis maupun literalnya.
-            for declared in &declared_fields {
+            for (declared, asal) in declared_fields.iter().zip(&asal) {
                 if fields.iter().any(|field| field.name == declared.name) {
                     continue;
                 }
@@ -165,7 +192,7 @@ impl Compiler {
                 self.chunk.emit_arg(OpCode::HasField, ni);
                 let sudah_ada = self.chunk.emit_jump(OpCode::JumpTrue);
                 self.chunk.emit(OpCode::Dup);
-                self.dgn_temp(2, |c| c.compile_expr(default))?;
+                self.dgn_temp(2, |c| c.compile_bawaan_field(default, None, asal))?;
                 self.chunk.emit_arg(OpCode::SetField, ni);
                 self.chunk.patch_jump(sudah_ada);
             }
@@ -215,6 +242,14 @@ impl Compiler {
         }
     }
 
+    /// Bacaan `name` yang dideklarasikan `var name: T` tanpa nilai awal (tanpa nilai nol): diperiksa saat jalan.
+    pub(crate) fn periksa_isi(&mut self, name: &str) {
+        if super::compiler::belum_isi(name) {
+            let ni = self.chunk.add_name(name);
+            self.chunk.emit_arg(OpCode::PeriksaIsi, ni);
+        }
+    }
+
     /// Kompilasi sebuah ekspresi, sambil MENANDAI lokasinya.
     pub(crate) fn compile_expr(&mut self, expr: &Expr) -> CR<()> {
         let lama = self.chunk.masuk_span(expr.span());
@@ -239,14 +274,17 @@ impl Compiler {
                     if self.konsumsi_penerima.as_deref() == Some(name.as_str()) {
                         self.konsumsi_penerima = None;
                         self.chunk.emit_arg(OpCode::AmbilLokal, slot as u32);
+                        self.periksa_isi(name);
                         return Ok(());
                     }
                     self.chunk.emit_arg(OpCode::LoadLocal, slot as u32);
+                    self.periksa_isi(name);
                 } else if let Some(ui) = self.resolve_upval(name) {
                     // Binding dari scope pembuat closure. Dicek SETELAH
                     // lokal supaya `let` di dalam badan closure tetap
                     // membayangi tangkapan dengan nama sama.
                     self.chunk.emit_arg(OpCode::LoadUpval, ui as u32);
+                    self.periksa_isi(name);
                 } else if let Some(g) = self.resolve_saudara(name) {
                     // Fungsi bersarang: nama globalnya sudah di-mangle.
                     let ni = self.chunk.add_name(&g);
@@ -258,6 +296,7 @@ impl Compiler {
                     if jenis != Milik::Fungsi { self.catat_tingkat_atas(name); }
                     let ni = self.chunk.add_name(&global);
                     self.chunk.emit_arg(OpCode::LoadGlobal, ni);
+                    self.periksa_isi(name);
                 } else if let Some((enum_name, arity)) = enum_ctor_lookup(name) {
                     if arity == 0 {
                         // None, atau (kalau ada) variant unit lain yang
@@ -324,6 +363,21 @@ impl Compiler {
                         }
                         BinaryOp::And | BinaryOp::Or => unreachable!("short-circuit handled above"),
                     };
+                    // Aturan L pecahan (cuma di bawah `JRG_F32=1`, bytecode lain tidak berubah): pasangannya baru
+                    // diketahui saat jalan, jadi versi `f32` literalnya ikut sebagai konstanta.
+                    if crate::interpreter::konversi::f32_sungguhan() {
+                        use crate::interpreter::konversi::literal_f32;
+                        if let Some((f, kiri)) = literal_f32(rhs).map(|f| (f, 0u32)).or_else(|| literal_f32(lhs).map(|f| (f, 1u32 << 31))) {
+                            let k = self.chunk.add_constant(VmValue::F32(f));
+                            if crate::interpreter::konversi::f128_diterima() {
+                                let lit = if kiri == 0 { rhs } else { lhs };
+                                let f128 = crate::f128::literal(lit).expect("literal pecahan");
+                                let k2 = self.chunk.add_constant(VmValue::F128(f128));
+                                debug_assert_eq!(k2, k + 1, "konstanta pecahan tidak dideduplikasi");
+                            }
+                            self.chunk.emit_arg(OpCode::LiteralF32, k | kiri);
+                        }
+                    }
                     self.chunk.emit(oc);
                 }
             }
@@ -333,7 +387,7 @@ impl Compiler {
                 // Nilai paling negatif tidak punya lawan positif, jadi
                 // `-170141183460469231731687303715884105728` mustahil ditulis sebagai negasi …
                 if matches!(op, UnaryOp::Neg) {
-                    if let Expr::Literal(LitKind::Int(n), _) = expr.as_ref() {
+                    if let Expr::Literal(LitKind::Int(n, _), _) = expr.as_ref() {
                         if *n == i128::MAX as u128 + 1 {
                             let ci = self.chunk.add_constant(VmValue::Int(i128::MIN));
                             self.chunk.emit_arg(OpCode::Const, ci);
@@ -388,6 +442,10 @@ impl Compiler {
                         } else {
                             ar::pesan_kurang(&full, arity_hof, Some(arity_hof), args.len(), ar::tanda_tangan(&full))
                         };
+                        // Argumennya dievaluasi dulu, seperti pintu native: efek sampingnya terjadi (AGI-20261203-14).
+                        for (i, a) in args.iter().enumerate() {
+                            self.dgn_temp(i, |c| c.compile_expr(a))?;
+                        }
                         let ci = self.chunk.add_constant(VmValue::str(&pesan));
                         self.chunk.emit_arg(OpCode::Const, ci);
                         self.chunk.emit(OpCode::Panic);
@@ -404,6 +462,7 @@ impl Compiler {
                         for (i, a) in args.iter().enumerate() {
                             self.dgn_temp(1 + i, |c| c.compile_value_expr(a))?;
                         }
+                        self.argumen_f32(args);
                         let pos = self.chunk.emit_arg(OpCode::Call, argc);
                         self.catat_bila_salah_jumlah(func, args.len(), pos);
                     }
@@ -415,6 +474,7 @@ impl Compiler {
                     for (i, a) in args.iter().enumerate() {
                         self.dgn_temp(1 + i, |c| c.compile_value_expr(a))?;
                     }
+                    self.argumen_f32(args);
                     let pos = self.chunk.emit_arg(OpCode::Call, argc);
                     self.catat_bila_salah_jumlah(func, args.len(), pos);
                 }
@@ -455,6 +515,7 @@ impl Compiler {
                         argc += 1;
                     }
                     self.chunk.emit_arg(OpCode::PeriksaArgMetode, ni | ((args.len() as u32) << 24));
+                    if crate::interpreter::konversi::metode_pecahan(method) { self.argumen_f32_geser(args, 1); }
                     self.chunk.emit_arg(OpCode::Call, argc);
                 }
             }
@@ -468,7 +529,7 @@ impl Compiler {
 
             // Index { obj, idx, span }
             Expr::Index { obj, idx, .. } => {
-                if let Some(slot) = self.lokal_berindeks_polos(obj, idx) {
+                if let Some(slot) = self.lokal_berindeks_polos(obj, idx).filter(|_| !matches!(&**obj, Expr::Ident(n, _) if super::compiler::belum_isi(n))) {
                     self.compile_expr(idx)?;
                     self.chunk.emit_arg(OpCode::IndeksLokal, slot as u32);
                     return Ok(());
@@ -520,15 +581,17 @@ impl Compiler {
             }
 
             // Closure { params, body, span, ..
-            Expr::Closure { params, body, is_move, .. } => {
+            Expr::Closure { params, body, is_move, ret, .. } => {
                 let pnames: Vec<String> = params.iter().map(param_name).collect();
                 let ups = self.rencana_tangkapan(&pnames, body);
                 for u in &ups {
                     if let UpvalSrc::ParentLocal(slot) = u.src { self.slot_tertangkap.insert(slot as usize); }
                 }
 
-                let arity = params.len() as u8;
+                let arity = crate::vm::compiler::arity_u8(params.len())?;
                 let mut c = Compiler::new("<closure>", arity);
+                // `fn` bersarang di fungsi penciptanya terlihat juga dari closure, seperti interpreter (AGI-20261120-03).
+                c.saudara = self.saudara.clone();
                 // Closure di dalam sebuah method masih "di dalam tipe itu": ia bisa
                 // menangkap `self` dan interpreter memang mengizinkannya menyentuh field …
                 c.chunk.tipe_self = self.chunk.tipe_self.clone();
@@ -541,7 +604,12 @@ impl Compiler {
                 // (parameter + `let` di dalam, jadi bayangan tetap menang),
                 // baru daftar tangkapan ini, baru global.
                 c.upvals = ups.clone();
-                c.compile_expr(body)?;
+                // N3/N4 closure beranotasi `f32` (`JRG_F32=1`), sama dengan fungsi bernama (`isi_badan_fn`).
+                if crate::interpreter::konversi::f32_sungguhan() {
+                    c.prolog_f32(params);
+                    c.ret_f32 = ret.clone().filter(crate::interpreter::konversi::memuat_f32);
+                }
+                if c.ret_f32.is_some() { c.compile_kembali_bentuk(body)?; } else { c.compile_expr(body)?; }
                 c.chunk.emit(OpCode::Return);
 
                 let srcs: Vec<UpvalSrc> = ups.iter().map(|u| u.src).collect();
@@ -549,7 +617,7 @@ impl Compiler {
                 let mut fn_val = VmFunction::closure("<closure>", arity, c.chunk, srcs, *is_move);
                 // Nama parameternya ikut disimpan.
                 fn_val.params = pnames.clone();
-                fn_val.arity_min = params.iter().filter(|p| p.default.is_none()).count() as u8;
+                fn_val.arity_min = crate::vm::compiler::arity_u8(params.iter().filter(|p| p.default.is_none()).count())?;
                 fn_val.variadic = params.last().map_or(false, |p| p.is_variadic);
                 let ci = self.chunk.add_constant(VmValue::Function(std::sync::Arc::new(fn_val)));
                 if kosong {
@@ -683,6 +751,21 @@ impl Compiler {
             }
 
             Expr::Cast { expr, ty, .. } => {
+                // `0.1 as f128`: literal dari teksnya (aturan L), sama dengan interpreter dan LLVM.
+                if crate::interpreter::konversi::f128_diterima() && crate::interpreter::konversi::anotasi_f128(ty) {
+                    if let Some(f) = crate::f128::nilai_konstan(expr) {
+                        let ci = self.chunk.add_constant(VmValue::F128(f));
+                        self.chunk.emit_arg(OpCode::Const, ci);
+                        return Ok(());
+                    }
+                }
+                if crate::interpreter::konversi::f32_sungguhan() && crate::interpreter::konversi::anotasi_f32(ty) {
+                    if let Some(f) = crate::interpreter::konversi::konstan_f32(expr) {
+                        let ci = self.chunk.add_constant(VmValue::F32(f));
+                        self.chunk.emit_arg(OpCode::Const, ci);
+                        return Ok(());
+                    }
+                }
                 // Parser sudah menolak sasaran yang tidak bermakna, dengan kalimat
                 // yang sama untuk tiga mesin; ini cuma jaring pengaman.
                 let sasaran = sasaran_cast(ty).ok_or_else(|| CompileError::new(
@@ -723,9 +806,11 @@ impl Compiler {
             }
 
             // Semua ekspresi lain → emit Nil (placeholder)
-            Expr::Propagate { expr, .. } => {
+            // Arg = keluarga kembalian yang ditulis fungsi pemiliknya (`vm::sebar_lintas_keluarga`).
+            Expr::Propagate { expr, keluarga, .. } => {
                 self.compile_expr(expr)?;
-                self.chunk.emit(OpCode::Propagate);
+                let k = match keluarga { crate::parser::Keluarga::Bebas => 0, crate::parser::Keluarga::Option => 1, crate::parser::Keluarga::Result => 2 };
+                self.chunk.emit_arg(OpCode::Propagate, k);
             }
             Expr::Await { expr, .. } => {
                 self.compile_expr(expr)?;
@@ -756,23 +841,23 @@ impl Compiler {
         match lit {
             LitKind::Nil        => { self.chunk.emit(OpCode::Nil); }
             LitKind::Bool(b)    => { self.chunk.emit(if *b { OpCode::True } else { OpCode::False }); }
-            LitKind::Int(n) if *n <= 32767 => {
+            LitKind::Int(n, _) if *n <= 32767 => {
                 self.chunk.emit_arg(OpCode::IntImm, *n as u32);
             }
             // Integer VM sekarang 128 bit — sama lebarnya dengan
             // interpreter — jadi literal yang sah di satu backend sah juga
             // di backend lain. Yang tersisa cuma batas nyata tipe itu.
-            LitKind::Int(n) if *n <= i128::MAX as u128 => {
+            LitKind::Int(n, _) if *n <= i128::MAX as u128 => {
                 let ci = self.chunk.add_constant(VmValue::Int(*n as i128));
                 self.chunk.emit_arg(OpCode::Const, ci);
             }
-            LitKind::Int(n) => {
+            LitKind::Int(n, _) => {
                 return Err(CompileError::new(format!(
                     "literal integer {} di luar jangkauan integer JRG (128 bit)",
                     n
                 )));
             }
-            LitKind::Float(f) | LitKind::Imag(f) => {
+            LitKind::Float(f, _) | LitKind::Imag(f) => {
                 let ci = self.chunk.add_constant(VmValue::Float(*f));
                 self.chunk.emit_arg(OpCode::Const, ci);
             }
@@ -1100,6 +1185,14 @@ impl Compiler {
         let name = &name.to_string();
         let mut kini = nilai;
         let mut dalam = 0;
+        // `xs = v.store(xs, i)` (P3-muat): larik argumen pertama method `store` dipindahkan, penerimanya tidak boleh
+        // menyebut `xs` — penerima dihitung dulu, lalu `xs` diambil (bukan disalin) sebagai argumen.
+        if let Expr::Method { obj, method, args, .. } = kini {
+            if method == "store" && matches!(args.first(), Some(Expr::Ident(n, _)) if n == name) {
+                let menyebut = |e: &Expr| crate::interpreter::capture::names_mentioned(e).contains(name.as_str());
+                return !menyebut(obj) && !args[1..].iter().any(menyebut);
+            }
+        }
         // `x = f(x, ..)`: argumen pertama dipindahkan (`d = dict::set(d, k, v)`).
         if let Expr::Call { func, args, .. } = kini {
             let menyebut = |e: &Expr| crate::interpreter::capture::names_mentioned(e).contains(name.as_str());
@@ -1241,21 +1334,41 @@ impl Compiler {
     fn lokal_berindeks_polos(&self, obj: &Expr, idx: &Expr) -> Option<usize> {
         let Expr::Ident(nama, _) = obj else { return None };
         if self.konsumsi_penerima.as_deref() == Some(nama.as_str()) { return None; }
-        if !matches!(idx, Expr::Ident(..) | Expr::Literal(crate::parser::LitKind::Int(_) | crate::parser::LitKind::Str(_), _)) {
+        if !matches!(idx, Expr::Ident(..) | Expr::Literal(crate::parser::LitKind::Int(_, _) | crate::parser::LitKind::Str(_), _)) {
             return None;
         }
         self.resolve_local(nama)
     }
 
     pub(crate) fn compile_assignment(&mut self, assignment: &crate::parser::AssignStmt) -> CR<()> {
+        // `sempit_tugas` milik penugasan yang sedang dikompilasi saja: penugasan bersarang (di index sasaran) tidak
+        // mewarisinya.
+        let luar = self.sempit_tugas.take();
+        let hasil = self.compile_assignment_isi(assignment);
+        self.sempit_tugas = luar;
+        hasil
+    }
+
+    fn compile_assignment_isi(&mut self, assignment: &crate::parser::AssignStmt) -> CR<()> {
+        // N2 rencana pecahan: sasaran beranotasi `f32` (ditandai pengurai di bawah `JRG_F32=1`).
+        if let Some(t) = assignment.bentuk_f32.get() { return self.compile_tugas_f32(assignment, t); }
+        // Jalur ke dalam `var x: T` yang belum diisi: lewat jalur umum, yang memeriksanya sesudah sisi kanan.
+        let akar_belum = assignment.targets.iter().any(|t| {
+            let mut akar = t;
+            while let Expr::Field { obj, .. } | Expr::Index { obj, .. } = akar { akar = obj; }
+            !std::ptr::eq(akar, t) && matches!(akar, Expr::Ident(n, _) if super::compiler::belum_isi(n))
+        });
+        if !akar_belum {
         if self.coba_tumbuh_di_tempat(assignment)? { return Ok(()); }
         if self.coba_ubah_di_tempat(assignment)?   { return Ok(()); }
         if self.coba_tumbuh_jalur(assignment)?     { return Ok(()); }
         if self.coba_konsumsi_jalur(assignment)?   { return Ok(()); }
         if self.coba_konsumsi_penerima(assignment)? { return Ok(()); }
+        }
         if assignment.targets.len() > 1 && assignment.values.len() == 1 && matches!(assignment.op, AssignOp::Eq) {
             return self.compile_bongkar(assignment);
         }
+        if !akar_belum {
         // `x = e` atas lokal: nilainya langsung pindah ke slotnya, tanpa lokal sementara.
         if let ([sasaran @ Expr::Ident(nama, _)], [nilai], AssignOp::Eq) =
             (assignment.targets.as_slice(), assignment.values.as_slice(), &assignment.op)
@@ -1281,6 +1394,7 @@ impl Compiler {
                 self.chunk.pulih_span(lama);
                 return hasil;
             }
+        }
         }
 
         self.begin_scope();
@@ -1361,6 +1475,54 @@ impl Compiler {
         }
     }
 
+    /// Sasaran yang indeksnya bisa menjalankan kode (`a[f()] = 1`): semua indeks dihitung dulu ke lokal, kiri ke kanan,
+    /// baru wadahnya dipinjam. Kalau `f` mengganti `a`, tulisannya dulu masuk ke wadah lama (#1585).
+    fn angkat_indeks(&mut self, target: &Expr) -> CR<Option<Expr>> {
+        let (mut akar, mut polos) = (target, true);
+        while let Expr::Field { obj, .. } | Expr::Index { obj, .. } = akar {
+            if let Expr::Index { idx, .. } = akar { polos &= Self::indeks_polos(idx); }
+            akar = obj;
+        }
+        let Expr::Ident(n, _) = akar else { return Ok(None) };
+        // Akar yang tidak ada ditolak sebelum indeksnya dihitung, seperti interpreter.
+        let ada = self.resolve_local(n).is_some() || self.resolve_upval(n).is_some()
+            || matches!(super::compiler::milik_unit(n), Some((_, Milik::Var)));
+        if polos || !ada { return Ok(None); }
+        self.angkat(target).map(Some)
+    }
+
+    fn angkat(&mut self, e: &Expr) -> CR<Expr> {
+        let mut baru = e.clone();
+        if let Expr::Field { obj, .. } | Expr::Index { obj, .. } = &mut baru { **obj = self.angkat(obj)?; }
+        if let Expr::Index { idx, .. } = &mut baru {
+            if !matches!(**idx, Expr::Literal(..)) {
+                self.compile_expr(idx)?;
+                let nama = format!("__indeks_{}__", self.slot_berikutnya());
+                self.define_local(&nama);
+                **idx = Expr::Ident(nama, idx.span());
+            }
+        }
+        Ok(baru)
+    }
+
+    /// Menghitung indeks ini tidak menjalankan kode program. Operator bisa milik program, jadi cuma polos kalau
+    /// tidak ada tipe yang punya method sebernama operator.
+    fn indeks_polos(e: &Expr) -> bool {
+        const OPERATOR: [&str; 14] = ["add", "sub", "mul", "div", "rem", "pow", "bit_and", "bit_or", "bit_xor", "shl", "shr",
+            "neg", "not", "bit_not"];
+        let bawaan = || METODE_PEMAKAI.with(|m| { let m = m.borrow(); !OPERATOR.iter().any(|o| m.contains(*o)) });
+        match e {
+            Expr::Literal(..) | Expr::Ident(..) => true,
+            Expr::Field { obj, .. } => Self::indeks_polos(obj),
+            Expr::Index { obj, idx, .. } => Self::indeks_polos(obj) && Self::indeks_polos(idx),
+            Expr::Unary { expr, .. } => bawaan() && Self::indeks_polos(expr),
+            Expr::Binary { op, lhs, rhs, .. } => matches!(op, crate::parser::BinaryOp::Add | crate::parser::BinaryOp::Sub
+                | crate::parser::BinaryOp::Mul | crate::parser::BinaryOp::Div | crate::parser::BinaryOp::Rem)
+                && bawaan() && Self::indeks_polos(lhs) && Self::indeks_polos(rhs),
+            _ => false,
+        }
+    }
+
     pub(crate) fn compile_assign_target(&mut self, target: &Expr, op: &AssignOp, rhs_slot: usize) -> CR<()> {
         // Span dipasang untuk SELURUH penulisan, bukan cuma penelusurannya.
         let lama = self.chunk.masuk_span(target.span());
@@ -1370,6 +1532,20 @@ impl Compiler {
     }
 
     pub(crate) fn compile_assign_target_dalam(&mut self, target: &Expr, op: &AssignOp, rhs_slot: usize) -> CR<()> {
+        // Menulis KE DALAM `var x: T` yang belum diisi (`x.f = 1`, `x[k] = 1`) membacanya dulu: kalimat
+        // `PeriksaIsi`, seperti interpreter — dulu ``enum:belum-diisi` tidak punya field``.
+        if matches!(target, Expr::Field { .. } | Expr::Index { .. }) {
+            let mut akar = target;
+            while let Expr::Field { obj, .. } | Expr::Index { obj, .. } = akar { akar = obj; }
+            if let Expr::Ident(n, _) = akar {
+                if super::compiler::belum_isi(n) {
+                    self.compile_expr(akar)?;
+                    self.chunk.emit(OpCode::Pop);
+                }
+            }
+        }
+        let terangkat = self.angkat_indeks(target)?;
+        let target = terangkat.as_ref().unwrap_or(target);
         match target {
             Expr::Ident(name, _) => {
                 if name == "_" {
@@ -1391,7 +1567,7 @@ impl Compiler {
                 }
                 if matches!(op, AssignOp::Eq) {
                     self.chunk.emit_arg(OpCode::LoadLocal, rhs_slot as u32);
-                } else if let (AssignOp::PlusEq, Some((coba, simpan, idx))) = (op, self.sasaran_sel(name)) {
+                } else if let (AssignOp::PlusEq, Some((coba, simpan, idx)), None) = (op, self.sasaran_sel(name), self.sempit_tugas) {
                     // `A += x` atas tangkapan atau `var` modul: sambung di tempat kalau bisa.
                     self.compile_expr(target)?;
                     self.chunk.emit_arg(OpCode::LoadLocal, rhs_slot as u32);
@@ -1511,6 +1687,38 @@ impl Compiler {
             AssignOp::ShrEq => OpCode::Shr,
         };
         self.chunk.emit(opcode);
+        // N2: hasil operator gabungan atas tempat `f32` disempitkan sebelum ditulis; galatnya di pernyataannya (LLVM).
+        if let Some((b, sp)) = self.sempit_tugas {
+            let lama = self.chunk.masuk_span(sp);
+            self.chunk.emit_arg(OpCode::Sempit, b);
+            self.chunk.pulih_span(lama);
+        }
+        Ok(())
+    }
+
+    /// N2 (VM): `x = e` / `x op= e` atas tempat beranotasi `t` — sama dengan `exec_assign_f32` interpreter.
+    fn compile_tugas_f32(&mut self, a: &crate::parser::AssignStmt, t: &crate::parser::TypeExpr) -> CR<()> {
+        use crate::interpreter::konversi as k;
+        let (tgt, e) = (&a.targets[0], &a.values[0]);
+        self.begin_scope();
+        if matches!(a.op, AssignOp::Eq) {
+            self.kompil_bentuk(e, t, 0, Some(a.span))?;
+        } else if let (true, Some(f)) = (k::anotasi_f32(t), k::literal_f32(e)) {
+            let ci = self.chunk.add_constant(VmValue::F32(f));
+            self.chunk.emit_arg(OpCode::Const, ci);
+        } else if let (true, Some(f)) = (k::anotasi_f128(t), crate::f128::literal(e)) {
+            let ci = self.chunk.add_constant(VmValue::F128(f));
+            self.chunk.emit_arg(OpCode::Const, ci);
+        } else {
+            self.compile_value_expr(e)?;
+        }
+        let slot = self.slot_berikutnya();
+        self.define_local("__assign_rhs_0__");
+        if !matches!(a.op, AssignOp::Eq) { self.sempit_tugas = Some((self.chunk.add_bentuk_f32(t), a.span)); }
+        let hasil = self.compile_assign_target(tgt, &a.op, slot);
+        self.sempit_tugas = None;
+        hasil?;
+        self.end_scope();
         Ok(())
     }
 

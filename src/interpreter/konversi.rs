@@ -75,6 +75,308 @@ const NAMA_SASARAN: &[&str] = &[
     "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "f128",
 ];
 
+/// Sakelar rencana pecahan P2: `f32` tertulis jadi `f32` sungguhan (bukan `float`) — SATU tempat untuk tiga mesin
+/// (LLVM membacanya saat kompilasi, interpreter/VM saat jalan). NYALA sejak 2026-12-09; `JRG_F32=0` mematikannya untuk
+/// mengukur (arti lama: `f32` = `float`).
+pub fn f32_sungguhan() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("JRG_F32").map_or(true, |v| v != "0"))
+}
+
+static F128_JIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--jit` (dibekukan) tidak punya `f128` dan menyatakan diri SEBELUM mengurai; mesin lain punya (P4.5).
+pub fn tolak_f128_jit() { F128_JIT.store(true, std::sync::atomic::Ordering::Relaxed) }
+
+fn f128_sakelar() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("JRG_F128").map_or(true, |v| v != "0")) && f32_sungguhan()
+}
+
+/// `f128` boleh ditulis: nyala bawaan sejak P4.5 (`JRG_F128=0` mematikan untuk mengukur), kecuali di `--jit`.
+pub fn f128_diterima() -> bool { f128_sakelar() && !F128_JIT.load(std::sync::atomic::Ordering::Relaxed) }
+
+/// `int` ke `f32`, dibulatkan ke terdekat (Prinsip 5) — sama dengan `sitofp … to float` di LLVM.
+pub fn bulat_ke_f32(n: i128) -> f32 { n as f32 }
+
+/// Aturan A (P1.0): pasangan bilangan yang memuat `f32`, sebagai `float` bernilai tepat, dan apakah hasil
+/// aritmetikanya disempitkan lagi (`f32 op f32/int` → `f32`; `f32 op float` → `float`). `None` = bukan pasangan itu.
+pub fn lebarkan_f32(a: &Value, b: &Value) -> Option<(Value, Value, bool)> {
+    use Value::{F32, Float, Int};
+    Some(match (a, b) {
+        (F32(x), F32(y)) => (Float(*x as f64), Float(*y as f64), true),
+        (F32(x), Int(n)) => (Float(*x as f64), Float(bulat_ke_f32(*n) as f64), true),
+        (Int(n), F32(y)) => (Float(bulat_ke_f32(*n) as f64), Float(*y as f64), true),
+        (F32(x), Float(y)) => (Float(*x as f64), Float(*y), false),
+        (Float(x), F32(y)) => (Float(*x), Float(*y as f64), false),
+        _ => return None,
+    })
+}
+
+/// Pasangan bilangan yang memuat `f128` sebagai dua pola bit `f128` (prinsip 4–5: pecahan tepat, bulat ke terdekat);
+/// `None` kalau salah satu sisi bukan bilangan. Satu definisi untuk operator, bandingan, urutan dan kesamaan.
+pub fn pasangan_f128(a: &Value, b: &Value) -> Option<(u128, u128)> {
+    Some((crate::f128::naik(angka_f128(a)?), crate::f128::naik(angka_f128(b)?)))
+}
+
+fn angka_f128(v: &Value) -> Option<crate::f128::Angka> {
+    use crate::f128::Angka;
+    Some(match v {
+        Value::F128(x) => Angka::F128(*x),
+        Value::Float(f) => Angka::Pecahan(*f),
+        Value::F32(f) => Angka::F32(*f),
+        Value::Int(n) => Angka::Bulat(*n),
+        _ => return None,
+    })
+}
+
+/// Urutan TEPAT sepasang bilangan bersama `f128` (`f128::urutan_angka`); `None` di luar kalau bukan bilangan.
+pub fn urutan_f128(a: &Value, b: &Value) -> Option<Option<std::cmp::Ordering>> {
+    Some(crate::f128::urutan_angka(angka_f128(a)?, angka_f128(b)?))
+}
+
+/// Teks ke `f32` (`"0.1" as f32`): aturan dan kalimat teks yang sah dari `teks_ke_float`, nilainya dibulatkan SEKALI
+/// dari teks desimalnya (bukan lewat `f64`).
+pub fn teks_ke_f32(s: &str) -> Result<f32, String> {
+    let f = teks_ke_float(s)?;
+    Ok(pecahan32_dari_teks(s.trim()).unwrap_or(f as f32))
+}
+
+/// Aturan L (P1.0): ekspresi ini literal pecahan (boleh bertanda `-`)? Nilainya sebagai `f32`, dibulatkan SEKALI dari
+/// teks yang ditulis (literal sintetis tanpa teks: dari nilainya). Satu definisi untuk interpreter dan kompilator VM.
+pub fn literal_f32(e: &crate::parser::Expr) -> Option<f32> {
+    use crate::parser::{Expr, LitKind, UnaryOp};
+    match e {
+        Expr::Literal(LitKind::Float(v, l), _) =>
+            Some(l.teks.as_deref().and_then(pecahan32_dari_teks).unwrap_or(*v as f32)),
+        Expr::Unary { op: UnaryOp::Neg, expr, .. } => literal_f32(expr).map(|f| -f),
+        _ => None,
+    }
+}
+
+/// Literal pecahan sebuah POLA sebagai `f32`, dibulatkan sekali dari teksnya (aturan L untuk pola: pola literal
+/// adalah uji `==`, jadi literal yang berpasangan dengan nilai `f32` ikut aturan L).
+pub fn lit_f32(lit: &crate::parser::LitKind) -> Option<f32> {
+    match lit {
+        crate::parser::LitKind::Float(v, l) => Some(l.teks.as_deref().and_then(pecahan32_dari_teks).unwrap_or(*v as f32)),
+        _ => None,
+    }
+}
+
+/// Anotasi ini memuat `f32` di kedalaman mana pun? Penentu murah sebelum `sempitkan` (titik N, P1.0).
+/// Juga `float`/`f64`: tempat beranotasi pecahan 64 bit MELEBARKAN `f32` (keputusan Agus 2026-12-09, pilihan 1).
+pub fn memuat_f32(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Primitive(PrimTy::F32 | PrimTy::F64 | PrimTy::F128) => true,
+        TypeExpr::Named(n) => (matches!(n.name.as_str(), "f32" | "float" | "f64" | "f128") && n.args.is_empty())
+            || n.args.iter().any(memuat_f32),
+        TypeExpr::Array(a) => memuat_f32(&a.elem),
+        TypeExpr::Slice(s) => memuat_f32(&s.elem),
+        TypeExpr::Tuple(ts) => ts.iter().any(memuat_f32),
+        _ => false,
+    }
+}
+
+/// Anotasi `float`/`f64` (titik N arah lebar: `f32` jadi `float`, bulat TIDAK disentuh — KEPUTUSAN-1).
+pub fn anotasi_float(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Primitive(PrimTy::F64))
+        || matches!(ty, TypeExpr::Named(n) if matches!(n.name.as_str(), "float" | "f64") && n.args.is_empty())
+}
+
+/// Aturan L ekspresi konstan di tempat `f32` — badan yang sama dengan `f128` (`crate::f128::konstan_di`): literal
+/// dibulatkan dari teksnya ke `f32`, tiap langkah `+ - * /` di `f32`.
+pub fn konstan_f32(e: &crate::parser::Expr) -> Option<f32> {
+    use crate::parser::BinaryOp as B;
+    crate::f128::konstan_di(e, &crate::f128::Lebar {
+        literal: literal_f32,
+        bulat: bulat_ke_f32,
+        neg: |x: f32| -x,
+        op: |op, a: f32, b: f32| Some(match op { B::Add => a + b, B::Sub => a - b, B::Mul => a * b, B::Div => a / b,
+                                                  _ => return None }),
+    })
+}
+
+pub fn anotasi_f128(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Primitive(PrimTy::F128)) || matches!(ty, TypeExpr::Named(n) if n.name == "f128" && n.args.is_empty())
+}
+
+/// `f128` tidak pernah disempitkan diam-diam ke tempat pecahan yang lebih sempit (`float`, `f32`): digitnya hilang
+/// tanpa terbaca dari sumber. Jalan keluarnya konversi tertulis.
+pub fn pesan_f128_menyempit(ke: &str) -> String {
+    format!("nilai `f128` masuk ke tempat yang bertipe `{}` — pecahan 128 bit tidak disempitkan diam-diam\n  \
+             bantuan: tulis `x as {}` kalau pembulatan memang dimaui", ke, ke)
+}
+
+pub fn anotasi_f32(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Primitive(PrimTy::F32)) || matches!(ty, TypeExpr::Named(n) if n.name == "f32" && n.args.is_empty())
+}
+
+/// Anotasi NILAI `dict<K, V>` (atau `dict<V>`), kalau `ty` dict.
+pub fn nilai_dict(ty: &TypeExpr) -> Option<&TypeExpr> {
+    match ty {
+        TypeExpr::Named(n) if n.name == "dict" && !n.args.is_empty() => n.args.last(),
+        _ => None,
+    }
+}
+
+/// Elemen anotasi larik/slice, kalau `ty` salah satunya.
+pub fn elemen_anotasi(ty: &TypeExpr) -> Option<&TypeExpr> {
+    match ty { TypeExpr::Array(a) => Some(&a.elem), TypeExpr::Slice(s) => Some(&s.elem), _ => None }
+}
+
+/// Titik N1–N5 (P1.0): nilai yang ditulis ke tempat beranotasi `ty` diubah ke bentuk anotasinya, per elemen
+/// (`[]f32`, `[N]f32`, tuple, `Option<f32>`). Pecahan dan bulat ke `f32` dibulatkan; jenis lain TIDAK disentuh.
+pub fn sempitkan(v: Value, ty: &TypeExpr) -> Result<Value, String> {
+    if anotasi_float(ty) {
+        return match v {
+            Value::F32(f) => Ok(Value::Float(f as f64)),
+            Value::F128(_) => Err(pesan_f128_menyempit("float")),
+            lain => Ok(lain),
+        };
+    }
+    if anotasi_f128(ty) {
+        return Ok(match v {
+            Value::Float(f) => Value::F128(crate::f128::naik(crate::f128::Angka::Pecahan(f))),
+            Value::F32(f) => Value::F128(crate::f128::naik(crate::f128::Angka::F32(f))),
+            Value::Int(n) => Value::F128(crate::f128::bulat_tepat(n)?),
+            lain => lain,
+        });
+    }
+    if anotasi_f32(ty) {
+        return Ok(match v {
+            Value::F128(_) => return Err(pesan_f128_menyempit("f32")),
+            Value::Float(f) => Value::F32(f as f32),
+            Value::Int(n) => Value::F32(bulat_tepat_f32(n)?),
+            lain => lain,
+        });
+    }
+    if let Some(e) = elemen_anotasi(ty) {
+        return Ok(match v {
+            Value::Array(mut isi) if memuat_f32(e) => {
+                for x in isi.iter_mut() { *x = sempitkan(std::mem::replace(x, Value::Nil), e)?; }
+                Value::Array(isi)
+            }
+            lain => lain,
+        });
+    }
+    if let Some(e) = nilai_dict(ty).filter(|e| memuat_f32(e)) {
+        return Ok(match v {
+            Value::Struct { name, mut fields } if name == crate::interpreter::builtin::dict::DICT_TYPE_NAME => {
+                for x in fields.values_mut() { *x = sempitkan(std::mem::replace(x, Value::Nil), e)?; }
+                Value::Struct { name, fields }
+            }
+            lain => lain,
+        });
+    }
+    Ok(match (v, ty) {
+        (Value::Tuple(mut isi), TypeExpr::Tuple(ts)) if isi.len() == ts.len() => {
+            for (x, t) in isi.iter_mut().zip(ts) { *x = sempitkan(std::mem::replace(x, Value::Nil), t)?; }
+            Value::Tuple(isi)
+        }
+        (Value::Enum { type_name, variant, payload: Some(p) }, TypeExpr::Named(n))
+            if n.name == "Option" && n.args.len() == 1 && variant == "Some" =>
+            Value::Enum { type_name, variant, payload: Some(Box::new(sempitkan(*p, &n.args[0])?)) },
+        (lain, _) => lain,
+    })
+}
+
+/// Bulat di titik N bertipe `f32` (keputusan Agus 2026-12-08): diterima kalau TEPAT di `f32`, selain itu gagal keras
+/// dengan `pesan_bulat_tak_tepat_f32`. Satu definisi untuk interpreter dan VM.
+pub fn bulat_tepat_f32(n: i128) -> Result<f32, String> {
+    let f = bulat_ke_f32(n);
+    let tepat = f.is_finite() && f as i128 == n;
+    if tepat { Ok(f) } else { Err(pesan_bulat_tak_tepat_f32(&n.to_string(), &crate::json_inti::tampil_f32(f))) }
+}
+
+/// `sempitkan` atas nilai ekspresi `e`: literal pecahan (juga di dalam literal larik/tuple) dibulatkan dari TEKSNYA
+/// (aturan L), sisanya lewat `sempitkan`.
+pub fn sempitkan_ekspr(e: &crate::parser::Expr, v: Value, ty: &TypeExpr) -> Result<Value, String> {
+    use crate::parser::Expr;
+    if anotasi_f32(ty) {
+        if let Some(f) = literal_f32(e).or_else(|| konstan_f32(e)) { return Ok(Value::F32(f)); }
+    }
+    // Aturan L ekspresi konstan (keputusan Agus 2026-12-12): `1.0 / 3.0` di tempat `f128` dihitung di `f128`.
+    if anotasi_f128(ty) {
+        if let Some(f) = crate::f128::nilai_konstan(e) { return Ok(Value::F128(f)); }
+    }
+    Ok(match (e, v) {
+        (Expr::Array { elems, .. }, Value::Array(mut isi)) if elemen_anotasi(ty).is_some() && elems.len() == isi.len() => {
+            let t = elemen_anotasi(ty).unwrap();
+            for (x, ex) in isi.iter_mut().zip(elems) { *x = sempitkan_ekspr(ex, std::mem::replace(x, Value::Nil), t)?; }
+            Value::Array(isi)
+        }
+        (Expr::Tuple { elems, .. }, Value::Tuple(mut isi)) if matches!(ty, TypeExpr::Tuple(ts) if ts.len() == elems.len())
+            && elems.len() == isi.len() => {
+            let TypeExpr::Tuple(ts) = ty else { unreachable!() };
+            for ((x, ex), t) in isi.iter_mut().zip(elems).zip(ts) { *x = sempitkan_ekspr(ex, std::mem::replace(x, Value::Nil), t)?; }
+            Value::Tuple(isi)
+        }
+        (_, v) => return sempitkan(v, ty),
+    })
+}
+
+/// N1–N5 di interpreter: disempitkan hanya kalau sakelar nyala DAN anotasinya memuat `f32` — selain itu nilai apa adanya.
+pub fn sempit_bila(e: &crate::parser::Expr, v: Value, ty: Option<&TypeExpr>) -> Result<Value, String> {
+    match ty {
+        Some(t) if f32_sungguhan() && memuat_f32(t) => sempitkan_ekspr(e, v, t),
+        _ => Ok(v),
+    }
+}
+
+/// Bentuk N3/N4 sebuah fungsi untuk `JrgFunction::bentuk_f32`: `None` kecuali sakelar nyala dan ada anotasi `f32`.
+pub fn bentuk_f32(fd: &crate::parser::FnDecl)
+    -> Option<std::sync::Arc<(Vec<Option<TypeExpr>>, Option<TypeExpr>)>> {
+    bentuk_f32_dari(&fd.params, fd.ret_type.as_ref())
+}
+
+/// Seperti `bentuk_f32`, dari parameter dan anotasi kembalian lepas (closure).
+pub fn bentuk_f32_dari(ps: &[crate::parser::FnParam], ret: Option<&TypeExpr>)
+    -> Option<std::sync::Arc<(Vec<Option<TypeExpr>>, Option<TypeExpr>)>> {
+    if !f32_sungguhan() { return None; }
+    let params: Vec<Option<TypeExpr>> = ps.iter().map(|p| memuat_f32(&p.ty).then(|| p.ty.clone())).collect();
+    let ret = ret.filter(|t| memuat_f32(t)).cloned();
+    (params.iter().any(|p| p.is_some()) || ret.is_some()).then(|| std::sync::Arc::new((params, ret)))
+}
+
+/// `f32` sebagai `float` bernilai tepat; nilai lain apa adanya (banding, kesamaan, urutan — nilai tepat, P1.0 M).
+pub fn f32_ke_float(v: &Value) -> Value {
+    match v { Value::F32(f) => Value::Float(*f as f64), lain => lain.clone() }
+}
+
+/// Bilangan bulat di titik N bertipe `f32` yang tidak terwakili tepat (keputusan Agus 2026-12-08): gagal keras, satu
+/// kalimat untuk tiga mesin. `hasil` = tampilan `f32` terdekatnya (`16777216.0`).
+pub fn pesan_bulat_tak_tepat_f32(nilai: &str, hasil: &str) -> String { pesan_bulat_tak_tepat(nilai, hasil, "f32") }
+
+/// Keluarga `pesan_bulat_tak_tepat_f32` per lebar pecahan (`f32`, `f128`): satu kalimat, nama tipenya parameter.
+pub fn pesan_bulat_tak_tepat(nilai: &str, hasil: &str, tipe: &str) -> String {
+    format!("bilangan bulat `{}` tidak terwakili tepat di `{}` (terdekat `{}`) — tempat bertipe `{}` tidak \
+             membulatkan bilangan bulat diam-diam\n  bantuan: tulis `x as {}` kalau pembulatan memang dimaui",
+            nilai, tipe, hasil, tipe, tipe)
+}
+
+/// Operasi atau tempat yang `f128`-nya belum dipasang (P4.3): ditolak keras, tidak pernah dihitung lewat `float`.
+pub fn pesan_f128_belum(apa: &str) -> String {
+    format!("`{}` belum ada untuk `f128` — menghitungnya lewat `float` 64 bit diam-diam akan memberi digit yang salah\n  \
+             bantuan: tulis `x as float` kalau 53 bit cukup", apa)
+}
+
+/// Literal pecahan ke `f32`, dibulatkan SEKALI dari teks desimalnya (`parse::<f32>` membulatkan tepat ke terdekat).
+/// Lewat `f64` dulu kadang beda satu ulp — tes `f32_dari_teks_bukan_lewat_f64`. Satu definisi untuk tiga mesin.
+pub fn pecahan32_dari_teks(teks: &str) -> Option<f32> { teks.parse::<f32>().ok() }
+
+/// `f128` ditolak PARSER di posisi tipe mana pun sampai pecahan 128 bit dipasang (rencana pecahan, P0): dulu ketiga
+/// mesin menghitungnya diam-diam sebagai `float` 64 bit, jadi digit sesudah ke-16 salah tanpa pesan.
+pub fn pesan_f128_belum_ada() -> String {
+    if !f128_sakelar() {
+        return "tipe `f128` dimatikan di jalan ini (`JRG_F128=0` atau `JRG_F32=0`) — menghitungnya sebagai `float` \
+                64 bit diam-diam akan memberi digit yang salah\n  \
+                bantuan: jalankan tanpa sakelar itu, atau pakai `float`".to_string();
+    }
+    "tipe `f128` belum ada di `--jit` — mesin JIT dibekukan, dan menghitungnya sebagai `float` 64 bit diam-diam \
+     akan memberi digit yang salah\n  \
+     bantuan: jalankan tanpa `--jit`, atau dengan `--vm`".to_string()
+}
+
 pub fn pesan_sasaran_cast_tak_sah(nama: &str) -> String {
     // `5 as itn` salah ketik, bukan niat membangun tipe lain.
     let saran = crate::diag::saran_nama_terdekat(nama, NAMA_SASARAN.iter().copied())
@@ -327,6 +629,19 @@ pub fn parse_float(nama: &str, v: &Value) -> Result<f64, String> {
 mod tes {
     use super::*;
 
+    /// Desimal sedikit di atas titik tengah dua `f32` (1 dan 1 + 2^-23): langsung ke `f32` naik, lewat `f64` jatuh
+    /// tepat di titik tengah lalu dibulatkan ke genap (turun). Ini sebabnya literal membawa teksnya.
+    #[test]
+    fn f32_dari_teks_bukan_lewat_f64() {
+        let t = "1.0000000596046447753906250001";
+        let langsung = pecahan32_dari_teks(t).unwrap();
+        let lewat = t.parse::<f64>().unwrap() as f32;
+        assert_eq!(langsung, 1.0 + f32::EPSILON);
+        assert_eq!(lewat, 1.0);
+        assert_eq!(pecahan32_dari_teks("-0.1"), Some(-0.1f32));
+        assert_eq!(pecahan32_dari_teks("1e40"), Some(f32::INFINITY));
+    }
+
     /// Tabel nomor dan pemetaannya dua daftar; yang menjaga keduanya tetap
     /// sepakat adalah nama yang ditulis parser untuk tipe yang sama.
     #[test]
@@ -338,3 +653,191 @@ mod tes {
         }
     }
 }
+
+/// Aturan L di luar jalur panas (bingkai `eval_expr` tidak membesar): literal pecahan yang berpasangan dengan nilai
+/// `f32` dibulatkan dari teksnya ke `f32`. Cuma dipanggil untuk operator yang punya literal pecahan.
+#[cold]
+#[inline(never)]
+pub fn aturan_l(lhs: &crate::parser::Expr, rhs: &crate::parser::Expr, lv: &mut Value, rv: &mut Value) {
+    if let Value::F128(_) = lv {
+        if let Some(f) = crate::f128::literal(rhs) { *rv = Value::F128(f); }
+        return;
+    } else if let Value::F128(_) = rv {
+        if let Some(f) = crate::f128::literal(lhs) { *lv = Value::F128(f); }
+        return;
+    }
+    if let Value::F32(_) = lv {
+        if !matches!(rv, Value::F32(_)) {
+            if let Some(f) = literal_f32(rhs) { *rv = Value::F32(f); }
+        }
+    } else if let Value::F32(_) = rv {
+        if let Some(f) = literal_f32(lhs) { *lv = Value::F32(f); }
+    }
+}
+
+/// N3 di luar jalur panas: parameter beranotasi `f32` yang sudah terikat di scope teratas menyempit.
+#[cold]
+#[inline(never)]
+pub fn sempit_param(b: &(Vec<Option<TypeExpr>>, Option<TypeExpr>), params: &[String], env: &mut crate::interpreter::Env)
+    -> Result<(), String> {
+    for (i, name) in params.iter().enumerate() {
+        if let (Some(Some(t)), Some(v)) = (b.0.get(i), env.get(name)) {
+            env.define_ulang(name, sempitkan(v, t)?);
+        }
+    }
+    Ok(())
+}
+
+/// N4 di luar jalur panas: kembalian beranotasi `f32` menyempit di tempat.
+#[cold]
+#[inline(never)]
+pub fn sempit_kembali(b: &(Vec<Option<TypeExpr>>, Option<TypeExpr>), r: &mut crate::interpreter::EvalResult) {
+    if let (Some(t), Ok(v)) = (b.1.as_ref(), &mut *r) {
+        match sempitkan(std::mem::replace(v, Value::Nil), t) {
+            Ok(x) => *v = x,
+            Err(m) => *r = Err(crate::interpreter::Signal::RuntimeError(crate::interpreter::RuntimeError::new(m))),
+        }
+    }
+}
+
+/// N3: argumen yang DITULIS sebagai literal pecahan untuk parameter beranotasi `f32` dibulatkan sekali dari teksnya
+/// (bukan lewat `f64`), satu aturan dengan N1 dan LLVM. Dipanggil cuma untuk fungsi yang punya anotasi `f32`.
+#[cold]
+#[inline(never)]
+pub fn literal_argumen(b: &(Vec<Option<TypeExpr>>, Option<TypeExpr>), args: &[crate::parser::Expr], av: &mut [Value]) {
+    literal_argumen_geser(b, 0, args, av)
+}
+
+/// `literal_argumen` dengan argumen ke-`i` di parameter ke-`i + geser` (method: `self` di parameter 0).
+pub fn literal_argumen_geser(b: &(Vec<Option<TypeExpr>>, Option<TypeExpr>), geser: usize, args: &[crate::parser::Expr],
+    av: &mut [Value]) {
+    for (i, (e, v)) in args.iter().zip(av.iter_mut()).enumerate() {
+        if let Some(Some(t)) = b.0.get(i + geser) {
+            // Ekspresi konstan juga (aturan L), sama dengan LLVM yang menghitung argumen di lebar parameternya.
+            if anotasi_f32(t) {
+                if let Some(f) = literal_f32(e).or_else(|| konstan_f32(e)) { *v = Value::F32(f); }
+            } else if anotasi_f128(t) {
+                if let Some(f) = crate::f128::nilai_konstan(e) { *v = Value::F128(f); }
+            }
+        }
+    }
+}
+
+/// Nama method yang punya parameter beranotasi `f32`/`f128` (registri PROSES, diisi pra-lintasan impl VM): situs
+/// `x.m(lit)` cuma memancarkan `ArgumenF32` untuk nama ini, jadi pola method yang dikenali JIT tidak terpecah.
+fn tabel_metode_pecahan() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+pub fn daftar_metode_pecahan(fd: &crate::parser::FnDecl) {
+    if fd.params.iter().any(|p| anotasi_f32(&p.ty) || anotasi_f128(&p.ty)) {
+        tabel_metode_pecahan().lock().unwrap_or_else(|p| p.into_inner()).insert(fd.name.clone());
+    }
+}
+pub fn metode_pecahan(nama: &str) -> bool {
+    tabel_metode_pecahan().lock().unwrap_or_else(|p| p.into_inner()).contains(nama)
+}
+
+/// N5 untuk VM: field beranotasi `f32` per nama struct (sudah diratakan dengan leluhurnya), registri PROSES — dibaca
+/// `Vm::set_field` lewat `ada_struct_f32` (satu baca atom) sebelum menyentuh tabelnya.
+static ADA_STRUCT_F32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn tabel_struct_f32() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<(String, TypeExpr)>>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Vec<(String, TypeExpr)>>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+#[inline]
+pub fn ada_struct_f32() -> bool { ADA_STRUCT_F32.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn daftar_struct_f32(nama: &str, field: Vec<(String, TypeExpr)>) {
+    if field.is_empty() { return; }
+    tabel_struct_f32().lock().unwrap_or_else(|p| p.into_inner()).insert(nama.to_string(), field);
+    ADA_STRUCT_F32.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+/// Anotasi `f32` field `field` struct `nama`, dari registri proses.
+#[cold]
+#[inline(never)]
+pub fn tipe_field_struct_f32(nama: &str, field: &str) -> Option<TypeExpr> {
+    tabel_struct_f32().lock().unwrap_or_else(|p| p.into_inner()).get(nama)?
+        .iter().find(|(f, _)| f == field).map(|(_, t)| t.clone())
+}
+
+/// N5 payload: anotasi `f32` per varian enum (`"E::V"`) — payload tuple per posisi dan field varian ber-field —
+/// registri PROSES yang sama untuk interpreter dan VM, diisi saat enum didaftarkan di bawah `JRG_F32=1`.
+static ADA_VARIAN_F32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+type TabelVarian = std::collections::HashMap<String, (Vec<Option<TypeExpr>>, Vec<(String, TypeExpr)>)>;
+fn tabel_varian_f32() -> &'static std::sync::Mutex<TabelVarian> {
+    static T: std::sync::OnceLock<std::sync::Mutex<TabelVarian>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+#[inline]
+pub fn ada_varian_f32() -> bool { ADA_VARIAN_F32.load(std::sync::atomic::Ordering::Relaxed) }
+/// Daftarkan varian-varian `ed` yang payload/field-nya memuat `f32` (tanpa sakelar: tidak ada apa pun).
+pub fn daftar_enum_f32(ed: &crate::parser::EnumDecl) {
+    if !f32_sungguhan() { return; }
+    use crate::parser::EnumVariantKind as K;
+    for v in &ed.variants {
+        let (tup, fld): (Vec<Option<TypeExpr>>, Vec<(String, TypeExpr)>) = match &v.kind {
+            K::Tuple(ts) => (ts.iter().map(|t| memuat_f32(t).then(|| t.clone())).collect(), Vec::new()),
+            K::Struct(fs) => (Vec::new(), fs.iter().filter(|f| memuat_f32(&f.ty)).map(|f| (f.name.clone(), f.ty.clone())).collect()),
+            K::Unit => continue,
+        };
+        if tup.iter().all(|t| t.is_none()) && fld.is_empty() { continue; }
+        tabel_varian_f32().lock().unwrap_or_else(|p| p.into_inner()).insert(format!("{}::{}", ed.name, v.name), (tup, fld));
+        ADA_VARIAN_F32.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+/// Anotasi payload ke-`i` varian `kunci` (`"E::V"`), kalau memuat `f32`.
+#[cold]
+#[inline(never)]
+pub fn tipe_payload_f32(kunci: &str, i: usize) -> Option<TypeExpr> {
+    tabel_varian_f32().lock().unwrap_or_else(|p| p.into_inner()).get(kunci)?.0.get(i)?.clone()
+}
+/// Anotasi field `field` varian ber-field `kunci`, kalau memuat `f32`.
+#[cold]
+#[inline(never)]
+pub fn tipe_field_varian_f32(kunci: &str, field: &str) -> Option<TypeExpr> {
+    tabel_varian_f32().lock().unwrap_or_else(|p| p.into_inner()).get(kunci)?
+        .1.iter().find(|(f, _)| f == field).map(|(_, t)| t.clone())
+}
+/// Payload konstruktor varian `tipe::varian` disempitkan per posisi (interpreter).
+#[cold]
+#[inline(never)]
+pub fn sempit_payload(tipe: &str, varian: &str, args: Vec<Value>) -> Result<Vec<Value>, String> {
+    let kunci = format!("{}::{}", tipe, varian);
+    args.into_iter().enumerate().map(|(i, v)| match tipe_payload_f32(&kunci, i) {
+        Some(t) => sempitkan(v, &t),
+        None => Ok(v),
+    }).collect()
+}
+
+/// Bentuk N3/N4 closure beranotasi `f32`, registri PROSES berkunci alamat badannya (badan dipegang supaya alamatnya
+/// tidak dipakai ulang) — `Value::Closure` tidak membesar, closure biasa cuma membayar satu baca atom.
+type BentukFn = std::sync::Arc<(Vec<Option<TypeExpr>>, Option<TypeExpr>)>;
+static ADA_CLOSURE_F32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn tabel_closure_f32() -> &'static std::sync::Mutex<std::collections::HashMap<usize, (std::sync::Arc<crate::parser::Expr>, BentukFn)>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, (std::sync::Arc<crate::parser::Expr>, BentukFn)>>> =
+        std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+#[inline]
+pub fn ada_closure_f32() -> bool { ADA_CLOSURE_F32.load(std::sync::atomic::Ordering::Relaxed) }
+/// Catat bentuk closure ber-badan `body` (cuma kalau anotasinya memuat `f32`, di bawah sakelar).
+pub fn daftar_closure_f32(body: &std::sync::Arc<crate::parser::Expr>, ps: &[crate::parser::FnParam], ret: Option<&TypeExpr>) {
+    let Some(b) = bentuk_f32_dari(ps, ret) else { return };
+    let kunci = std::sync::Arc::as_ptr(body) as usize;
+    let mut t = tabel_closure_f32().lock().unwrap_or_else(|p| p.into_inner());
+    t.entry(kunci).or_insert_with(|| (std::sync::Arc::clone(body), b));
+    ADA_CLOSURE_F32.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+#[cold]
+#[inline(never)]
+pub fn bentuk_closure_f32(body: &std::sync::Arc<crate::parser::Expr>) -> Option<BentukFn> {
+    tabel_closure_f32().lock().unwrap_or_else(|p| p.into_inner())
+        .get(&(std::sync::Arc::as_ptr(body) as usize)).map(|(_, b)| std::sync::Arc::clone(b))
+}
+
+/// N2: ada penugasan yang ditandai pengurai (`AssignStmt::bentuk_f32`) — satu baca atom sebelum `OnceLock`-nya.
+static ADA_TUGAS_F32: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[inline]
+pub fn ada_tugas_f32() -> bool { ADA_TUGAS_F32.load(std::sync::atomic::Ordering::Relaxed) }
+pub fn tandai_tugas_f32() { ADA_TUGAS_F32.store(true, std::sync::atomic::Ordering::Relaxed) }

@@ -14,6 +14,8 @@ pub enum OpCode {
     /// Pop yang MENOLAK kalau nilainya bisa dipanggil: sebuah fungsi yang
     /// berdiri sendiri sebagai pernyataan tidak mengerjakan apa pun.
     PopPeriksa,
+    /// Puncak penanda `var x: T` yang belum diisi (`interpreter::TIPE_BELUM_DIISI`) = galat; arg = nama `x`.
+    PeriksaIsi,
     /// Tukar dua nilai teratas.
     Swap,
 
@@ -86,7 +88,7 @@ pub enum OpCode {
 
     // Collections
     BuildArray, BuildTuple, BuildMap, MergeMap,
-    /// Instance struct: `arg` pasangan field di atas prototipe struct-nya.
+    /// Instance struct dari nilai field di stack; prototipe (label + nama field berurutan) di konstanta ke-`arg`.
     BuildStruct,
     /// Varian enum ber-payload; `tipe::varian` dari prototipe di konstanta ke-`arg`.
     BuildEnum,
@@ -182,6 +184,16 @@ pub enum OpCode {
     // Halt
     Panic,
     Halt,
+
+    /// Aturan L pecahan (P1.0), cuma dipancarkan di bawah `JRG_F32=1`: literal pecahan operand biner jadi `f32`
+    /// (konstanta `arg & 0x7fff_ffff`, dibulatkan dari teksnya) kalau pasangannya bernilai `f32` SAAT JALAN.
+    /// Bit 31: literalnya di kiri (di bawah puncak stack), selain itu di puncak.
+    LiteralF32,
+    /// Titik N rencana pecahan (`JRG_F32=1`): nilai di puncak diubah ke anotasi `chunk.bentuk_f32[arg]` (`sempitkan_vm`).
+    Sempit,
+    /// N3 rencana pecahan (`JRG_F32=1`), tepat sebelum `Call`: literal pecahan argumen (`chunk.arg_f32[arg]`) jadi
+    /// `f32` dari teksnya kalau callee SAAT JALAN beranotasi `f32` di posisi itu (`Chunk::param_f32`).
+    ArgumenF32,
 }
 
 impl std::fmt::Display for OpCode {

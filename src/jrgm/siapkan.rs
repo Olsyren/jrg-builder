@@ -79,6 +79,9 @@ pub(crate) fn urai_katalog(xml: &str, os: &str, arch: &str) -> Vec<Paket> {
             let arch_ok = isi_tag(satu, "host-arch").map_or(true, |x| x == arch);
             if !(os_ok && arch_ok) { continue; }
             let (Some(url), Some(sha1)) = (isi_tag(satu, "url"), isi_tag(satu, "checksum")) else { continue };
+            // `url` jadi nama berkas tembolok dan `jalur` folder tujuan yang lebih dulu DIHAPUS (`remove_dir_all`):
+            // cuma nama polos — `../x` dari katalog yang dimanipulasi dulu menulis dan menghapus di luar SDK.
+            if !nama_berkas_polos(url) || !jalur.split(';').all(nama_berkas_polos) { continue; }
             let ukuran = isi_tag(satu, "size").and_then(|v| v.parse().ok()).unwrap_or(0);
             hasil.push(Paket { jalur: jalur.clone(), versi: versi.clone(), stabil, url: url.to_string(), sha1: sha1.to_string(), ukuran });
             break;
@@ -110,8 +113,8 @@ pub(crate) fn tanya(teks: &str, ya: bool) -> bool {
 
 fn pilih(teks: &str, pilihan: &[(String, String)], ya: bool) -> usize {
     if ya || !std::io::stdin().is_terminal() { return 0; }
-    eprintln!("{}", teks);
-    for (i, (a, b)) in pilihan.iter().enumerate() { eprintln!("  {}) {}  {}", i + 1, a, b); }
+    crate::ecetak_t!("{}", teks);
+    for (i, (a, b)) in pilihan.iter().enumerate() { crate::ecetak_t!("  {}) {}  {}", i + 1, a, b); }
     eprint!("pilih [1]: ");
     let _ = std::io::stderr().flush();
     let mut s = String::new();
@@ -141,6 +144,10 @@ fn unduh(url: &str, ke: &Path, judul: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn nama_berkas_polos(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 255 && !n.starts_with('.') && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 fn sha1_berkas(p: &Path) -> Result<String, String> {
     let (prog, arg): (&str, &[&str]) = if ada("sha1sum") { ("sha1sum", &[]) } else if ada("shasum") { ("shasum", &["-a", "1"]) }
         else { return Err("butuh `sha1sum` atau `shasum` untuk memeriksa sidik unduhan".into()) };
@@ -156,7 +163,7 @@ fn tujuan(sdk: &Path, p: &Paket) -> PathBuf {
 /// Unduh (sekali, ditembolok), periksa sidiknya, buka ke tempatnya di SDK.
 fn pasang(sdk: &Path, p: &Paket) -> Result<(), String> {
     let ke = tujuan(sdk, p);
-    if ke.join("source.properties").is_file() { eprintln!("[jrgm] {} sudah ada", p.jalur); return Ok(()); }
+    if ke.join("source.properties").is_file() { crate::ecetak_t!("[jrgm] {} sudah ada", p.jalur); return Ok(()); }
     let t = tembolok();
     std::fs::create_dir_all(&t).map_err(|e| format!("{}: {}", t.display(), crate::host::galat_io(&e)))?;
     let zip = t.join(&p.url);
@@ -183,7 +190,7 @@ fn pasang(sdk: &Path, p: &Paket) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&ke);
     std::fs::rename(&akar, &ke).map_err(|e| format!("memindah {} ke {}: {}", akar.display(), ke.display(), crate::host::galat_io(&e)))?;
     let _ = std::fs::remove_dir_all(&sementara);
-    eprintln!("[jrgm] {} terpasang di {}", p.jalur, ke.display());
+    crate::ecetak_t!("[jrgm] {} terpasang di {}", p.jalur, ke.display());
     Ok(())
 }
 
@@ -249,12 +256,12 @@ pub(crate) fn android(o: &Opsi) -> Result<(), String> {
     let mut rencana = vec![platform, terbaru(&semua, "build-tools;").ok_or("katalog tanpa build-tools")?.clone()];
     if !o.tanpa_ndk { rencana.push(terbaru(&semua, "ndk;").ok_or("katalog tanpa NDK")?.clone()); }
     rencana.retain(|p| !tujuan(&sdk, p).join("source.properties").is_file());
-    if rencana.is_empty() { eprintln!("[jrgm] perkakas Android di {} sudah lengkap", sdk.display()); }
+    if rencana.is_empty() { crate::ecetak_t!("[jrgm] perkakas Android di {} sudah lengkap", sdk.display()); }
     else {
         let total: u64 = rencana.iter().map(|p| p.ukuran).sum();
-        eprintln!("[jrgm] akan dipasang di {} ({} MB diunduh):", sdk.display(), total / 1_000_000);
-        for p in &rencana { eprintln!("  {}  ({} MB)", p.jalur, p.ukuran / 1_000_000); }
-        eprintln!("  Lisensinya Android Software Development Kit License Agreement: https://developer.android.com/studio/terms");
+        crate::ecetak_t!("[jrgm] akan dipasang di {} ({} MB diunduh):", sdk.display(), total / 1_000_000);
+        for p in &rencana { crate::ecetak_t!("  {}  ({} MB)", p.jalur, p.ukuran / 1_000_000); }
+        crate::ecetak_t!("  Lisensinya Android Software Development Kit License Agreement: https://developer.android.com/studio/terms");
         if !tanya("Setuju dengan lisensinya dan pasang sekarang?", o.ya) { return Err("dibatalkan; tidak ada yang dipasang".into()); }
         for p in &rencana { pasang(&sdk, p)?; }
     }
@@ -266,14 +273,14 @@ pub(crate) fn android(o: &Opsi) -> Result<(), String> {
             if !st.success() { return Err("`rustup target add` gagal".into()); }
         }
     } else {
-        eprintln!("[jrgm] catatan: rustup tidak ada; `jrgm apk` butuh Rust (https://rustup.rs) untuk membangun runtime Android");
+        crate::ecetak_t!("[jrgm] catatan: rustup tidak ada; `jrgm apk` butuh Rust (https://rustup.rs) untuk membangun runtime Android");
     }
     let bawaan = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Android").join("Sdk"));
     if bawaan.as_deref() != Some(sdk.as_path()) && std::env::var_os("ANDROID_HOME").is_none() {
-        eprintln!("[jrgm] set `export ANDROID_HOME={}` supaya `jrgm apk` menemukannya", sdk.display());
+        crate::ecetak_t!("[jrgm] set `export ANDROID_HOME={}` supaya `jrgm apk` menemukannya", sdk.display());
     }
-    if sasaran != 34 { eprintln!("[jrgm] tulis `target_sdk = {}` di [android] jrgm.toml untuk memakainya", sasaran); }
-    eprintln!("[jrgm] siap: jalankan `jrgm apk`");
+    if sasaran != 34 { crate::ecetak_t!("[jrgm] tulis `target_sdk = {}` di [android] jrgm.toml untuk memakainya", sasaran); }
+    crate::ecetak_t!("[jrgm] siap: jalankan `jrgm apk`");
     Ok(())
 }
 
@@ -302,6 +309,10 @@ mod tes {
         assert_eq!(terbaru(&p, "platforms;").unwrap().url, "p35.zip", "arsip tanpa host-os berlaku di mana pun");
         assert!(urai_katalog(CONTOH, "linux", "aarch64").iter().all(|x| x.jalur != "ndk;26.3.11579264"), "tidak ada NDK aarch64");
         assert_eq!(tujuan(Path::new("/s"), ndk), PathBuf::from("/s/ndk/26.3.11579264"));
+        // Nama dari katalog yang keluar dari tembolok atau SDK dilewati, bukan dipakai.
+        let jahat = CONTOH.replace("ndk-linux.zip", "../../x.zip").replace("ndk;26.3.11579264", "ndk;../../../rumah");
+        assert!(urai_katalog(&jahat, "linux", "x64").iter().all(|x| !x.url.contains("..") && !x.jalur.contains("..")));
+        assert!(super::nama_berkas_polos("ndk-linux.zip") && !super::nama_berkas_polos("..") && !super::nama_berkas_polos("a/b"));
         let xml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/jrgm/main.rs")).unwrap();
         assert!(urai_katalog(&xml, "linux", "x64").is_empty(), "bukan katalog: kosong, bukan panik");
     }

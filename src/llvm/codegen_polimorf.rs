@@ -15,6 +15,8 @@ pub(crate) struct MetodeDinamis {
     terpancar: usize,
     ada: Vec<usize>,
     gagal: bool,
+    /// Dipanggil operator (`x == y`): `@md.m.N.ada(kata)` ikut ditulis, dan badan yang tak bisa diturunkan gagal saat jalan.
+    tanya: bool,
 }
 
 fn nol() -> Span { Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 } }
@@ -25,9 +27,17 @@ fn simbol(nama: &str, n: usize) -> String {
 }
 
 impl Codegen {
-    /// Ada tipe milik program yang punya method `nama` ber-`self` dengan `n` argumen lain.
-    pub(crate) fn ada_metode_program(&self, nama: &str, n: usize) -> bool {
-        self.tables.impls.values().filter_map(|m| m.get(nama)).any(|d| d.params.len() == n + 1 && Self::ber_self(d))
+    /// Ada tipe milik program yang punya method `nama` ber-`self`; jumlah argumennya diperiksa per tipe saat jalan.
+    pub(crate) fn ada_metode_program(&self, nama: &str, _n: usize) -> bool {
+        self.tables.impls.values().filter_map(|m| m.get(nama)).any(|d| Self::ber_self(d))
+    }
+
+    /// Method ber-`self` bisa dipanggil dengan `n` argumen lain: parameter yang dihilangkan punya default,
+    /// atau pengumpul menampung sisanya (AGI-20261120-22).
+    fn aritas_cocok(d: &crate::parser::FnDecl, n: usize) -> bool {
+        let Some(sisa) = d.params.get(1..) else { return false };
+        if sisa.last().is_some_and(|p| p.is_variadic) && n + 1 >= sisa.len() { return true; }
+        n <= sisa.len() && sisa[n..].iter().all(|p| p.default.is_some() || p.is_variadic)
     }
 
     fn ber_self(d: &crate::parser::FnDecl) -> bool {
@@ -40,22 +50,62 @@ impl Codegen {
 
     /// `x.m(args)` atas nilai bertag: argumennya dikotak, lalu `@md.m.N` memilih badan per tipe.
     pub(crate) fn panggil_metode_dinamis(&mut self, v: &Val, nama: &str, args: &[crate::parser::Expr]) -> Result<Val, String> {
-        if !self.metode_dinamis.iter().any(|m| m.nama == nama && m.n == args.len()) {
-            self.metode_dinamis.push(MetodeDinamis { nama: nama.to_string(), n: args.len(), terpancar: 0, ada: Vec::new(), gagal: false });
-        }
+        let mut isi = Vec::with_capacity(args.len());
+        for a in args { isi.push(self.codegen_expr(a, None)?); }
+        Ok(self.panggil_dinamis_nilai(v, nama, &isi))
+    }
+
+    fn metode_dinamis_no(&mut self, nama: &str, n: usize) -> usize {
+        if let Some(i) = self.metode_dinamis.iter().position(|m| m.nama == nama && m.n == n) { return i; }
+        self.metode_dinamis.push(MetodeDinamis { nama: nama.to_string(), n, terpancar: 0, ada: Vec::new(), gagal: false, tanya: false });
+        self.metode_dinamis.len() - 1
+    }
+
+    /// `panggil_metode_dinamis` dengan argumen yang sudah diturunkan.
+    fn panggil_dinamis_nilai(&mut self, v: &Val, nama: &str, args: &[Val]) -> Val {
+        self.metode_dinamis_no(nama, args.len());
         self.pakai_buram = true;
         self.ensure_extern("declare void @jrg_panic(ptr, i64) cold nounwind noreturn", "jrg_panic");
         let larik = self.alloca_raw("mdarg.", &format!("[{} x %JrgAny]", args.len().max(1)), Some(8));
-        for (i, a) in args.iter().enumerate() {
-            let x = self.codegen_expr(a, None)?;
-            let k = self.coerce(&x, &JrgType::Any);
+        for (i, x) in args.iter().enumerate() {
+            let k = self.coerce(x, &JrgType::Any);
             let p = self.fresh("mda.");
             self.emit(format!("{} = getelementptr %JrgAny, ptr {}, i64 {}", p, larik, i));
             self.emit(format!("store %JrgAny {}, ptr {}", k.text, p));
         }
         let r = self.fresh("mdr.");
         self.emit(format!("{} = call %JrgAny @{}(%JrgAny {}, ptr {})", r, simbol(nama, args.len()), v.text, larik));
-        Ok(Val { text: r, ty: JrgType::Any })
+        Val { text: r, ty: JrgType::Any }
+    }
+
+    /// Operator atas nilai bertag `v`: kalau tipe isinya (dibaca saat jalan) punya method `metode`, method itu yang
+    /// menjawab, seperti acuan; selain itu `biasa`. `tipe`: tipe hasil kedua jalannya (#1629).
+    pub(crate) fn operator_bertag(&mut self, v: &Val, metode: &str, args: &[Val], tipe: &JrgType,
+        biasa: impl FnOnce(&mut Self) -> Result<Val, String>, tafsir: impl FnOnce(&mut Self, Val) -> Val) -> Result<Val, String> {
+        let no = self.metode_dinamis_no(metode, args.len());
+        self.metode_dinamis[no].tanya = true;
+        let (w, c) = (self.fresh("opb."), self.fresh("opb."));
+        self.emit(format!("{} = extractvalue %JrgAny {}, 0", w, v.text));
+        self.emit(format!("{} = call i1 @{}.ada(i32 {})", c, simbol(metode, args.len()), w));
+        let (punya, tidak, akhir) = (self.fresh_label("opb.punya."), self.fresh_label("opb.biasa."), self.fresh_label("opb.akhir."));
+        let slot = self.alloca_typed("opbs.", tipe);
+        self.terminate(format!("br i1 {}, label %{}, label %{}", c, punya, tidak));
+        self.start_block(punya);
+        let h = self.panggil_dinamis_nilai(v, metode, args);
+        let h = tafsir(self, h);
+        self.simpan_ke(&h, tipe, &slot, &akhir);
+        self.start_block(tidak);
+        let h = biasa(self)?;
+        self.simpan_ke(&h, tipe, &slot, &akhir);
+        self.start_block(akhir);
+        Ok(self.load_place(&slot, tipe))
+    }
+
+    fn simpan_ke(&mut self, h: &Val, tipe: &JrgType, slot: &str, akhir: &str) {
+        if self.is_terminated() { return; }
+        let h = self.coerce(h, tipe);
+        self.emit(format!("store {} {}, ptr {}", tipe.llvm_ty(), h.text, slot));
+        self.terminate(format!("br label %{}", akhir));
     }
 
     /// Method bawaan teks/array/dict atas nilai bertag (`str::len(x)`, `x.upper()`): golongannya dibaca
@@ -157,18 +207,49 @@ impl Codegen {
         let t = self.tipe_buram[no].clone();
         let tipe = match &t { JrgType::Struct(x) | JrgType::Enum(x) => x.clone(), _ => return Ok(()) };
         let Some(decl) = self.tables.find_method(&tipe, &m.nama).cloned() else { return Ok(()) };
-        if decl.params.len() != m.n + 1 || !Self::ber_self(&decl) { return Ok(()); }
+        if !Self::ber_self(&decl) { return Ok(()); }
         self.mulai_fungsi_kosong(JrgType::Any);
+        // Method-nya ADA tapi jumlah argumennya salah: kalimat aritas acuan, bukan "tidak punya method".
+        if !Self::aritas_cocok(&decl, m.n) {
+            let nama: Vec<String> = decl.params.iter().map(|p| super::codegen::pattern_simple_name(&p.pattern)
+                .unwrap_or_default()).collect();
+            let fnama = format!("{}::{}", super::modul::tampil(super::generik::dasar(&tipe)), m.nama);
+            self.panik(&Self::pesan_aritas_hof(&fnama, &nama, m.n + 1));
+            let badan = self.take_function_body();
+            self.tambah_definisi(format!("define internal %JrgAny @{}.{}(ptr %p, ptr %a) {{\n{}}}\n", simbol(&m.nama, m.n), no + 1, badan));
+            self.selesai_fungsi_kosong();
+            self.metode_dinamis[k].ada.push(no);
+            return Ok(());
+        }
         let mut args = Vec::with_capacity(m.n);
         for i in 0..m.n {
             let p = self.fresh("mdp.");
             self.emit(format!("{} = getelementptr %JrgAny, ptr %a, i64 {}", p, i));
             args.push(self.lokal_sementara(p, JrgType::Any, nol()));
         }
+        let sebelum = self.errors.len();
         let hasil = match self.call_method_impl(&tipe, &decl, "%p", &t, &args, nol()) {
-            Ok(h) => h,
+            Ok(h) if !m.tanya || self.errors.len() == sebelum => h,
+            // Operator: programnya tidak menulis panggilan ini, jadi badan yang belum bisa diturunkan gagal saat dipakai.
+            r if m.tanya => {
+                let e = r.err().unwrap_or_else(|| self.errors[sebelum].clone());
+                self.errors.truncate(sebelum);
+                let _ = self.take_function_body();
+                self.selesai_fungsi_kosong();
+                self.mulai_fungsi_kosong(JrgType::Any);
+                self.panik(&super::galat::GalatLlvm::dari_pesan(&e).msg);
+                Val::unit()
+            }
             Err(e) => { let _ = self.take_function_body(); self.selesai_fungsi_kosong(); return Err(e); }
+            Ok(h) => h,
         };
+        if self.is_terminated() {
+            let badan = self.take_function_body();
+            self.tambah_definisi(format!("define internal %JrgAny @{}.{}(ptr %p, ptr %a) {{\n{}}}\n", simbol(&m.nama, m.n), no + 1, badan));
+            self.selesai_fungsi_kosong();
+            self.metode_dinamis[k].ada.push(no);
+            return Ok(());
+        }
         let hasil = if matches!(hasil.ty, JrgType::Unit | JrgType::Never) { Val::unit() } else { hasil };
         let kotak = self.coerce(&hasil, &JrgType::Any);
         if !self.is_terminated() { self.terminate(format!("ret %JrgAny {}", kotak.text)); }
@@ -223,6 +304,11 @@ impl Codegen {
                 }
             }
             out.push_str(&format!("{} ]\n{}lain:\n  call void @{}.gagal(%JrgAny %k)\n  unreachable\n}}\n", kepala, badan, s));
+            if m.tanya {
+                let kasus: String = m.ada.iter().map(|no| format!(" i32 {}, label %ya", TAG_BURAM | ((*no as i32 + 1) << 8))).collect();
+                out.push_str(&format!("define internal i1 @{}.ada(i32 %w) nounwind {{\nentry:\n  switch i32 %w, label %lain [{} ]\n\
+                    ya:\n  ret i1 true\nlain:\n  ret i1 false\n}}\n", s, kasus));
+            }
         }
         out
     }

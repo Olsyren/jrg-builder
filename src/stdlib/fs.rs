@@ -5,6 +5,59 @@ use crate::vm::vm::Vm;
 use crate::vm::value::VmValue;
 use std::sync::Arc;
 
+/// Berkas yang dibuka `fs::open`, menurut nomornya. Satu baris paling panjang `MAKS_BARIS` (sama dengan
+/// `dok::tcp_recv_line`), satu potongan paling banyak `MAKS_POTONG`.
+static TERBUKA: std::sync::Mutex<(i128, std::collections::BTreeMap<i128, std::io::BufReader<std::fs::File>>)> =
+    std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
+const MAKS_BARIS: u64 = 16 * 1024 * 1024;
+const MAKS_POTONG: i128 = 16 * 1024 * 1024;
+
+fn tak_terbuka(nama: &str, n: i128) -> String {
+    format!("{}: tidak ada berkas terbuka bernomor {} — buka dulu lewat `fs::open`, atau ia sudah `fs::close`", nama, n)
+}
+
+fn buka_bertahap(p: &str) -> Result<i128, String> {
+    let f = std::fs::File::open(p).map_err(|e| format!("fs::open '{}': {}", p, crate::host::galat_io(&e)))?;
+    if f.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+        return Err(format!("fs::open '{}': itu direktori, bukan berkas", p));
+    }
+    let mut t = TERBUKA.lock().unwrap_or_else(|e| e.into_inner());
+    t.0 += 1;
+    let n = t.0;
+    t.1.insert(n, std::io::BufReader::new(f));
+    Ok(n)
+}
+
+fn baris_bertahap(n: i128) -> Result<VmValue, String> {
+    use std::io::{BufRead, Read};
+    let mut t = TERBUKA.lock().unwrap_or_else(|e| e.into_inner());
+    let r = t.1.get_mut(&n).ok_or_else(|| tak_terbuka("fs::read_line", n))?;
+    let mut b = Vec::new();
+    r.by_ref().take(MAKS_BARIS + 1).read_until(b'\n', &mut b)
+        .map_err(|e| format!("fs::read_line: {}", crate::host::galat_io(&e)))?;
+    if b.is_empty() { return Ok(VmValue::none()); }
+    if b.len() as u64 > MAKS_BARIS {
+        return Err(format!("fs::read_line: satu baris lebih dari {} MiB — baca sepotong-sepotong lewat `fs::read_chunk`",
+            MAKS_BARIS >> 20));
+    }
+    if b.last() == Some(&b'\n') { b.pop(); if b.last() == Some(&b'\r') { b.pop(); } }
+    let s = String::from_utf8(b).map_err(|_| "fs::read_line: barisnya bukan teks UTF-8 yang sah — baca byte-nya \
+        lewat `fs::read_chunk`".to_string())?;
+    Ok(VmValue::some(VmValue::Str(Arc::new(s))))
+}
+
+fn potong_bertahap(n: i128, k: i128) -> Result<VmValue, String> {
+    use std::io::Read;
+    if !(1..=MAKS_POTONG).contains(&k) {
+        return Err(format!("fs::read_chunk: maks {} di luar 1..{} (16 MiB)", k, MAKS_POTONG));
+    }
+    let mut t = TERBUKA.lock().unwrap_or_else(|e| e.into_inner());
+    let r = t.1.get_mut(&n).ok_or_else(|| tak_terbuka("fs::read_chunk", n))?;
+    let mut b = Vec::new();
+    r.by_ref().take(k as u64).read_to_end(&mut b).map_err(|e| format!("fs::read_chunk: {}", crate::host::galat_io(&e)))?;
+    Ok(VmValue::array(b.into_iter().map(|x| VmValue::Int(x as i128)).collect()))
+}
+
 pub fn register(vm: &mut Vm) {
     use VmValue::*;
 
@@ -108,8 +161,29 @@ pub fn register(vm: &mut Vm) {
         _ => Err("fs::chmod(path: string, mode: int)".to_string()),
     });
 
+    // Pembaca bertahap: `fs::read` menolak di atas 256 MiB, jadi berkas sebesar itu dibaca lewat nomor berkas terbuka.
+    vm.def("fs::open", |a| match a {
+        [Str(p)] => buka_bertahap(p.as_str()).map(|n| Int(n as i128)),
+        _ => Err("fs::open(path: string) -> int".to_string()),
+    });
+    vm.def("fs::read_line", |a| match a {
+        [Int(n)] => baris_bertahap(*n),
+        _ => Err("fs::read_line(nomor: int) -> Option<string>".to_string()),
+    });
+    vm.def("fs::read_chunk", |a| match a {
+        [Int(n), Int(k)] => potong_bertahap(*n, *k),
+        _ => Err("fs::read_chunk(nomor: int, maks: int) -> array".to_string()),
+    });
+    vm.def("fs::close", |a| match a {
+        [Int(n)] => match TERBUKA.lock().unwrap_or_else(|p| p.into_inner()).1.remove(n) {
+            Some(_) => Ok(Unit),
+            None => Err(tak_terbuka("fs::close", *n)),
+        },
+        _ => Err("fs::close(nomor: int)".to_string()),
+    });
+
     vm.def("fs::read", |a| match a.get(0) {
-        Some(Str(p)) => std::fs::read_to_string(p.as_str())
+        Some(Str(p)) => crate::host::baca_teks(p.as_str())
             .map(|s| Str(Arc::new(s)))
             .map_err(|e| format!("fs::read '{}': {}", p, crate::host::galat_io(&e))),
         _ => Err("fs::read(path: string)".to_string()),
@@ -178,7 +252,7 @@ pub fn register(vm: &mut Vm) {
                 .collect();
             nama.sort();
             let items: Vec<VmValue> = nama.into_iter().map(|n| Str(Arc::new(n))).collect();
-            Ok(Array(Arc::new(std::sync::Mutex::new(items))))
+            Ok(Array(Arc::new(std::sync::Mutex::new(items.into()))))
         }
         _ => Err("fs::ls(path)".to_string()),
     });
@@ -195,12 +269,12 @@ pub fn register(vm: &mut Vm) {
 
     vm.def("fs::read_lines", |a| match a.get(0) {
         Some(Str(p)) => {
-            let content = std::fs::read_to_string(p.as_str())
+            let content = crate::host::baca_teks(p.as_str())
                 .map_err(|e| format!("fs::read_lines '{}': {}", p, crate::host::galat_io(&e)))?;
             let lines: Vec<VmValue> = content.lines()
                 .map(|l| Str(Arc::new(l.to_string())))
                 .collect();
-            Ok(Array(Arc::new(std::sync::Mutex::new(lines))))
+            Ok(Array(Arc::new(std::sync::Mutex::new(lines.into()))))
         }
         _ => Err("fs::read_lines(path)".to_string()),
     });
@@ -310,7 +384,7 @@ fn teks_b64(a: &[Value], ke: usize, nama: &str) -> Result<String, String> {
 /// yang menghentikan program. Kalimatnya sama dengan `fs::read`.
 fn b_try_read(a: &[Value]) -> Result<Value, String> {
     let p = teks_b64(a, 0, "fs::try_read")?;
-    Ok(match std::fs::read_to_string(&p) {
+    Ok(match crate::host::baca_teks(&p) {
         Ok(isi) => ok_value(Value::teks(isi)),
         Err(e) => err_value(format!("fs::try_read '{}': {}", p, crate::host::galat_io(&e))),
     })
@@ -319,7 +393,7 @@ fn b_try_read(a: &[Value]) -> Result<Value, String> {
 /// Isi berkas APA PUN sebagai base64: jalan untuk berkas biner, yang ditolak `fs::read`.
 fn b_read_base64(a: &[Value]) -> Result<Value, String> {
     let p = teks_b64(a, 0, "fs::read_base64")?;
-    Ok(match std::fs::read(&p) {
+    Ok(match crate::host::baca_berkas(&p) {
         Ok(isi) => ok_value(Value::Str(crate::dok::crypto::base64_encode_bytes(&isi).into())),
         Err(e) => err_value(format!("fs::read_base64 '{}': {}", p, crate::host::galat_io(&e))),
     })
@@ -370,39 +444,23 @@ fn b_safe_join(a: &[Value]) -> Result<Value, String> {
     })
 }
 
-pub fn gabung_aman(dasar: &str, rel: &str) -> Result<String, String> {
-    use std::path::{Path, PathBuf};
-    if dasar.is_empty() || dasar.contains('\0') {
-        return Err("folder dasar kosong atau memuat NUL".into());
-    }
-    let akar = Path::new(dasar);
-    let akar_asli = match std::fs::canonicalize(akar) {
-        Ok(p) if p.is_dir() => p,
-        Ok(_) => return Err(format!("folder dasar `{}` bukan folder", dasar)),
-        Err(e) => return Err(format!("folder dasar `{}`: {}", dasar, crate::host::galat_io(&e))),
-    };
-    let inti = rel.strip_suffix('/').unwrap_or(rel);
-    if inti.is_empty() { return Ok(dasar.to_string()); }
-    if let Some(alasan) = crate::stdlib::zip::alasan_jalur(rel) {
-        return Err(format!("`{}` ditolak: {}", rel.escape_debug(), alasan));
-    }
-    let mut p = PathBuf::from(akar);
-    for (i, b) in inti.split('/').enumerate() {
-        p.push(b);
-        match std::fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_symlink() => {
-                let nama = inti.split('/').take(i + 1).collect::<Vec<_>>().join("/");
-                match std::fs::canonicalize(&p) {
-                    Ok(t) if t.starts_with(&akar_asli) => {}
-                    Ok(_) => return Err(format!("`{}` adalah tautan simbolik ke luar folder dasar", nama)),
-                    Err(_) => return Err(format!("`{}` adalah tautan simbolik yang tujuannya tidak ada", nama)),
-                }
-            }
-            Ok(_) => {}
-            Err(_) => break,
+/// Sistem berkas `jrgc` untuk inti bersama `jalur_inti`.
+struct BerkasJrgc;
+
+impl crate::jalur_inti::Berkas for BerkasJrgc {
+    fn asli(&self, p: &str) -> Result<(String, bool), String> {
+        match std::fs::canonicalize(p) {
+            Ok(t) => { let dir = t.is_dir(); Ok((t.display().to_string(), dir)) }
+            Err(e) => Err(crate::host::galat_io(&e)),
         }
     }
-    Ok(akar.join(inti).display().to_string())
+    fn tautan(&self, p: &str) -> Option<bool> {
+        std::fs::symlink_metadata(p).ok().map(|m| m.file_type().is_symlink())
+    }
+}
+
+pub fn gabung_aman(dasar: &str, rel: &str) -> Result<String, String> {
+    crate::jalur_inti::gabung_aman(dasar, rel, &BerkasJrgc)
 }
 
 #[cfg(test)]
@@ -430,6 +488,9 @@ mod uji {
             assert!(e.contains("tujuannya tidak ada"), "{}", e);
         }
         assert!(gabung_aman(dasar.to_str().unwrap(), "../luar").unwrap_err().contains("`..`"));
+        // AGI-20261119-26: `"/"` dulu jadi `""` sesudah garis miring ekornya dibuang, lalu menjawab `dasar`.
+        assert!(gabung_aman(dasar.to_str().unwrap(), "/").is_err());
+        assert!(gabung_aman(dasar.to_str().unwrap(), "asli/").is_ok());
         let _ = std::fs::remove_dir_all(&akar);
     }
 }

@@ -30,6 +30,14 @@ pub(crate) fn galat_di(pesan: String, span: crate::lexer::Span) -> Signal {
     Signal::RuntimeError(e)
 }
 
+/// Nama tipe tertulis kalau `v` penanda `var x: T` yang belum diisi.
+fn tipe_belum_diisi(v: &Value) -> Option<&str> {
+    match v {
+        Value::Enum { type_name, variant, .. } if type_name == crate::interpreter::TIPE_BELUM_DIISI => Some(variant),
+        _ => None,
+    }
+}
+
 /// Nama akar sebuah jalur target (`x` pada `x[0].a`) beserta lokasinya.
 fn akar_jalur(tgt: &Expr) -> Option<(&str, crate::lexer::Span)> {
     let mut kini = tgt;
@@ -44,6 +52,7 @@ fn akar_jalur(tgt: &Expr) -> Option<(&str, crate::lexer::Span)> {
 
 impl Interpreter {
     pub(crate) fn exec_assign(&mut self, s: &crate::parser::AssignStmt, env: &mut Env) -> EvalResult {
+        // N2 rencana pecahan: sasaran beranotasi `f32` (ditandai pengurai di bawah `JRG_F32=1`) — jalur dingin sendiri.
         if let Some(v) = self.coba_tumbuh_di_tempat(s, env)? { return Ok(v); }
         if let Some(v) = self.coba_ubah_di_tempat(s, env)?   { return Ok(v); }
         if let Some(v) = self.coba_tumbuh_jalur(s, env)?     { return Ok(v); }
@@ -66,6 +75,47 @@ impl Interpreter {
         Ok(Value::Unit)
     }
 
+    /// N2: `x = e` / `x op= e` atas tempat beranotasi `t` (memuat `f32`): nilai barunya disempitkan seperti N1 — literal
+    /// dari teksnya, bulat tak tepat gagal keras di ekspresi nilainya.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn exec_assign_dgn_f32(&mut self, s: &crate::parser::AssignStmt, env: &mut Env) -> EvalResult {
+        match s.bentuk_f32.get() {
+            Some(t) => self.exec_assign_f32(s, t, env),
+            None => self.exec_assign(s, env),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_assign_f32(&mut self, s: &crate::parser::AssignStmt, t: &crate::parser::TypeExpr, env: &mut Env) -> EvalResult {
+        use crate::interpreter::konversi as k;
+        let (tgt, e) = (&s.targets[0], &s.values[0]);
+        // Lokasi galat = seluruh pernyataan, sama dengan LLVM.
+        let galat = |m: String| galat_di(m, s.span);
+        let v = self.eval_expr(e, env)?;
+        if matches!(s.op, AssignOp::Eq) {
+            let v = k::sempitkan_ekspr(e, v, t).map_err(galat)?;
+            return self.assign_target(tgt, AssignOp::Eq, v, env);
+        }
+        // Gabungan: literal kanan berpasangan dengan `f32` (aturan L), hasilnya disempitkan sebelum ditulis.
+        let v = match (k::anotasi_f32(t), k::literal_f32(e)) { (true, Some(f)) => Value::F32(f), _ => v };
+        let v = match (k::anotasi_f128(t), crate::f128::literal(e)) { (true, Some(f)) => Value::F128(f), _ => v };
+        if let Expr::Ident(name, span) = tgt {
+            let cur = env.get_variabel(name).ok_or_else(|| galat_di(env.pesan_sasaran_tugas(name), *span))?;
+            let baru = self.apply_assign_op(s.op.clone(), cur, v)?;
+            let baru = k::sempitkan(baru, t).map_err(galat)?;
+            return self.assign_target(tgt, AssignOp::Eq, baru, env);
+        }
+        let (root, steps) = self.flatten_assign_path(tgt, env)?;
+        let lama = self.tulis_jalur(&root, &steps, None, false, env)?.expect("lintasan ambil selalu membawa nilai lama");
+        let baru = self.apply_assign_op(s.op.clone(), lama, v)
+            .map_err(|g| match steps.last() { Some(l) => beri_span(g, l), None => g })?;
+        let baru = k::sempitkan(baru, t).map_err(galat)?;
+        self.tulis_jalur(&root, &steps, Some(baru), false, env)?;
+        Ok(Value::Unit)
+    }
+
     pub(crate) fn assign_target(&mut self, tgt: &Expr, op: AssignOp, rhs: Value, env: &mut Env) -> EvalResult {
         // Variabel telanjang: jalur paling umum, tidak perlu menyusuri apa pun.
         if let Expr::Ident(name, span) = tgt {
@@ -76,6 +126,9 @@ impl Interpreter {
             let belum = |env: &Env| galat_di(env.pesan_sasaran_tugas(name), *span);
             let new_val = if matches!(op, AssignOp::Eq) { rhs } else {
                 let cur = env.get_variabel(name).ok_or_else(|| belum(env))?;
+                if let Some(t) = tipe_belum_diisi(&cur) {
+                    return Err(galat_di(crate::interpreter::pesan_dibaca_sebelum_diisi(name, t), *span));
+                }
                 // Galat operatornya lahir tanpa lokasi; di VM caret-nya di nama sasarannya.
                 self.apply_assign_op(op, cur, rhs).map_err(|e| match e {
                     Signal::RuntimeError(r) => Signal::RuntimeError(r.fill_span(*span)),
@@ -89,8 +142,13 @@ impl Interpreter {
         // Akar jalur diperiksa DULU, sebelum index mana pun dihitung: `x[f()] = 1` atas `x`
         // yang tidak ada gagal tanpa memanggil `f`, urutan yang sama dengan VM.
         if let Some((akar, span)) = akar_jalur(tgt) {
-            if env.get(akar).is_none() {
-                return Err(galat_di(env.pesan_sasaran_tugas(akar), span));
+            match env.get(akar) {
+                None => return Err(galat_di(env.pesan_sasaran_tugas(akar), span)),
+                // Menulis KE DALAM `var x: T` yang belum diisi membacanya dulu: kalimat yang sama dengan membacanya
+                // (dulu ``enum:belum-diisi` tidak punya field``, nama internal penandanya).
+                Some(v) => if let Some(t) = tipe_belum_diisi(&v) {
+                    return Err(galat_di(crate::interpreter::pesan_dibaca_sebelum_diisi(akar, t), span));
+                },
             }
         }
         // Jalur bersarang: `a[i]`, `p.x`, `grid[0][1]`, `daftar[0].nama`,
@@ -215,10 +273,34 @@ impl Interpreter {
                         None => Value::Nil,
                     }));
                 };
+                // N5: field beranotasi `f32` menyempit saat ditulis (`p.v = d`, `p.v += d`).
+                let baru = if me.ada_struct_f32 { me.sempit_tulis_field(name, nama, baru)? } else { baru };
                 fields.insert(nama.clone(), baru);
             }
             Langkah::Index(ixv, _) => { let wadah = if matches!(kursor, Value::Tuple(_)) { "tuple" } else { "array" };
             match (&mut *kursor, ixv) {
+                // Lajur vektor SIMD (P3): `Arc::make_mut` membelah salinan bersama dulu, aturan lajurnya `Lajur::tulis`.
+                (Value::Vektor(v), Value::Int(i)) => {
+                    let k = match crate::simd::indeks(v.jenis, *i) { Ok(k) => k, Err(m) => return runtime_err!("{}", m) };
+                    let Some(baru) = nilai_baru.take() else {
+                        return Ok(Some(match v.baca(k) {
+                            crate::simd::Skalar::F32(f) => Value::F32(f),
+                            crate::simd::Skalar::F64(f) => Value::Float(f),
+                            crate::simd::Skalar::Bulat(n) => Value::Int(n),
+                            crate::simd::Skalar::Bool(b) => Value::Bool(b),
+                        }));
+                    };
+                    let s = match &baru {
+                        Value::F32(f) => crate::simd::Skalar::F32(*f),
+                        Value::Float(f) => crate::simd::Skalar::F64(*f),
+                        Value::Int(n) => crate::simd::Skalar::Bulat(*n),
+                        Value::Bool(b) => crate::simd::Skalar::Bool(*b),
+                        lain => return runtime_err!("lajur vektor berisi angka, dapat `{}`", lain.type_name()),
+                    };
+                    if let Err(m) = std::sync::Arc::make_mut(v).tulis(k, s) { return runtime_err!("{}", m); }
+                }
+                (Value::Vektor(v), lain) => return runtime_err!("{}",
+                    crate::interpreter::galat_index::tipe_index_salah(v.jenis.nama(), &lain.type_name())),
                 // dict: key apa pun (dipakai bentuk Display-nya), boleh key baru — ini
                 // satu-satunya langkah yang boleh menambah entri.
                 (Value::Struct { fields, .. }, _) => {
@@ -276,28 +358,27 @@ impl Interpreter {
         tgt: &Expr,
         env: &mut Env,
     ) -> Result<(String, Vec<Langkah>), Signal> {
-        let mut steps: Vec<Langkah> = Vec::new();
+        // Jalur dikumpulkan dari luar ke dalam, lalu indeksnya DIHITUNG dari kiri ke kanan seperti tiga mesin lain —
+        // dulu dihitung sambil mengumpulkan, jadi `g[a()][b()]` menjalankan `b()` sebelum `a()` (AGI-20261120-03).
+        let mut jalur: Vec<&Expr> = Vec::new();
         let mut kini = tgt;
         let root = loop {
             match kini {
                 Expr::Ident(name, _) => break name.clone(),
-                Expr::Index { obj, idx, .. } => {
-                    let v = self.eval_expr(idx, env)?;
-                    steps.push(Langkah::Index(v, kini.span()));
-                    kini = obj;
-                }
-                Expr::Field { obj, field, .. } => {
-                    steps.push(Langkah::Field(field.clone(), kini.span()));
-                    kini = obj;
-                }
+                Expr::Index { obj, .. } | Expr::Field { obj, .. } => { jalur.push(kini); kini = obj; }
                 lain => {
                     return runtime_err!("{}", crate::interpreter::pesan_bukan_sasaran(lain));
                 }
             }
         };
-        // Dikumpulkan dari luar ke dalam, jadi dibalik supaya urutannya
-        // sama dengan urutan penulisannya.
-        steps.reverse();
+        let mut steps: Vec<Langkah> = Vec::with_capacity(jalur.len());
+        for e in jalur.into_iter().rev() {
+            match e {
+                Expr::Index { idx, .. } => { let v = self.eval_expr(idx, env)?; steps.push(Langkah::Index(v, e.span())); }
+                Expr::Field { field, .. } => steps.push(Langkah::Field(field.clone(), e.span())),
+                _ => unreachable!("cuma Index/Field yang dikumpulkan"),
+            }
+        }
         Ok((root, steps))
     }
 
