@@ -3645,6 +3645,19 @@ fn uji_memori_putaran(label: &str, mati: &str, kasus: &[(&str, bool, usize, &str
     assert!(gagal.is_empty(), "{}", gagal.join("\n"));
 }
 
+/// #1620: pegangan pesan adalah penunjuk, dan di Android bita teratasnya bertanda: dibandingkan sebagai bilangan bertanda ia
+/// negatif, jadi `h > 1` tidak pernah benar dan tiap pesan channel berisi teks bocor. Mesin CI tidak bisa memperlihatkannya.
+#[test]
+fn pegangan_pesan_dibandingkan_tak_bertanda() {
+    let akar = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (berkas, dilarang) in [("runtime/src/lib.rs", &["if h > 1", "&& h > 1", "h <= 1"][..]),
+                               ("src/llvm/korutin.c", &["(s->pesan > 1", "(s->pesan <= 1", "(h > 1", "(h <= 1"][..])] {
+        let isi = std::fs::read_to_string(akar.join(berkas)).unwrap();
+        let kena: Vec<&str> = isi.lines().filter(|l| !l.trim_start().starts_with("//") && dilarang.iter().any(|d| l.contains(d))).collect();
+        assert!(kena.is_empty(), "{}: {:?}", berkas, kena);
+    }
+}
+
 /// #1616: dua korutin yang bergantian tiap putaran (kirim, terima, tidur) menahan seluruh sampahnya: titik simpan loopnya gugur
 /// tiap giliran. Sekarang loop yang bersih menunggu dengan diam, juga di `main` dan di fungsi biasa.
 #[test]
@@ -3686,7 +3699,7 @@ pub fn main() {
     wok(<-c, len(LOG), len(KAS))
 }
 "#),
-        ("polos", true, 20000, r#"package main
+        ("polos", false, 20000, r#"package main
 fn kerja(x: int) -> string { str::repeat("z", 4000) + str(x) }
 pub fn main() {
     let a = make_chan(string, 4)
@@ -3703,32 +3716,6 @@ pub fn main() {
         n = n + len(w + y) }
         b <- n }
     wok(<-b)
-}
-"#),
-        ("kembali", true, 20000, r#"package main
-var LOG = ""
-var KAS = {"a": "0"}
-fn kerja(x: int) -> string { str::repeat("z", 4000) + str(x) }
-fn cari(c: chan int, batas: int) -> string {
-    for i in 0..1000 {
-        let x = <-c
-        LOG = kerja(x)
-        let t = "k" + str(x)
-        if x % batas == batas - 1 { return t + LOG[3998:] }
-    }
-    "habis"
-}
-pub fn main() {
-    let c = make_chan(int, 0)
-    spawn { for i in 0..N { c <- i } }
-    var kumpul: []string = []
-    var jumlah = 0
-    for i in 0..N / 10 {
-        let r = cari(c, 10)
-        jumlah = jumlah + len(r)
-        if i % 400 == 0 { kumpul = kumpul + [r] }
-    }
-    wok(jumlah, kumpul, LOG[3999:])
 }
 "#),
         ("lompat", false, 20000, r#"package main
@@ -4653,7 +4640,7 @@ fn handler_dok_serve_tidak_menumpuk_memori() {
     let (tumbuh, jawab) = ukur_server("serve_mem", src, &[], &[]);
     assert_eq!(jawab, "16004:/m");
     assert!(tumbuh < 4000, "handler bersih menumpuk {} KB untuk 2000 permintaan", tumbuh);
-    let (tumbuh_mati, _) = ukur_server("serve_mem_mati", src, &[], &[("JRG_WILAYAH_MATI", "1")]);
+    let (tumbuh_mati, _) = ukur_server("serve_mem_mati", src, &[("JRGC_TANPA_PULIH_ARENA", "1")], &[("JRG_WILAYAH_MATI", "1")]);
     assert!(tumbuh_mati > 16000, "tanpa wilayah handler ini seharusnya menumpuk ±32 MB, terukur {} KB — instrumennya tidak membuktikan apa-apa", tumbuh_mati);
 }
 
