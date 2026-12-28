@@ -509,6 +509,8 @@ impl Codegen {
             (JrgType::Array(_, 0), JrgType::Array(..) | JrgType::Slice(_)) => false,
             (JrgType::Array(x, _) | JrgType::Slice(x), JrgType::Array(y, _) | JrgType::Slice(y)) => Self::jenis_lain(x, y, true),
             (JrgType::Tuple(x), JrgType::Tuple(y)) => x.len() != y.len() || x.iter().zip(y).any(|(x, y)| Self::jenis_lain(x, y, true)),
+            // Instans generik lain (`[a] == [b]` atas `Some(1)`/`Some("x")`): tidak bisa saling menempati (#1628).
+            (JrgType::Enum(x), JrgType::Enum(y)) | (JrgType::Struct(x), JrgType::Struct(y)) if dalam && x != y => true,
             _ => (dalam && ((a.is_int() && b.is_float()) || (a.is_float() && b.is_int())))
                 || Self::banding_beda_golongan(&BinaryOp::Eq, a, b).is_some(),
         }

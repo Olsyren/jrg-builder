@@ -66,7 +66,12 @@ impl Codegen {
             let bertag = matches!(&t, Some(JrgType::Slice(e) | JrgType::Dict(e)) if **e == JrgType::Any);
             if n == nama && (g == JrgType::Any || !bertag) { t = Some(g); }
         }
-        t
+        // Larik di dalam tuple tumbuh seperti di `var a = (0, [])` (`codegen_var`).
+        t.or_else(|| match self.tipe_ekspresi(awal, &lokal, &subst, "")? {
+            JrgType::Tuple(ts) if ts.iter().any(|t| matches!(t, JrgType::Array(..))) =>
+                Some(JrgType::Tuple(ts.iter().map(super::codegen_any::luruh).collect())),
+            _ => None,
+        })
     }
 
     fn hof(&mut self, obj: &Val, elem: &JrgType, method: &str, args: &[Expr], span: Span)
