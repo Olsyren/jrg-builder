@@ -1546,7 +1546,7 @@ static mut PANIK_SEMUA: Vec<(usize, Panik)> = Vec::new();
 /// Situs galat badan Future/Task, dititipkan `mati` ke pengambil hasilnya (yang jalan di korutin lain).
 static mut SITUS_TITIP: i32 = 0;
 
-extern "C" { fn jrg_ko_id() -> usize; }
+extern "C" { fn jrg_ko_id() -> usize; fn jrg_ko_jinak_gugur(); }
 
 /// Korutin `id` selesai: status paniknya dibuang (dulu satu entri per korutin selamanya, dan alamat catatan korutin
 /// yang dilepas bisa dipakai ulang korutin baru, yang lalu mewarisi status lama).

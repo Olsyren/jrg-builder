@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use super::codegen::Codegen;
 use super::types::JrgType;
 use crate::interpreter::capture::kumpul_nama_blok;
+use crate::lexer::Span;
 use crate::parser::*;
 
 /// Keadaan analisis badan `spawn` atau loop jinak yang sedang dipancarkan.
