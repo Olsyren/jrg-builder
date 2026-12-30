@@ -4904,6 +4904,17 @@ fn jalan_tanpa_o_tidak_berbagi_a_out() {
     assert!(mulai.elapsed().as_secs() < 30, "programnya tetap jalan sesudah jrgc dihentikan");
     assert!(sisa().is_empty(), "tertinggal: {:?}", sisa());
 
+    // Dihentikan selagi masih mengompilasi: foldernya sudah ada, programnya belum.
+    for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let mut a = jalan("lama.jrg").spawn().unwrap();
+        while sisa().is_empty() && a.try_wait().unwrap().is_none() { std::thread::sleep(std::time::Duration::from_millis(1)); }
+        // SAFETY: cuma mengirim sinyal ke anak yang belum ditunggu.
+        unsafe { libc::kill(a.id() as i32, s); }
+        let o = a.wait_with_output().unwrap();
+        assert_eq!((o.status.signal(), String::from_utf8_lossy(&o.stderr).as_ref()), (Some(s), ""));
+        assert!(sisa().is_empty(), "tertinggal: {:?}", sisa());
+    }
+
     // Dengan `--no-run` hasilnya memang diminta: tetap `a.out` di folder kerja.
     assert!(jalan("p0.jrg").arg("--no-run").output().unwrap().status.success());
     assert_eq!(String::from_utf8_lossy(&Command::new(dir.join("a.out")).output().unwrap().stdout), "program 0\n");

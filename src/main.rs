@@ -546,6 +546,7 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
         // Hasil yang cuma untuk dijalankan tinggal di folder sementara: `a.out` bersama membuat dua `jrgc` di satu folder
         // saling menjalankan programnya, dan menimpa `a.out` milik pemakai (#1614).
         let sementara = if cli.output.is_none() && !cli.no_run && cli.target.is_none() {
+            tangkap_sinyal();
             Some(FolderSementara(jrgc::host::dir_sementara("jrgc-jalan")
                 .map_err(|e| vec![format!("jrgc: gagal membuat folder sementara: {}", crate::host::galat_io(&e))])?))
         } else { None };
@@ -553,8 +554,13 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
             Some(d) => d.0.join("a.out"),
             None => cli.output.clone().unwrap_or_else(|| "a.out".into()),
         };
-        let binary = llvm::compile_ir_to_native(&ir, &keluaran, &native_options, cli.verbose)
-            .map_err(|e| vec![format!("jrgc: {}", e)])?;
+        let binary = llvm::compile_ir_to_native(&ir, &keluaran, &native_options, cli.verbose);
+        // Ctrl-C atau `kill` selagi mengompilasi baru ditindak di sini, sesudah foldernya dihapus.
+        if sementara.is_some() && sinyal_diterima() != 0 {
+            drop(sementara);
+            mati_oleh(sinyal_diterima());
+        }
+        let binary = binary.map_err(|e| vec![format!("jrgc: {}", e)])?;
 
         if cli.no_run {
             jrgc::ecetak_t!("[jrgc] native binary: {}", binary.display());
@@ -583,7 +589,12 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
         // `keluar` tidak menjalankan `Drop`: folder sementaranya dihapus di sini.
         drop(sementara);
         match status {
-            Ok(s) => { ikut_mati(&s); keluar(kode_anak_native(s, batas)) }
+            Ok(s) => {
+                // Skrip shell yang memanggil `jrgc` berhenti oleh Ctrl-C cuma kalau `jrgc` juga mati oleh sinyal itu.
+                #[cfg(unix)]
+                if std::os::unix::process::ExitStatusExt::signal(&s) == Some(sinyal_diterima()) { mati_oleh(sinyal_diterima()) }
+                keluar(kode_anak_native(s, batas))
+            }
             Err(e) => return Err(vec![format!("jrgc: gagal menjalankan {}: {}{}", run_path.display(), crate::host::galat_io(&e),
                 if terlarang {
                     "\n  bantuan: folder sementaranya mungkin melarang program jalan (`noexec`); tulis `-o nama`, atau arahkan TMPDIR ke folder lain"
@@ -713,24 +724,23 @@ impl Drop for FolderSementara {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
-/// Program yang sedang ditunggu dan sinyal terakhir yang diteruskan kepadanya.
+/// Program yang sedang ditunggu (0: belum ada) dan sinyal berhenti terakhir yang diterima `jrgc` (0: tidak ada).
 #[cfg(unix)]
 static ANAK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
-#[cfg(unix)]
-static DITERUSKAN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static DITERIMA: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-/// `status()` yang meneruskan Ctrl-C, `kill` dan terminal yang ditutup ke programnya, lalu menunggunya: tanpa itu `jrgc`
-/// mati lebih dulu dan folder sementaranya tertinggal.
-fn jalankan_sampai_selesai(perintah: &mut process::Command) -> std::io::Result<process::ExitStatus> {
-    #[cfg(unix)]
-    use std::sync::atomic::Ordering::Relaxed;
-    // Dipasang SEBELUM programnya lahir: `kill` yang datang di antaranya dulu mematikan `jrgc` saja dan programnya yatim.
+fn sinyal_diterima() -> i32 { DITERIMA.load(std::sync::atomic::Ordering::SeqCst) }
+
+/// Ctrl-C, `kill` dan terminal yang ditutup dicatat dan diteruskan ke programnya: tanpa itu `jrgc` mati lebih dulu dan
+/// folder sementaranya tertinggal. Dipasang sebelum foldernya dibuat.
+fn tangkap_sinyal() {
     #[cfg(unix)]
     {
+        use std::sync::atomic::Ordering::SeqCst;
         // Cuma atomik dan `kill`: aman dipanggil dari penangan sinyal.
         extern "C" fn teruskan(sinyal: libc::c_int) {
-            DITERUSKAN.store(sinyal, Relaxed);
-            let anak = ANAK.load(Relaxed);
+            DITERIMA.store(sinyal, SeqCst);
+            let anak = ANAK.load(SeqCst);
             if anak > 0 { unsafe { libc::kill(anak, sinyal); } }
         }
         for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
@@ -738,33 +748,31 @@ fn jalankan_sampai_selesai(perintah: &mut process::Command) -> std::io::Result<p
             unsafe { if libc::signal(s, teruskan as extern "C" fn(libc::c_int) as libc::sighandler_t) == libc::SIG_IGN { libc::signal(s, libc::SIG_IGN); } }
         }
     }
+}
+
+/// `status()` yang programnya menerima sinyal dari `tangkap_sinyal`.
+fn jalankan_sampai_selesai(perintah: &mut process::Command) -> std::io::Result<process::ExitStatus> {
     let mut anak = perintah.spawn()?;
     #[cfg(unix)]
     {
-        ANAK.store(anak.id() as i32, Relaxed);
-        // Sinyal yang datang selagi programnya belum tercatat.
-        let tertunda = DITERUSKAN.load(Relaxed);
-        // SAFETY: anaknya belum ditunggu, jadi nomornya masih miliknya.
-        if tertunda != 0 { unsafe { libc::kill(anak.id() as i32, tertunda); } }
+        ANAK.store(anak.id() as i32, std::sync::atomic::Ordering::SeqCst);
+        // Yang datang sebelum nomornya tercatat belum diteruskan. SAFETY: anaknya belum ditunggu, jadi nomornya masih miliknya.
+        if sinyal_diterima() != 0 { unsafe { libc::kill(anak.id() as i32, sinyal_diterima()); } }
     }
     let status = anak.wait();
     #[cfg(unix)]
-    ANAK.store(0, Relaxed);
+    ANAK.store(0, std::sync::atomic::Ordering::SeqCst);
     status
 }
 
-/// Program yang mati oleh sinyal yang juga diterima `jrgc`: `jrgc` ikut mati oleh sinyal itu, jadi skrip shell yang
-/// memanggilnya berhenti oleh Ctrl-C seperti biasa.
-fn ikut_mati(s: &process::ExitStatus) {
+/// Berhenti oleh sinyal yang sama dengan yang diterima.
+fn mati_oleh(sinyal: i32) -> ! {
+    jrgc::host::siram();
+    crate::term::pulihkan();
+    // SAFETY: mengembalikan tindakan bawaan lalu mengirim sinyalnya ke diri sendiri.
     #[cfg(unix)]
-    if let Some(n) = std::os::unix::process::ExitStatusExt::signal(s).filter(|n| *n == DITERUSKAN.load(std::sync::atomic::Ordering::Relaxed)) {
-        jrgc::host::siram();
-        crate::term::pulihkan();
-        // SAFETY: mengembalikan tindakan bawaan lalu mengirim sinyalnya ke diri sendiri.
-        unsafe { libc::signal(n, libc::SIG_DFL); libc::raise(n); }
-    }
-    #[cfg(not(unix))]
-    let _ = s;
+    unsafe { libc::signal(sinyal, libc::SIG_DFL); libc::raise(sinyal); }
+    process::exit(128 + sinyal)
 }
 
 /// Kode keluar biner `--emit-llvm`. Mati oleh sinyal dulu jadi 1 tanpa pesan; sekarang 128+N seperti shell,
