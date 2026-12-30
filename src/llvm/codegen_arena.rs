@@ -25,7 +25,8 @@ const DOK_MURNI: &[&str] = &["text", "html", "binary", "json_response", "respons
 /// Method HOF atas wadah bertipe pasti: hasilnya nilai baru, callback-nya diperiksa sebagai argumen (closure lewat
 /// penjaga program). Dulu loop `xs.map(|x| ..)` tak pernah dipulihkan (30 rb → 120 rb putaran: 16 → 60 MB).
 pub(crate) const HOF_WADAH: &[&str] = &["map", "filter", "reduce", "fold", "any", "all", "find", "each", "count_if", "flat_map",
-    "sort_by", "sort_by_key", "zip_with", "find_index", "take_while", "skip_while", "partition", "group_by", "min_by", "max_by"];
+    "sort_by", "sort_by_key", "zip_with", "find_index", "take_while", "skip_while", "partition", "group_by", "min_by", "max_by",
+    "map_err", "and_then"];
 
 /// Bawaan yang MENAMPILKAN argumennya (bisa memanggil `to_string` milik program).
 const MERENDER: &[&str] = &["str", "wok", "wok_", "eprint", "panik", "str::format", "str::pad_left", "str::pad_right", "str::center",
@@ -43,11 +44,12 @@ const OPERASI_WADAH: &[&str] = &["push", "pop", "concat", "reverse", "sort", "so
     "take", "skip", "drop", "chunks", "windows", "dedup", "unique", "flatten", "zip", "enumerate", "rotate", "rotate_left",
     "rotate_right", "fill", "repeat", "product", "mean", "median", "min", "max", "sum", "contains", "index_of", "first", "last",
     "get", "get_or", "has", "keys", "values", "len", "is_empty", "union", "intersect", "difference", "merge", "new",
-    "from_pairs", "unwrap", "unwrap_or", "is_some", "is_none", "is_ok", "is_err", "join"];
+    "from_pairs", "unwrap", "unwrap_or", "is_some", "is_none", "is_ok", "is_err", "join", "unwrap_err", "expect", "ok", "err"];
 /// Method yang cuma dimiliki wadah nilai: tak ada pegangan (channel, `Atomic`, `Mutex`, kanvas, `Ptr`) yang menyimpan lewat
 /// nama ini, jadi boleh juga atas penerima yang tipenya tidak diketahui (`self.xs.push(..)`).
 const METODE_LARIK: &[&str] = &["push", "concat", "sort", "sort_desc", "insert", "chunks", "windows", "dedup", "unique", "flatten",
-    "zip", "enumerate", "take", "skip", "drop", "product", "mean", "median", "union", "intersect", "difference", "unwrap"];
+    "zip", "enumerate", "take", "skip", "drop", "product", "mean", "median", "union", "intersect", "difference", "unwrap",
+    "unwrap_err", "expect", "ok", "err"];
 /// Method milik program yang dipanggil operator atau tampilan (`interpreter::operator`, hook `to_string`).
 const HOOK: &[&str] = &["to_string", "add", "sub", "mul", "div", "rem", "pow", "bit_and", "bit_or", "bit_xor", "shl",
     "shr", "neg", "not", "bit_not", "eq", "cmp"];
@@ -119,6 +121,8 @@ impl Codegen {
     fn tipe_penerima(&mut self, obj: &Expr) -> Option<JrgType> {
         if let Some(t) = self.peek_badan(obj) { return Some(t); }
         match obj {
+            // `var` modul (#1626); nama yang diikat badan yang diperiksa membayanginya.
+            Expr::Ident(n, _) if !self.tipe_lokal_badan.contains_key(n) => self.tipe_luar(n),
             // Literal larik selalu wadah, walau jenis elemennya (struct) tak terbaca penebak tipe.
             Expr::Array { .. } | Expr::ArrayRepeat { .. } => Some(JrgType::Slice(Box::new(JrgType::Any))),
             Expr::Method { obj: o, method: m, .. } if matches!(m.as_str(), "map" | "filter" | "flat_map" | "sort_by"
@@ -143,6 +147,7 @@ impl Codegen {
                         // `let c = make_chan(T, n)`: tipe elemennya tertulis, sama pastinya dengan anotasi.
                         let ty = match (&l.ty, &*l.init) {
                             (None, Expr::MakeChan { ty, .. }) => self.tipe_dari_anotasi(ty, &Default::default()).map(|t| JrgType::Chan(Box::new(t))),
+                            (None, Expr::Call { func, .. }) if self.chan_bawaan(func) => Some(JrgType::Chan(Box::new(JrgType::Any))),
                             _ => tipe(&l.ty),
                         };
                         keluar.push((n, ty));
@@ -161,6 +166,13 @@ impl Codegen {
                 _ => {}
             }
         }
+    }
+
+    /// `Chan::new` / `chan::make` milik bahasa: tanpa anotasi isinya bertag (`chan_bertag`).
+    fn chan_bawaan(&self, func: &Expr) -> bool {
+        matches!(func, Expr::PathExpr { segments, .. } if matches!(segments.as_slice(), [ns, f]
+            if ((ns == "Chan" && f == "new") || (ns == "chan" && f == "make"))
+                && self.unit_alias(ns).is_none() && !self.tables.impls.contains_key(ns.as_str())))
     }
 
     /// Apakah badan ini MUNGKIN mengalokasi di arena? Yang pasti tidak: angka, perbandingan, baca indeks, `len`,
@@ -556,8 +568,8 @@ impl Codegen {
             // putaran membatalkan evakuasi (`jrg_evak_cek`).
             Expr::Closure { params, body, .. } => self.closure_di_badan_bersih(params, body),
             // Kirim/terima (arena-rancangan E5b): yang lewat bukan penunjuk ke arena siapa pun — angka disalin bita,
-            // penyangga dikirim sebagai pesan bersalinan sendiri. Nilai yang bisa jatuh ke kirim-asli (closure,
-            // bertag) tetap ditolak, juga `select`; `make_chan`/`spawn` di badan menuntut mode sepi (`pakai_ko`).
+            // penyangga dikirim sebagai pesan bersalinan sendiri. `select` ditolak; `make_chan`/`spawn` di badan dan isi
+            // bertag menuntut mode sepi (`pakai_ko`).
             Expr::Send { chan, val, .. } => self.chan_aman_dipulihkan(chan) && self.expr_bersih(chan) && self.expr_bersih(val),
             Expr::Recv { chan, .. } => self.chan_aman_dipulihkan(chan) && self.expr_bersih(chan),
             Expr::MakeChan { cap, .. } => { self.pakai_ko = true; cap.as_ref().map_or(true, |c| self.expr_bersih(c)) }
@@ -589,9 +601,12 @@ impl Codegen {
     }
 
     /// `evakuabel` menolak elemen berisi pegangan (channel lewat channel): channel buatan putaran ini bisa lolos lewat sana.
+    /// Isi bertag atau berfungsi bisa terkirim apa adanya: `jrg_pesan_selesai` menaikkan lantai tetap ke atasnya, dan karena
+    /// wilayah pribadi dikosongkan tanpa melihat lantai, badan seperti itu cuma dipulihkan dalam mode sepi (#1617).
     fn chan_aman_dipulihkan(&mut self, chan: &Expr) -> bool {
         let Some(JrgType::Chan(e)) = self.peek_badan(chan) else { return false };
-        self.evakuabel(&e) && (!self.perlu_jelajah(&e) || self.chan_berpesan(&e) && !self.ada_fn_atau_bertag(&e))
+        if self.ada_fn_atau_bertag(&e) { self.pakai_ko = true; }
+        self.evakuabel(&e)
     }
 
     /// Memuat nilai fungsi atau nilai bertag di kedalaman mana pun (penyalinan pesannya bisa jatuh ke kirim-asli).
@@ -620,6 +635,10 @@ impl Codegen {
             && !self.tipe_lokal_badan.contains_key(n) && !self.tangkap_milik_program()) {
             self.pakai_ko = true;
             return args.iter().all(|a| self.arg_hof_bersih(a)) && self.penjaga_program();
+        }
+        // `arr::map(xs, |x| ..)`: aturan yang sama dengan `xs.map(|x| ..)` (#1626).
+        if super::codegen_arena_penjaga::hof_larik(func).is_some() && self.arr_bawaan() {
+            return !self.ada_hook() && args.iter().all(|a| self.arg_hof_bersih(a));
         }
         if !args.iter().all(|a| self.expr_bersih(a)) { return false; }
         match func {
@@ -693,7 +712,7 @@ impl Codegen {
                 if self.unit_alias(ns).is_none() {
                     match nama.as_str() {
                         "Atomic::new" => return true,
-                        "Mutex::new" => { self.pakai_ko = true; return true; }
+                        "Mutex::new" | "Chan::new" | "chan::make" => { self.pakai_ko = true; return true; }
                         // Isi sel tinggal di luar arena (#1549); menunggu `ptr::update` korutin lain bisa memindah giliran.
                         "ptr::new" | "ptr::null" | "ptr::is_null" | "ptr::addr" | "ptr::get" | "ptr::deref" | "ptr::set"
                             | "ptr::free" | "ptr::inc" | "ptr::dec" => { self.pakai_ko = true; return true; }
@@ -877,6 +896,13 @@ impl Codegen {
     /// Badan loop, dengan pemulihan arena kalau `badan_bisa_dipulihkan`. Dipanggil sesudah `LoopCtx`-nya didorong:
     /// ujung badan dan `continue` lewat satu blok pemulih, yang ditulis terakhir supaya daftar kapasitasnya lengkap.
     pub(crate) fn badan_loop(&mut self, body: &Block) -> Result<(), String> {
+        let jinak = self.masuk_putaran_jinak();
+        let hasil = self.badan_loop_isi(body);
+        if jinak { self.selesai_putaran_jinak(); }
+        hasil
+    }
+
+    fn badan_loop_isi(&mut self, body: &Block) -> Result<(), String> {
         if log_pulih() { LOG_PULIH.with(|l| l.borrow_mut().0.clear()); }
         if !self.badan_bisa_dipulihkan(body) {
             return match self.pembawa_loop(body) {
@@ -976,6 +1002,7 @@ impl Codegen {
 
     /// `return` dari dalam putaran berwilayah: hasilnya bisa tinggal di wilayah, jadi wilayahnya diadopsi.
     pub(crate) fn lepas_wilayah_saat_kembali(&mut self) {
+        self.tinggalkan_putaran_jinak(None);
         let mut slot: Vec<String> = self.wilayah_aktif.values().filter(|s| self.slot_wilayah_sini(s)).cloned().collect();
         slot.sort();
         for s in slot { self.emit(format!("call void @jrg_wil_lepas(ptr {})", s)); }
@@ -983,6 +1010,7 @@ impl Codegen {
 
     /// `break`/`continue` berlabel melompati putaran berwilayah: putaran itu berakhir, wilayahnya dikosongkan.
     pub(crate) fn tutup_wilayah_dilompati(&mut self, sasaran: usize) {
+        self.tinggalkan_putaran_jinak(Some(sasaran));
         let mut slot: Vec<String> = self.wilayah_aktif.iter().filter(|(d, s)| **d > sasaran && self.slot_wilayah_sini(s))
             .map(|(_, s)| s.clone()).collect();
         slot.sort();

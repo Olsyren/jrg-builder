@@ -201,10 +201,10 @@ struct Cli {
 
     // ── Kompilasi native ────────────────────────────────────────────────
     // Disembunyikan dari `-h`: 15 tombol yang cuma berarti bersama `--emit-llvm`.
-    /// Nama berkas hasil --emit-llvm
-    #[arg(short = 'o', long = "output", default_value = "a.out",
+    /// Nama berkas hasil --emit-llvm (tanpa ini cuma dijalankan; dengan --no-run atau --target: a.out)
+    #[arg(short = 'o', long = "output",
           hide_short_help = true, help_heading = "Kompilasi native (--emit-llvm)")]
-    output: PathBuf,
+    output: Option<PathBuf>,
 
     /// Level optimisasi 0-3 (bawaan 3; dengan `-g` 0)
     #[arg(short = 'O',
@@ -449,10 +449,9 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
         jrgc::putar::catat("LLVM IR", format!("{} {}", ir.lines().count(), pilih("baris", "lines")));
 
         if cli.emit_wasm {
-            // `-o` bawaan (`a.out`) jadi `<nama-sumber>.wasm` di folder kerja.
-            let berkas = if cli.output == std::path::Path::new("a.out") {
-                PathBuf::from(std::path::Path::new(nama).file_stem().unwrap_or_default()).with_extension("wasm")
-            } else { cli.output.clone() };
+            // Tanpa `-o`: `<nama-sumber>.wasm` di folder kerja.
+            let berkas = cli.output.clone().unwrap_or_else(||
+                PathBuf::from(std::path::Path::new(nama).file_stem().unwrap_or_default()).with_extension("wasm"));
             jrgc::wasm::kompilasi(&ir, &berkas, cli.verbose).map_err(|e| vec![format!("jrgc: --emit-wasm: {}", e)])?;
             if cli.no_run {
                 jrgc::ecetak_t!("[jrgc] wasm: {} (jalankan: node {})", berkas.display(), jrgc::wasm::pemuat_untuk(&berkas).display());
@@ -463,10 +462,9 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
         }
 
         if cli.bebas {
-            // `-o` bawaan (`a.out`) jadi `<nama-sumber>.elf` di folder kerja.
-            let berkas = if cli.output == std::path::Path::new("a.out") {
-                PathBuf::from(std::path::Path::new(nama).file_stem().unwrap_or_default()).with_extension("elf")
-            } else { cli.output.clone() };
+            // Tanpa `-o`: `<nama-sumber>.elf` di folder kerja.
+            let berkas = cli.output.clone().unwrap_or_else(||
+                PathBuf::from(std::path::Path::new(nama).file_stem().unwrap_or_default()).with_extension("elf"));
             jrgc::bebas::kompilasi(&ir, &berkas, cli.berkas.as_deref(), cli.verbose).map_err(|e| vec![format!("jrgc: --bebas: {}", e)])?;
             if let Some(img) = &cli.img {
                 jrgc::bebas::buat_img(&berkas, img, cli.verbose).map_err(|e| vec![format!("jrgc: --img: {}", e)])?;
@@ -499,11 +497,10 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
             return Ok(());
         }
 
-        let is_ll_text = cli.output.extension().map(|e| e.eq_ignore_ascii_case("ll")).unwrap_or(false);
-        if is_ll_text {
-            std::fs::write(&cli.output, &ir)
-                .map_err(|e| vec![format!("jrgc: gagal menulis {}: {}", cli.output.display(), crate::host::galat_io(&e))])?;
-            jrgc::ecetak_t!("[jrgc] LLVM IR ditulis ke {}", cli.output.display());
+        if let Some(ll) = cli.output.as_ref().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ll"))) {
+            std::fs::write(ll, &ir)
+                .map_err(|e| vec![format!("jrgc: gagal menulis {}: {}", ll.display(), crate::host::galat_io(&e))])?;
+            jrgc::ecetak_t!("[jrgc] LLVM IR ditulis ke {}", ll.display());
             return Ok(());
         }
 
@@ -546,7 +543,17 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
             },
             pgo,
         };
-        let binary = llvm::compile_ir_to_native(&ir, &cli.output, &native_options, cli.verbose)
+        // Hasil yang cuma untuk dijalankan tinggal di folder sementara: `a.out` bersama membuat dua `jrgc` di satu folder
+        // saling menjalankan programnya, dan menimpa `a.out` milik pemakai (#1614).
+        let sementara = if cli.output.is_none() && !cli.no_run && cli.target.is_none() {
+            Some(FolderSementara(jrgc::host::dir_sementara("jrgc-jalan")
+                .map_err(|e| vec![format!("jrgc: gagal membuat folder sementara: {}", crate::host::galat_io(&e))])?))
+        } else { None };
+        let keluaran = match &sementara {
+            Some(d) => d.0.join("a.out"),
+            None => cli.output.clone().unwrap_or_else(|| "a.out".into()),
+        };
+        let binary = llvm::compile_ir_to_native(&ir, &keluaran, &native_options, cli.verbose)
             .map_err(|e| vec![format!("jrgc: {}", e)])?;
 
         if cli.no_run {
@@ -571,10 +578,16 @@ fn run_sumber(nama: &str, src: String, dir: PathBuf, cli: &Cli) -> Result<(), Ve
         // Biner memilih bahasa galatnya sendiri; yang dijalankan `jrgc` mengikuti pilihan jalan ini (`--bahasa`).
         perintah.env("JRG_BAHASA", jrgc::terjemah::aktif().kode());
         let batas = batas_memori_anak(&mut perintah).map_err(|e| vec![e])?;
-        let status = perintah.status();
+        let status = if sementara.is_some() { jalankan_sampai_selesai(&mut perintah) } else { perintah.status() };
+        let terlarang = sementara.is_some() && matches!(&status, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied);
+        // `keluar` tidak menjalankan `Drop`: folder sementaranya dihapus di sini.
+        drop(sementara);
         match status {
-            Ok(s) => keluar(kode_anak_native(s, batas)),
-            Err(e) => return Err(vec![format!("jrgc: gagal menjalankan {}: {}", run_path.display(), crate::host::galat_io(&e))]),
+            Ok(s) => { ikut_mati(&s); keluar(kode_anak_native(s, batas)) }
+            Err(e) => return Err(vec![format!("jrgc: gagal menjalankan {}: {}{}", run_path.display(), crate::host::galat_io(&e),
+                if terlarang {
+                    "\n  bantuan: folder sementaranya mungkin melarang program jalan (`noexec`); tulis `-o nama`, atau arahkan TMPDIR ke folder lain"
+                } else { "" })]),
         }
     }
 
@@ -660,7 +673,7 @@ fn sebagai(peran: &str, a: Vec<String>) -> Option<Vec<String>> {
 }
 
 /// `JRGC_BATAS_MEMORI=<MiB>`: ruang alamat paling besar untuk biner yang dijalankan `--emit-llvm` (`RLIMIT_AS`,
-/// cuma anaknya). Nilai yang bukan bilangan MiB positif DITOLAK, tidak diabaikan.
+/// di Android `RLIMIT_DATA`; cuma anaknya). Nilai yang bukan bilangan MiB positif DITOLAK, tidak diabaikan.
 fn batas_memori_anak(perintah: &mut process::Command) -> Result<Option<u64>, String> {
     let teks = std::env::var("JRGC_BATAS_MEMORI").unwrap_or_default();
     if teks.trim().is_empty() { return Ok(None); }
@@ -673,13 +686,15 @@ fn batas_memori_anak(perintah: &mut process::Command) -> Result<Option<u64>, Str
         #[cfg(not(target_os = "macos"))] type Rlim = std::ffi::c_ulong;
         #[repr(C)] struct Rlimit { cur: Rlim, max: Rlim }
         extern "C" { fn setrlimit(sumber: i32, batas: *const Rlimit) -> i32; }
-        const RLIMIT_AS: i32 = if cfg!(target_os = "macos") { 5 } else { 9 };
+        // Android: pengalokasinya memesan bergiga-giga ruang alamat kosong sebelum `main`, jadi `RLIMIT_AS` mematikan program
+        // apa pun; yang dibatasi di sana memori data yang bisa ditulis (`RLIMIT_DATA`, #1621).
+        const BATAS: i32 = if cfg!(target_os = "macos") { 5 } else if cfg!(target_os = "android") { 2 } else { 9 };
         let bait = (mib as u128 * 1024 * 1024).min(Rlim::MAX as u128) as Rlim;
         // Cuma `setrlimit` di antara fork dan exec: aman dipanggil di sana (async-signal-safe).
         unsafe {
             perintah.pre_exec(move || {
                 let b = Rlimit { cur: bait, max: bait };
-                if setrlimit(RLIMIT_AS, &b) != 0 { return Err(std::io::Error::last_os_error()); }
+                if setrlimit(BATAS, &b) != 0 { return Err(std::io::Error::last_os_error()); }
                 Ok(())
             });
         }
@@ -690,6 +705,66 @@ fn batas_memori_anak(perintah: &mut process::Command) -> Result<Option<u64>, Str
         let _ = perintah;
         Err(format!("jrgc: JRGC_BATAS_MEMORI ({} MiB) belum didukung di sistem ini", mib))
     }
+}
+
+/// Folder sementara yang dihapus di jalur mana pun `run_sumber` pulang.
+struct FolderSementara(PathBuf);
+impl Drop for FolderSementara {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+/// Program yang sedang ditunggu dan sinyal terakhir yang diteruskan kepadanya.
+#[cfg(unix)]
+static ANAK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+#[cfg(unix)]
+static DITERUSKAN: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// `status()` yang meneruskan Ctrl-C, `kill` dan terminal yang ditutup ke programnya, lalu menunggunya: tanpa itu `jrgc`
+/// mati lebih dulu dan folder sementaranya tertinggal.
+fn jalankan_sampai_selesai(perintah: &mut process::Command) -> std::io::Result<process::ExitStatus> {
+    #[cfg(unix)]
+    use std::sync::atomic::Ordering::Relaxed;
+    // Dipasang SEBELUM programnya lahir: `kill` yang datang di antaranya dulu mematikan `jrgc` saja dan programnya yatim.
+    #[cfg(unix)]
+    {
+        // Cuma atomik dan `kill`: aman dipanggil dari penangan sinyal.
+        extern "C" fn teruskan(sinyal: libc::c_int) {
+            DITERUSKAN.store(sinyal, Relaxed);
+            let anak = ANAK.load(Relaxed);
+            if anak > 0 { unsafe { libc::kill(anak, sinyal); } }
+        }
+        for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: penangan di atas aman; sinyal yang memang diabaikan (`nohup`) tetap diabaikan.
+            unsafe { if libc::signal(s, teruskan as extern "C" fn(libc::c_int) as libc::sighandler_t) == libc::SIG_IGN { libc::signal(s, libc::SIG_IGN); } }
+        }
+    }
+    let mut anak = perintah.spawn()?;
+    #[cfg(unix)]
+    {
+        ANAK.store(anak.id() as i32, Relaxed);
+        // Sinyal yang datang selagi programnya belum tercatat.
+        let tertunda = DITERUSKAN.load(Relaxed);
+        // SAFETY: anaknya belum ditunggu, jadi nomornya masih miliknya.
+        if tertunda != 0 { unsafe { libc::kill(anak.id() as i32, tertunda); } }
+    }
+    let status = anak.wait();
+    #[cfg(unix)]
+    ANAK.store(0, Relaxed);
+    status
+}
+
+/// Program yang mati oleh sinyal yang juga diterima `jrgc`: `jrgc` ikut mati oleh sinyal itu, jadi skrip shell yang
+/// memanggilnya berhenti oleh Ctrl-C seperti biasa.
+fn ikut_mati(s: &process::ExitStatus) {
+    #[cfg(unix)]
+    if let Some(n) = std::os::unix::process::ExitStatusExt::signal(s).filter(|n| *n == DITERUSKAN.load(std::sync::atomic::Ordering::Relaxed)) {
+        jrgc::host::siram();
+        crate::term::pulihkan();
+        // SAFETY: mengembalikan tindakan bawaan lalu mengirim sinyalnya ke diri sendiri.
+        unsafe { libc::signal(n, libc::SIG_DFL); libc::raise(n); }
+    }
+    #[cfg(not(unix))]
+    let _ = s;
 }
 
 /// Kode keluar biner `--emit-llvm`. Mati oleh sinyal dulu jadi 1 tanpa pesan; sekarang 128+N seperti shell,

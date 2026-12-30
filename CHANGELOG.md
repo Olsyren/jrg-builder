@@ -4,6 +4,16 @@ Format mengikuti [Keep a Changelog](https://keepachangelog.com/id/1.1.0/), dan p
 [Semantic Versioning](https://semver.org/lang/id/). Selama versi `0.x`, perubahan yang memutus program lama masih
 mungkin terjadi; semuanya dicatat di bagian **Memutus**.
 
+## [Belum dirilis]
+
+### Diperbaiki
+
+- **HTTPS dan SQLite jalan lagi di Termux.** Biner rilis Android tidak menemukan OpenSSL dan SQLite milik Termux: tiap
+  `https://` menjawab `libssl tanpa simbol SSL_ctrl`, dan `dok::db_open` selalu gagal.
+- **Dua `jrgc program.jrg --emit-llvm` di satu folder tidak lagi bertukar program**, dan `a.out` milikmu tidak tertimpa. Tanpa
+  `-o` hasilnya dibangun di folder sementara dan dihapus sesudah programnya selesai; untuk menyimpannya, tulis `-o nama`.
+- **Pegangan `Ptr` tidak bisa dibelokkan ke data lain** di `--emit-llvm`: menulis `h.id` ditolak, seperti di mesin lain.
+
 ## [0.7.0] — 2026-12-27
 
 `f32` dan `f128` sungguhan, vektor SIMD, biner `--release` dan `-g`, 21 modul `std/` baru, dan `--emit-llvm` yang tidak lagi

@@ -149,6 +149,20 @@ pub fn resolve_symbol(handle: usize, name: &str) -> Result<usize, String> {
     sys::symbol(handle, name)
 }
 
+/// Nama pustaka sistem yang dicoba, urut. Di Android folder pustaka Termux lebih dulu: biner rilis (NDK) tidak ber-RUNPATH
+/// ke sana, dan `libssl.so` yang ketemu tanpanya BoringSSL milik sistem (#1613).
+pub fn calon_pustaka(nama: &[&str]) -> Vec<String> {
+    let termux = cfg!(target_os = "android").then(|| std::env::var_os("PREFIX").map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute()).unwrap_or_else(|| "/data/data/com.termux/files/usr".into()).join("lib"));
+    calon_di(termux.as_deref(), nama)
+}
+
+fn calon_di(dir: Option<&std::path::Path>, nama: &[&str]) -> Vec<String> {
+    let berjalur = dir.iter().flat_map(|d| nama.iter().map(|n| d.join(n))).filter(|p| p.is_file())
+        .filter_map(|p| p.to_str().map(String::from));
+    berjalur.chain(nama.iter().map(|n| n.to_string())).collect()
+}
+
 pub fn load_library(path: Option<&str>) -> Result<usize, String> {
     let key = path.map(|p| p.to_string());
     let mut cache = library_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -1280,5 +1294,21 @@ pub fn call_extern_fn(info: &ExternFnInfo, args: Vec<Value>) -> EvalResult {
     match raw {
         Ok(r)  => Ok(ok_value(raw_to_value(r, info.ret_kind))),
         Err(e) => Ok(err_value(format!("extern fn `{}` gagal dipanggil: {}", info.name, e))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calon_di;
+
+    /// #1613: yang benar-benar ada di folder Termux dicoba lebih dulu, lalu semua nama polos seperti biasa.
+    #[test]
+    fn calon_pustaka_mendahulukan_folder_yang_ada() {
+        let d = crate::host::dir_sementara("jrg-uji-calon").unwrap();
+        std::fs::write(d.join("libssl.so"), "").unwrap();
+        let nama = ["libssl.so.3", "libssl.so"];
+        assert_eq!(calon_di(Some(&d), &nama), [d.join("libssl.so").to_str().unwrap(), "libssl.so.3", "libssl.so"]);
+        assert_eq!(calon_di(None, &nama), nama);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

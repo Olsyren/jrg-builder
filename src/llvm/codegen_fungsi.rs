@@ -47,6 +47,7 @@ impl Codegen {
         self.debug_kepala.clear();
         self.memo_teks_lokal = None;
         self.kursor_teks_lokal = None;
+        self.diam = Default::default();
         self.cur_label = "entry".to_string();
         self.terminated = false;
         self.loop_stack.clear();
@@ -314,6 +315,7 @@ impl Codegen {
         }
 
         self.pancarkan_blok_tunda(&ret_ty)?;
+        self.pancarkan_diam();
 
         self.pop_scope();
         let body_text = self.take_function_body();

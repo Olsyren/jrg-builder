@@ -264,6 +264,7 @@ td code { white-space: nowrap; }
   .tata { grid-template-columns: 216px minmax(0, 1fr); }
   .di-halaman { display: none; }
 }
+@media (min-width: 861px) and (max-width: 960px) { .versi { display: none; } .tombol-cari { min-width: 110px; } }
 @media (max-width: 860px) {
   .kepala { padding: 0 20px; }
   .tombol-menu { display: inline-flex; }
@@ -314,7 +315,7 @@ td code { white-space: nowrap; }
 <a class="lewati" href="#isi">Skip to content</a>
 <header class="kepala">
   <a class="merek" href="../index.html" aria-label="JRG++ home"><svg class="logo-jrg" viewBox="12 6 406 116" width="84" height="24" aria-hidden="true"><g fill="currentColor"><path d="M46 6H114V36H28Z M80 47H114V72A50 50 0 0 1 64 122H12L30 90H62A18 18 0 0 0 80 72Z"/><path d="M144 6H190A36 36 0 0 1 200.500 76.400L228 122H190L160 72V122H126V47H190A5.500 5.500 0 0 0 190 36H126Z"/><path d="M340 6L322 36H288A17 17 0 0 0 271 53V75A17 17 0 0 0 288 92H306V80H282L297.600 54H340V122H288A51 51 0 0 1 237 71V57A51 51 0 0 1 288 6Z"/></g><path d="M362 6h10v10h10v10h-10v10h-10v-10h-10v-10h10ZM398 6h10v10h10v10h-10v10h-10v-10h-10v-10h10Z" fill="var(--tanda)"/></svg></a>
-  <nav class="situs" aria-label="Site"><a class="aktif" aria-current="page" href="../web_dokumentasi/index.html">Docs</a><a href="../matematika_x_jrg/index.html">Math × JRG</a><a href="../profil.html">Profile</a></nav>
+  <nav class="situs" aria-label="Site"><a class="aktif" aria-current="page" href="../web_dokumentasi/index.html">Docs</a><a href="../ide.html">IDE</a><a href="../matematika_x_jrg/index.html">Math × JRG</a><a href="../profil.html">Profile</a></nav>
   <span class="versi">v0.7.0</span>
   <div class="kepala-kanan">
     <button class="tombol-cari" type="button" data-aksi="cari" aria-label="Search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><span>Search</span><kbd>/</kbd></button>
@@ -326,7 +327,7 @@ td code { white-space: nowrap; }
   </div>
 </header>
 <div class="tata">
-<aside class="sisi" aria-label="Documentation navigation"><nav class="sisi-situs" aria-label="Site"><a href="../web_dokumentasi/index.html">Docs</a><a href="../matematika_x_jrg/index.html">Math × JRG</a><a href="../profil.html">Profile</a></nav><nav><p class="sisi-grup">Start</p><ul><li><a class="aktif" aria-current="page" href="index.html">Introduction</a></li><li><a href="pasang.html">Install</a></li><li><a href="tur.html">Quick tour</a></li></ul><p class="sisi-grup">Language</p><ul><li><a href="nilai.html">Values and types</a></li><li><a href="kendali.html">Control flow</a></li><li><a href="fungsi.html">Functions and closures</a></li><li><a href="tipe.html">Structs, enums, traits</a></li><li><a href="pola.html">Patterns</a></li><li><a href="galat.html">Option and Result</a></li><li><a href="modul.html">Modules</a></li><li><a href="konkuren.html">Concurrency</a></li></ul><p class="sisi-grup">Library</p><ul><li><a href="pustaka.html">Built-in library</a></li><li><a href="web.html">Web and data</a></li><li><a href="grafis.html">Canvas, sound, numerics</a></li><li><a href="game.html">Game engine</a></li><li><a href="ffi.html">Other languages</a></li></ul><p class="sisi-grup">Tools</p><ul><li><a href="jrgc.html">jrgc</a></li><li><a href="jrgm.html">jrgm</a></li><li><a href="editor.html">Editor and IDE</a></li><li><a href="android.html">Android apps</a></li></ul><p class="sisi-grup">Under the hood</p><ul><li><a href="mesin.html">Six engines</a></li><li><a href="memori.html">Memory model</a></li><li><a href="diagnostik.html">Diagnostics</a></li><li><a href="benchmark.html">Benchmark</a></li><li><a href="batasan.html">Not done yet</a></li><li><a href="rilis.html">Release notes</a></li></ul></nav></aside>
+<aside class="sisi" aria-label="Documentation navigation"><nav class="sisi-situs" aria-label="Site"><a href="../web_dokumentasi/index.html">Docs</a><a href="../ide.html">IDE</a><a href="../matematika_x_jrg/index.html">Math × JRG</a><a href="../profil.html">Profile</a></nav><nav><p class="sisi-grup">Start</p><ul><li><a class="aktif" aria-current="page" href="index.html">Introduction</a></li><li><a href="pasang.html">Install</a></li><li><a href="tur.html">Quick tour</a></li></ul><p class="sisi-grup">Language</p><ul><li><a href="nilai.html">Values and types</a></li><li><a href="kendali.html">Control flow</a></li><li><a href="fungsi.html">Functions and closures</a></li><li><a href="tipe.html">Structs, enums, traits</a></li><li><a href="pola.html">Patterns</a></li><li><a href="galat.html">Option and Result</a></li><li><a href="modul.html">Modules</a></li><li><a href="konkuren.html">Concurrency</a></li></ul><p class="sisi-grup">Library</p><ul><li><a href="pustaka.html">Built-in library</a></li><li><a href="web.html">Web and data</a></li><li><a href="grafis.html">Canvas, sound, numerics</a></li><li><a href="game.html">Game engine</a></li><li><a href="ffi.html">Other languages</a></li></ul><p class="sisi-grup">Tools</p><ul><li><a href="jrgc.html">jrgc</a></li><li><a href="jrgm.html">jrgm</a></li><li><a href="editor.html">Editor and IDE</a></li><li><a href="android.html">Android apps</a></li></ul><p class="sisi-grup">Under the hood</p><ul><li><a href="mesin.html">Six engines</a></li><li><a href="memori.html">Memory model</a></li><li><a href="diagnostik.html">Diagnostics</a></li><li><a href="benchmark.html">Benchmark</a></li><li><a href="batasan.html">Not done yet</a></li><li><a href="rilis.html">Release notes</a></li></ul></nav></aside>
 <main id="isi" class="isi">
 <article class="artikel">
 <p class="rel">Start</p>
@@ -354,7 +355,7 @@ td code { white-space: nowrap; }
   <input type="search" placeholder="Search the docs and the course…" aria-label="Search term">
   <ol class="hasil-cari"></ol>
 </div></div>
-<script defer src="../aset/cari.js?v=3eb45fc352"></script>
+<script defer src="../aset/cari.js?v=da8beec45f"></script>
 <script defer src="../aset/situs.js?v=f71f1341e6"></script>
 </body>
 </html>

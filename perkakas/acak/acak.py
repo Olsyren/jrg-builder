@@ -61,6 +61,9 @@ def banding(src, jrgc):
         n = jalankan(["./p.elf"], d)
         if v[0] == "WAKTU" and n[0] == "WAKTU":
             return "tak-sah", "dua-duanya lewat waktu"
+        # Thread mesin uji habis di VM: batas mesinnya, bukan beda jawaban (LLVM memakai korutin).
+        if v[0] != 0 and re.search(r"goroutine tidak bisa dibuat|tidak bisa membuat thread", v[2]) and n[0] in (0, "WAKTU"):
+            return "tak-sah", "thread mesin uji habis"
         rinci = ""
         a, b = v[1].splitlines(), n[1].splitlines()
         for i in range(max(len(a), len(b))):
@@ -204,6 +207,7 @@ def utama():
     a.add_argument("--bendera", default="", help="bendera tambahan untuk --emit-llvm, mis. --bendera=-g")
     a.add_argument("--bayang", type=float, default=0.0, help="peluang tiap pengikat membayangi nama yang terlihat, mis. 0.5")
     a.add_argument("--urut", type=float, default=0.0, help="peluang pernyataan yang membaca lalu menulis asalnya, mis. 0.3")
+    a.add_argument("--serentak", type=float, default=0.0, help="peluang pernyataan goroutine, channel, tangkap, closure tersimpan, mis. 0.3")
     a.add_argument("--jrgc", default=AKAR + "/bin/jrgc")
     a.add_argument("--simpan", default="")
     a.add_argument("--kecil", action="store_true", help="kecilkan satu contoh per golongan")
@@ -212,7 +216,7 @@ def utama():
     o = a.parse_args()
     BENDERA[:] = o.bendera.split()
     o.jrgc = os.path.abspath(o.jrgc)
-    buat = lambda b: Pembuat(b, o.bayang, o.urut).program()
+    buat = lambda b: Pembuat(b, o.bayang, o.urut, o.serentak).program()
     if o.cetak:
         print(tulis(buat(o.benih)))
         return 0

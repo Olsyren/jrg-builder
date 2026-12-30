@@ -1,0 +1,101 @@
+<section class="panggung lebar">
+  <canvas id="siang" role="img" aria-label="HP berdiri di bawah matahari. Bayangannya jatuh ke lantai dan dinding, berbentuk laptop."></canvas>
+  <div class="judul">
+    <h1>IDE yang menjadikan HP-mu&nbsp;komputer.</h1>
+    <p>JRG IDE++ menulis, menjalankan, dan membungkus kode jadi APK. Ada juga untuk Linux, macOS, dan Windows.</p>
+    <div class="baris-tombol">
+      <a class="tombol" id="unduh-utama" href="{UNDUH}-android-arm64.apk">Unduh untuk Android</a>
+      <a class="tombol biasa" href="#unduh">Sistem lain</a>
+      <a class="tombol biasa" href="{REPO_IDE}">Kode sumber</a>
+    </div>
+  </div>
+</section>
+
+<section class="tur">
+  <div>
+    <div class="kata"><h2>Semua panel, sejauh satu&nbsp;ketukan.</h2>
+    <p class="antar">Ini layar aslinya. Ketuk bilah bawahnya, persis seperti di aplikasinya.</p></div>
+    <ul class="baris" id="tur-daftar">
+      <li><button type="button" data-l="tulis" aria-pressed="true"><b>Tulis</b><span>Sorotan sintaks, saran ketik, dan baris simbol di atas papan ketik HP.</span></button></li>
+      <li><button type="button" data-l="keluaran" aria-pressed="false"><b>Keluaran</b><span>Tekan tombol jalankan. Program yang meminta masukan bisa dijawab di sini.</span></button></li>
+      <li><button type="button" data-l="konsol" aria-pressed="false"><b>Konsol</b><span>Terminal sungguhan. <code>vi</code>, <code>top</code>, dan Ctrl+C bekerja.</span></button></li>
+      <li><button type="button" data-l="masalah" aria-pressed="false"><b>Masalah</b><span>Galat ketahuan sebelum dijalankan. Ketuk, kursornya pindah ke baris itu.</span></button></li>
+      <li><button type="button" data-l="cari" aria-pressed="false"><b>Cari</b><span>Cari dan ganti di semua berkas. Versi lamanya masuk Riwayat.</span></button></li>
+      <li><button type="button" data-l="ai" aria-pressed="false"><b>AI</b><span>Pakai penyedia pilihanmu. Usulannya baru berlaku setelah kamu terapkan.</span></button></li>
+    </ul>
+  </div>
+  <div class="hp"><div class="layar" id="layar">
+    <img class="tampil" data-l="tulis" src="aset/ide/layar-tulis.webp" alt="Penyunting membuka nilai.jrg, program 20 baris yang menghitung rata-rata nilai tiga murid.">
+    <img loading="lazy" data-l="keluaran" src="aset/ide/layar-keluaran.webp" alt="Panel Keluaran: Ani 92, Budi 78, Citra 85, rata-rata 85.">
+    <img loading="lazy" data-l="konsol" src="aset/ide/layar-konsol.webp" alt="Panel Konsol menjalankan jrgc nilai.jrg di bash.">
+    <img loading="lazy" data-l="masalah" src="aset/ide/layar-masalah.webp" alt="Panel Masalah menunjuk baris 19: variabel jumalh belum dikenal.">
+    <img loading="lazy" data-l="cari" src="aset/ide/layar-cari.webp" alt="Pencarian kata jumlah di semua berkas.">
+    <img loading="lazy" data-l="ai" src="aset/ide/layar-ai.webp" alt="Panel Asisten AI dengan kotak pertanyaan.">
+    <button type="button" data-l="keluaran" aria-label="Jalankan" style="left:84%;top:0;width:16%;height:6.6%"></button>
+    <button type="button" data-l="keluaran" aria-label="Keluaran" style="left:0;bottom:0;width:25%;height:5.4%"></button>
+    <button type="button" data-l="konsol" aria-label="Konsol" style="left:25%;bottom:0;width:20%;height:5.4%"></button>
+    <button type="button" data-l="masalah" aria-label="Masalah" style="left:45%;bottom:0;width:23%;height:5.4%"></button>
+    <button type="button" data-l="cari" aria-label="Cari" style="left:68%;bottom:0;width:16%;height:5.4%"></button>
+    <button type="button" data-l="ai" aria-label="AI" style="left:84%;bottom:0;width:16%;height:5.4%"></button>
+  </div></div>
+</section>
+
+<section class="apk lebar" id="apk">
+  <canvas id="lapisan" role="img" aria-label="Lima lapis isi APK turun dan menutup jadi satu balok. Satu lapis yang jingga adalah kodemu."></canvas>
+  <div class="muat" id="apk-muat">
+    <div class="atas"><h2>Masuk folder, keluar&nbsp;APK.</h2>
+    <p class="antar">Semuanya terjadi di HP, tanpa Android SDK. Bisa dari program JRG, Lua, JavaScript, atau SQL, dari situs HTML, atau dari sebuah tautan.</p></div>
+    <div class="bawah"><ul class="baris">
+      <li><b>Manifes</b><span>Nama, versi, dan izin yang kamu isi.</span></li>
+      <li class="milikmu"><b>Kodemu</b><span>Folder proyekmu, apa adanya.</span></li>
+      <li><b>Sumber daya</b><span>Berkas ikon dan tabel penunjuknya.</span></li>
+      <li><b>Aktivitas</b><span>Kerangka aplikasi Android-nya.</span></li>
+      <li><b>Mesin JRG</b><span>Pelayan dan penjalan kodenya, ikut di dalam.</span></li>
+    </ul>
+    <p class="tutupnya">Hasilnya sekitar 7,5 MB dan sudah ditandatangani. Kuncinya dibuat sekali di HP-mu, jadi versi berikutnya bisa menimpa yang lama.</p></div>
+  </div>
+</section>
+
+<section class="gelap lebar" id="malam-mulai"><div>
+  <div class="dua"><h2>Ada Ubuntu di&nbsp;dalamnya.</h2><p class="antar">Di Android, tanpa root. Pasang sekali dari menu Linux, lalu kompilator, Git, dan paket Ubuntu lain tinggal <code>pkg&nbsp;install</code>. Di komputer, terminalnya memakai shell yang sudah ada.</p></div>
+  <ul class="baris perintah">
+    <li><code>pkg install rust</code><span>rustc dan cargo dari Ubuntu. Tombol jalankan langsung memakainya.</span></li>
+    <li><code>debian</code><span>Debian 13 bisa dipasang di samping Ubuntu 24.04. Tiap sesi terminal pilih salah satu.</span></li>
+    <li><code>cd ~/berkas</code><span>Folder yang sama dengan yang terbuka di penyunting.</span></li>
+    <li><code>buka main.rs</code><span>Dari terminal, langsung terbuka di tab baru.</span></li>
+  </ul>
+</div></section>
+
+<section class="sumber">
+  <div class="dua"><h2>Ditulis dengan bahasanya&nbsp;sendiri.</h2><p class="antar">Pelayannya 3.847 baris JRG. Tampilannya HTML, CSS, dan JavaScript tanpa pustaka luar. Di gambar ini, JRG IDE++ membuka kode sumbernya sendiri.</p></div>
+  <figure><img loading="lazy" width="2000" height="1250" src="aset/ide/laptop-sumber.webp" alt="JRG IDE++ di layar laptop membuka src/main.jrg miliknya sendiri, dengan pohon berkas di kiri."></figure>
+  <ul class="baris berkas">
+    <li style="--p:1.000"><b>main.jrg<span>2.092 baris</span></b>Berkas, penjalan kode, dan daftar bahasa</li>
+    <li style="--p:0.352"><b>linux.jrg<span>737 baris</span></b>Ubuntu dan Debian di Android</li>
+    <li style="--p:0.237"><b>terminal.jrg<span>495 baris</span></b>Terminal PTY lewat libc</li>
+    <li style="--p:0.122"><b>git.jrg<span>255 baris</span></b>Status, commit, cabang, tarik, dorong</li>
+    <li style="--p:0.066"><b>kunci.jrg<span>139 baris</span></b>Mengunci pelayan dari program lain</li>
+    <li style="--p:0.062"><b>komputer.jrg<span>129 baris</span></b>Bagian khusus Linux, macOS, Windows</li>
+  </ul>
+</section>
+
+<section>
+  <h2 class="kecil">Delapan belas bahasa, satu tombol&nbsp;jalankan.</h2>
+  <ul class="baris bhs">
+    <li><span>Sudah ada di APK-nya.</span><b>JRG, Shell, Lua, JavaScript, SQL</b></li>
+    <li><span>Diunduh sekali dari dalam IDE, paling besar 12 MB. Sesudah itu jalan tanpa internet.</span><b>Python, TypeScript, CoffeeScript, Ruby, Scheme, Prolog</b></li>
+    <li><span>Lewat kompilator: dari Ubuntu di HP, atau yang sudah terpasang di komputermu.</span><b>C, C++, Assembly, Rust, Zig, Fortran, Java</b></li>
+  </ul>
+</section>
+
+<section class="tutup lebar">
+  <canvas id="malam" role="img" aria-label="HP yang sama di malam hari. Layar laptop di dinding sekarang menyala jingga."></canvas>
+  <div class="ajakan"><h2>Pasang JRG&nbsp;IDE++.</h2><p>Versi {VERSI_IDE}, gratis, berlisensi MIT.</p></div>
+</section>
+<section class="unduh" id="unduh">
+  <details name="os" data-os="android" open><summary><b>Android</b><span>Android 8 ke atas, arm64</span></summary><div class="cara"><ol><li>Unduh APK-nya, sekitar 38&nbsp;MB.</li><li>Buka dari pengelola berkas, lalu izinkan pemasangan dari sumber itu.</li><li>Mau Ubuntu? Buka Lainnya, lalu Linux.</li></ol><a class="tombol" href="{UNDUH}-android-arm64.apk">Unduh untuk Android</a></div></details>
+  <details name="os" data-os="linux"><summary><b>Linux</b><span>x86_64, Ubuntu 22.04, Debian 12, atau lebih baru</span></summary><div class="cara"><ol><li>Unduh, sekitar 22&nbsp;MB, lalu bongkar berkas <code>.tar.gz</code>-nya.</li><li>Jalankan <code>./jrg-ide</code>. IDE-nya terbuka di peramban.</li><li><code>./jrg-ide --menu</code> memasang ikonnya di menu aplikasi.</li></ol><a class="tombol" href="{UNDUH}-linux-x86_64.tar.gz">Unduh untuk Linux</a></div></details>
+  <details name="os" data-os="macos"><summary><b>macOS</b><span>macOS 11 ke atas, Apple Silicon atau Intel</span></summary><div class="cara"><ol><li>Pilih Apple Silicon untuk Mac berchip M, atau Intel. Masing-masing sekitar 20&nbsp;MB.</li><li>Bongkar, lalu buka <code>JRG IDE++.app</code>.</li><li>Kalau macOS menahannya, cocokkan checksum dulu, baru System Settings, Privacy &amp; Security, Open Anyway.</li></ol><div class="berdua"><a class="tombol" href="{UNDUH}-macos-aarch64.tar.gz">Unduh untuk Apple Silicon</a><a class="tombol biasa" href="{UNDUH}-macos-x86_64.tar.gz">Unduh untuk Intel</a></div></div></details>
+  <details name="os" data-os="windows"><summary><b>Windows</b><span>Windows 10 dan 11</span></summary><div class="cara"><ol><li>Unduh, sekitar 21&nbsp;MB, ekstrak semua isi zip-nya, lalu buka <code>JRG IDE++.cmd</code>.</li><li>Kalau Windows memberi peringatan, cocokkan checksum dulu, baru More info, Run anyway.</li><li>Terminal penuhnya butuh <a href="https://gitforwindows.org">Git for Windows</a>.</li></ol><a class="tombol" href="{UNDUH}-windows-x86_64.zip">Unduh untuk Windows</a></div></details>
+  <p class="periksa">Paketnya belum bersertifikat, jadi Windows dan macOS bisa menampilkan peringatan. Berkas <a href="{RILIS_IDE}/SHA256SUMS"><code>SHA256SUMS</code></a> dipakai untuk memastikan unduhanmu utuh. <a href="web_dokumentasi/editor.html#memeriksa-unduhan">Cara memeriksanya</a>.</p>
+</section>

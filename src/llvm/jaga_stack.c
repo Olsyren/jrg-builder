@@ -47,6 +47,9 @@ static const void *jrg_rek_dari_alamat(uintptr_t a) {
     return rek;
 }
 
+// Bingkai besar (#1625): yang memesannya terlalu dalam disebut namanya kalau ia fungsi rekursif.
+void jrg_rek_catat(uintptr_t alamat) { if (!jrg_rekursi) jrg_rekursi = jrg_rek_dari_alamat(alamat); }
+
 // Alamat instruksi yang meluap, lalu (aarch64) register kembali, lalu kata-kata stack di atas halaman penjaga — alamat
 // kembali pertama yang jatuh di `jrgrek` menunjuk fungsi rekursif yang masih hidup.
 static void jrg_rek_dari_konteks(void *konteks, uintptr_t gagal) {
@@ -63,7 +66,7 @@ static void jrg_rek_dari_konteks(void *konteks, uintptr_t gagal) {
     uintptr_t mulai = (gagal & ~(uintptr_t)4095) + 4096;
     if (sp > mulai) mulai = sp;
     mulai = (mulai + 7) & ~(uintptr_t)7;
-    // 8 KiB di atas halaman penjaga selalu masih di stack yang sama (goroutine 1 MiB, segmen lega 64 MiB, utama ≥ 8 MiB).
+    // 8 KiB di atas halaman penjaga selalu masih di stack yang sama (goroutine 8 atau 1 MiB, segmen lega 64 MiB, utama ≥ 8 MiB).
     for (uintptr_t p = mulai; !rek && p < mulai + 8192; p += 8) rek = jrg_rek_dari_alamat(*(const uintptr_t *)p);
     if (rek) jrg_rekursi = rek;
 }

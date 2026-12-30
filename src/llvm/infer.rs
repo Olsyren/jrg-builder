@@ -278,16 +278,9 @@ impl Codegen {
             }
             Stmt::ShortDecl(sd) => {
                 // Dihitung sebelum namanya dibayangi: `G := G + 1` membaca `G` yang lama.
-                let tipe_sd = sd.values.first().and_then(|v| self.tipe_ekspresi(v, lokal, subst, nama_diri));
+                let ikatan = self.ikatan_pendek(sd, lokal, subst, nama_diri);
                 for n in &sd.names { lokal.remove(n); }
-                // Bentuk jamak (`a, b := f()`) dilewati: memecah tuple hasil
-                // panggilan ke nama-namanya butuh tahu bentuk tuple-nya, dan
-                // menebak salah satu nama saja akan mencatat tipe yang keliru.
-                if sd.names.len() == 1 && sd.values.len() == 1 {
-                    if let Some(t) = tipe_sd {
-                        lokal.insert(sd.names[0].clone(), t);
-                    }
-                }
+                lokal.extend(ikatan);
             }
             Stmt::Return(r) => {
                 // `return` telanjang mengembalikan Unit; ia tidak memberi
@@ -1072,6 +1065,25 @@ impl Codegen {
         }
     }
 
+    /// Nama dan tipe yang diikat `x := e`, `a, b := e, f`, dan `a, b := tuple`; yang tak terbaca dilewati (#1623).
+    pub(crate) fn ikatan_pendek(&self, d: &ShortDeclStmt, lokal: &Lokal, subst: &TypeSubst, nama_diri: &str) -> Vec<(String, JrgType)> {
+        let tipe: Vec<Option<JrgType>> = match d.values.as_slice() {
+            [v] if d.names.len() > 1 => match self.tipe_ekspresi(v, lokal, subst, nama_diri) {
+                Some(JrgType::Tuple(ts)) if ts.len() == d.names.len() => ts.into_iter().map(Some).collect(),
+                _ => return Vec::new(),
+            },
+            vs if vs.len() == d.names.len() => vs.iter().map(|v| self.tipe_ekspresi(v, lokal, subst, nama_diri)).collect(),
+            _ => return Vec::new(),
+        };
+        d.names.iter().zip(tipe).filter(|(n, _)| *n != "_").filter_map(|(n, t)| Some((n.clone(), t?))).collect()
+    }
+
+    /// Nama yang diikat `let (a, b) = e` (juga hasil urai `a, b := e`) beserta tipenya; yang bernama satu diurus pemanggilnya.
+    pub(crate) fn ikatan_let(&self, l: &crate::parser::LetStmt, lokal: &Lokal, subst: &TypeSubst, nama_diri: &str) -> Vec<(String, JrgType)> {
+        if pola_nama(&l.pattern).is_some() { return Vec::new(); }
+        self.tipe_ekspresi(&l.init, lokal, subst, nama_diri).and_then(|t| self.ikatan_pola(&l.pattern, &t)).unwrap_or_default()
+    }
+
     /// Nama yang diikat pola `p` atas nilai bertipe `t`, beserta tipenya. `None` kalau bentuk
     /// polanya tidak dipahami di sini — pemanggilnya menyerah, tidak menebak.
     pub(crate) fn ikatan_pola(&self, p: &crate::parser::Pattern, t: &JrgType) -> Option<Vec<(String, JrgType)>> {
@@ -1084,15 +1096,46 @@ impl Codegen {
             Pattern::Enum { variant, inner: Some(dalam), .. } => {
                 let JrgType::Enum(en) = t else { return None };
                 let muatan = match variant.as_str() {
-                    "Some" => self.option_args.get(en).cloned()
-                        .or_else(|| self.opsi_tertunda.borrow().get(en).cloned())?,
-                    "Ok" => self.result_args.get(en)?.0.clone(),
-                    "Err" => self.result_args.get(en)?.1.clone(),
-                    _ => return None,
+                    "Some" if self.option_args.contains_key(en) => self.option_args.get(en).cloned()?,
+                    "Some" if self.opsi_tertunda.borrow().contains_key(en) => self.opsi_tertunda.borrow().get(en).cloned()?,
+                    "Ok" if self.result_args.contains_key(en) => self.result_args.get(en)?.0.clone(),
+                    "Err" if self.result_args.contains_key(en) => self.result_args.get(en)?.1.clone(),
+                    _ => {
+                        let mut ts = self.types.enums.get(en)?.variants.iter().find(|v| v.name == *variant)?.payload.field_types();
+                        if ts.len() == 1 { ts.remove(0) } else { JrgType::Tuple(ts) }
+                    }
                 };
                 self.ikatan_pola(dalam, &muatan)
             }
-            _ => None,
+            Pattern::Binding { name, inner, .. } => {
+                let mut v = self.ikatan_pola(inner, t).unwrap_or_default();
+                v.push((name.clone(), t.clone()));
+                Some(v)
+            }
+            // Bagian yang tak terbaca tidak menggugurkan yang lain (#1623).
+            Pattern::Tuple { elems, .. } => {
+                let JrgType::Tuple(ts) = t else { return None };
+                (ts.len() == elems.len()).then(|| elems.iter().zip(ts).flat_map(|(p, t)| self.ikatan_pola(p, t).unwrap_or_default()).collect())
+            }
+            Pattern::Struct { fields, .. } => {
+                let JrgType::Struct(sn) = t else { return None };
+                let l = self.types.structs.get(sn)?;
+                Some(fields.iter().filter_map(|f| Some((f, &l.fields[l.field_index(&f.name)?].1)))
+                    .flat_map(|(f, t)| self.ikatan_pola(&f.pat, t).unwrap_or_default()).collect())
+            }
+            Pattern::Array { before, rest, after, .. } => {
+                let (JrgType::Array(e, _) | JrgType::Slice(e)) = t else { return None };
+                let mut v: Vec<_> = before.iter().chain(after).flat_map(|p| self.ikatan_pola(p, e).unwrap_or_default()).collect();
+                if let Some(Some(n)) = rest { v.push((n.clone(), JrgType::Slice(e.clone()))); }
+                Some(v)
+            }
+            // `A(x) | B(x)`: cuma kalau semua alternatif mengikat jenis yang sama.
+            Pattern::Or { pats, .. } => {
+                let urut = |p: &crate::parser::Pattern| { let mut v = self.ikatan_pola(p, t)?; v.sort_by(|a, b| a.0.cmp(&b.0)); Some(v) };
+                let awal = urut(pats.first()?)?;
+                pats[1..].iter().all(|p| urut(p).as_ref() == Some(&awal)).then_some(awal)
+            }
+            Pattern::Ref { inner, .. } => self.ikatan_pola(inner, t),
         }
     }
 

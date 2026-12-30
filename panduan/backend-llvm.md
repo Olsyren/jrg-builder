@@ -10,7 +10,7 @@ jrgc program.jrg --emit-llvm                         # kompilasi lalu jalankan
 jrgc program.jrg --emit-llvm -o program --no-run     # kompilasi saja
 jrgc program.jrg --emit-llvm -O3 --native-cpu --lto thin --strip
 jrgc program.jrg --emit-llvm --full-power            # preset tercepat untuk CPU ini
-jrgc program.jrg --emit-llvm --target aarch64-unknown-linux-gnu
+jrgc program.jrg --emit-llvm --target aarch64-unknown-linux-gnu   # hasilnya a.out
 ```
 
 Yang dibutuhkan:

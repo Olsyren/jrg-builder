@@ -4,6 +4,7 @@
   dokumentasi/*.md     satu berkas per halaman dokumentasi
   matematika.json      isi kelas Matematika x JRG
   beranda.html         isi halaman depan
+  ide.html             isi halaman JRG IDE++
   kelas-pembuka.html   pembuka di halaman pertama kelas
 
 Aset tulisan tangan (situs.css, beranda.css, situs.js, beranda.js, kelas.js, praktik.js) tinggal di
@@ -31,6 +32,8 @@ DOCS = AKAR / "docs"
 VERSI = "0.7.0"
 REPO = "https://github.com/Olsyren/jrg"
 SITUS = "https://jrg-lang.org"
+VERSI_IDE = "1.0.0"
+REPO_IDE = "https://github.com/Olsyren/jrg-ide"
 SALURAN_WA = "https://whatsapp.com/channel/0029Vb8hf0IJP218v3nO263U"
 
 # Bahasa yang sedang dibangun: "en" (akar) atau "id" (/id/). Teks antarmuka lewat `t()`.
@@ -400,7 +403,8 @@ def nav_situs(aktif: str, naik: str) -> str:
     def tab(kunci, label, href):
         kelas = ' class="aktif" aria-current="page"' if kunci == aktif else ""
         return f'<a{kelas} href="{naik}{href}">{label}</a>'
-    return (tab("dok", t("Dokumentasi"), "web_dokumentasi/index.html") + tab("mtk", t("Matematika × JRG"), "matematika_x_jrg/index.html")
+    return (tab("dok", t("Dokumentasi"), "web_dokumentasi/index.html") + tab("ide", "IDE", "ide.html")
+            + tab("mtk", t("Matematika × JRG"), "matematika_x_jrg/index.html")
             + tab("profil", t("Profil"), "profil.html"))
 
 
@@ -459,7 +463,7 @@ def versikan(keluar: Path):
         f.write_text(re.sub(RUJUK_ASET + r'((?:\.\./)*aset/[^"?#]+)(")', v, isi), encoding="utf-8")
 
 
-def halaman(judul, deskripsi, aktif, naik, isi, skrip=(), ekstra="", css=("situs.css",)):
+def halaman(judul, deskripsi, aktif, naik, isi, skrip=(), ekstra="", css=("situs.css",), gambar="banner.jpg"):
     cari = "cari.js" if BAHASA == "en" else "cari-id.js"
     js = "".join(f'\n<script defer src="{naik}aset/{s}"></script>' for s in (cari, "situs.js") + tuple(skrip))
     return f"""<!DOCTYPE html>
@@ -481,7 +485,7 @@ def halaman(judul, deskripsi, aktif, naik, isi, skrip=(), ekstra="", css=("situs
 <link rel="icon" type="image/png" sizes="96x96" href="{naik}aset/favicon-96.png">
 <link rel="apple-touch-icon" href="{naik}aset/apple-touch-icon.png">
 <link rel="preload" href="{naik}aset/huruf/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
-<meta property="og:image" content="{SITUS}/aset/banner.jpg">
+<meta property="og:image" content="{SITUS}/aset/{gambar}">
 <script>try{{var t=localStorage.getItem('jrg-tema')}}catch(e){{}}document.documentElement.dataset.tema=t||(matchMedia('(prefers-color-scheme: dark)').matches?'gelap':'terang')</script>
 <style>{gaya(naik, css)}</style>
 </head>
@@ -778,6 +782,27 @@ def bangun_profil(keluar: Path, cari: list):
                  "t": re.sub(r"<[^>]+>", " ", isi)[:800]})
 
 
+def bangun_ide(keluar: Path, cari: list):
+    """Halaman JRG IDE++; tombol unduhnya menuju berkas rilisnya langsung, jadi namanya ikut `VERSI_IDE`."""
+    rilis = f"{REPO_IDE}/releases/download/v{VERSI_IDE}"
+    isi = (sumber_bahasa() / "ide.html").read_text(encoding="utf-8")
+    for a, b in (("{UNDUH}", f"{rilis}/jrg-ide-plus-{VERSI_IDE}"), ("{RILIS_IDE}", rilis),
+                 ("{REPO_IDE}", REPO_IDE), ("{VERSI_IDE}", VERSI_IDE)):
+        isi = isi.replace(a, b)
+    judul, desk = (("JRG IDE++: an IDE for your phone and computer",
+                    "JRG IDE++ is a code editor written in JRG, with a terminal, Git, Ubuntu without "
+                    "root, and an on-device APK builder. For Android, Linux, macOS, and Windows.")
+                   if BAHASA == "en" else
+                   ("JRG IDE++: IDE untuk HP dan komputer",
+                    "JRG IDE++, penyunting kode yang ditulis dengan JRG: terminal, Git, Ubuntu tanpa "
+                    "root, dan pembungkus APK langsung di HP. Untuk Android, Linux, macOS, dan Windows."))
+    badan = f'<main id="isi">\n{isi}\n{kaki("")}\n</main>'
+    tulis(keluar / "ide.html", halaman(judul, desk, "ide", "", badan, ("ide.js",),
+                                       css=("situs.css", "ide.css"), gambar="ide/kartu.jpg"))
+    cari.append({"j": "JRG IDE++", "u": "ide.html", "g": "IDE", "k": desk,
+                 "t": re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", isi))[:1500]})
+
+
 # Halaman di domain yang sama tapi dibangun di luar skrip ini (folder sendiri di server).
 HALAMAN_LUAR = [f"{SITUS}/aethvirse/"]
 PETA_LUAR = [f"{SITUS}/aethvirse/sitemap.xml"]
@@ -810,12 +835,14 @@ def main():
     BAHASA = "en"
     n_dok = bangun_dokumentasi(keluar, cari_en)
     bangun_beranda(keluar)
+    bangun_ide(keluar, cari_en)
     bangun_profil(keluar, cari_en)
     n_mtk = bangun_matematika(keluar, cari_en)
     BAHASA = "id"
     bangun_matematika(keluar / "id", cari_id)
     bangun_dokumentasi(keluar / "id", cari_id)
     bangun_beranda(keluar / "id")
+    bangun_ide(keluar / "id", cari_id)
     bangun_profil(keluar / "id", cari_id)
     pohon_id(keluar)
     for nama, cari, awalan in (("cari.js", cari_en, ""), ("cari-id.js", cari_id, "id/")):

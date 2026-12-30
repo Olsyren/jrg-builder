@@ -55,16 +55,50 @@ In VS Code, use a generic LSP extension with the command `jrgc --lsp` for `*.jrg
 
 ## JRG IDE++
 
-[JRG IDE++](https://github.com/Olsyren/jrg-ide) is a code editor for JRG, JavaScript, Python, C, and other languages, and
+[JRG IDE++](../ide.html) is a code editor for JRG, JavaScript, Python, C, and other languages, and
 its server is written in JRG itself. It has typing suggestions, a Problems panel, a terminal, a Git panel, and packaging
 of projects into APKs.
 
-| System | What to download |
-|---|---|
-| Android 8 and newer (arm64) | an APK, installed directly |
-| Linux x86_64 (Ubuntu 22.04, Debian 12, or newer) | a `.tar.gz` archive |
-| macOS 11 and newer (Apple Silicon, Intel) | a `.tar.gz` archive |
-| Windows 10/11 | a `.zip` archive |
+| System | What to download | How to open it |
+|---|---|---|
+| Android 8 and newer (arm64) | an APK | install the APK |
+| Linux x86_64 (Ubuntu 22.04, Debian 12, or newer) | a `.tar.gz` archive | extract it, then `./jrg-ide`; `./jrg-ide --menu` adds its icon |
+| macOS 11 and newer (Apple Silicon, Intel) | a `.tar.gz` archive | extract it, then open `JRG IDE++.app` |
+| Windows 10/11 | a `.zip` archive | extract everything, then open `JRG IDE++.cmd` |
 
-They are all on the [Releases](https://github.com/Olsyren/jrg-ide/releases/latest) page. On a computer the IDE opens in the
-browser you already have; on Android it can install Ubuntu or Debian inside the app, without root.
+You can download all of them straight from the [JRG IDE++ page](../ide.html#unduh). On a computer the IDE opens in the
+browser you already have; on Android it can install Ubuntu or Debian inside the app, without root. The full terminal on
+Windows needs [Git for Windows](https://gitforwindows.org).
+
+### Checking the download
+
+The packages aren't certified yet, so Windows and macOS may show a warning the first time you open them. Check the
+checksum first: download `SHA256SUMS` from the [JRG IDE++ page](../ide.html#unduh), put it in the same folder as your
+download, then:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing          # Linux, Termux
+shasum -a 256 -c SHA256SUMS --ignore-missing      # macOS
+```
+
+On Windows, compare the output of this PowerShell command with its line in `SHA256SUMS`:
+
+```teks
+Get-FileHash .\file-name.zip -Algorithm SHA256
+```
+
+If it matches, allow it: on Windows **More info > Run anyway**, on macOS **System Settings > Privacy & Security > Open
+Anyway**. If it doesn't, don't open it; download it again.
+
+### Running from source
+
+There is nothing to compile. All you need is [JRG](pasang.html) 0.7.0 or newer.
+
+```sh
+git clone https://github.com/Olsyren/jrg-ide
+cd jrg-ide
+jrgm run          # then open http://127.0.0.1:8080
+```
+
+Run this way, the server isn't locked: other programs on the same computer can use it. The downloadable packages set
+up their own lock.

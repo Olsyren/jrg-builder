@@ -715,11 +715,17 @@ impl Codegen {
     /// Nama handle pustaka (`Ptr`, `Future`, `Task`), kalau tipe ini memegangnya secara statis.
     pub(crate) fn nama_handle_pustaka(t: &JrgType) -> Option<&'static str> {
         match t {
+            JrgType::Struct(n) if n == super::codegen_ptr::LABEL_PTR => Some("Ptr"),
             JrgType::Struct(n) => crate::interpreter::galat_index::HANDLE_PUSTAKA.iter().copied().find(|h| *h == n.as_str()),
             JrgType::Masa(_, false) => Some("Future"),
             JrgType::Masa(_, true) => Some("Task"),
             _ => None,
         }
+    }
+
+    /// Nama handle pustaka di ujung jalur `e`, juga yang tinggal di dalam dict (`d["a"]`).
+    pub(crate) fn handle_di_jalur(&self, e: &Expr) -> Option<&'static str> {
+        self.tipe_jalur_isi(e).and_then(|t| Self::nama_handle_pustaka(&t))
     }
 
     /// Tiap indeks di jalur `x[i].f[j]`, dari ujung ke akar.
@@ -759,7 +765,7 @@ impl Codegen {
                     &crate::interpreter::galat_index::bukan_pemilik_field(&ty.nama_typeof(), field), *span);
             }
             Expr::Field { obj, field, span } => {
-                if let Some(h) = self.tipe_jalur(obj).and_then(|ty| Self::nama_handle_pustaka(&ty)) {
+                if let Some(h) = self.handle_di_jalur(obj) {
                     self.tulis_antara = true;
                     let _ = self.get_place(obj)?;
                     return self.tempat_tiruan_sesudah(
@@ -767,7 +773,7 @@ impl Codegen {
                 }
             }
             Expr::Index { obj, idx, span } => {
-                if let Some(h) = self.tipe_jalur(obj).and_then(|ty| Self::nama_handle_pustaka(&ty)) {
+                if let Some(h) = self.handle_di_jalur(obj) {
                     let k = self.kunci_struct(idx, *span)?;
                     self.tulis_antara = true;
                     let _ = self.get_place(obj)?;

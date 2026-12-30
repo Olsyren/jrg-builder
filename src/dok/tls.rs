@@ -38,32 +38,41 @@ unsafe impl Sync for Ssl {}
 
 #[cfg(unix)]
 fn muat() -> Result<Ssl, String> {
+    muat_dari(&crate::ffi::native::calon_pustaka(CALON))
+}
+
+#[cfg(unix)]
+const CALON: &[&str] = &["libssl.so.3", "libssl.so", "libssl.so.1.1", "libssl.3.dylib", "libssl.dylib"];
+
+/// Calon pertama yang benar-benar OpenSSL 1.1/3. `libssl.so` milik Android itu BoringSSL (tanpa `SSL_ctrl`): ia terbuka,
+/// jadi yang tidak lengkap dilewati, bukan mengakhiri pencarian.
+#[cfg(unix)]
+fn muat_dari(calon: &[String]) -> Result<Ssl, String> {
+    calon.iter().find_map(|c| buka(c)).ok_or_else(|| "HTTPS butuh libssl (OpenSSL 1.1/3) dan pustakanya tidak ditemukan di sistem ini\n  bantuan: \
+        Debian/Ubuntu `sudo apt install libssl3`, Termux `pkg install openssl`; atau pakai http://".into())
+}
+
+#[cfg(unix)]
+fn buka(nama: &str) -> Option<Ssl> {
     extern "C" {
         fn dlopen(f: *const c_char, flag: c_int) -> P;
         fn dlsym(h: P, s: *const c_char) -> P;
     }
-    let calon = ["libssl.so.3", "libssl.so", "libssl.so.1.1", "libssl.3.dylib", "libssl.dylib"];
-    let mut h: P = std::ptr::null_mut();
-    for c in calon {
-        let n = CString::new(c).unwrap();
-        // SAFETY: dlopen dengan nama berakhir NUL; RTLD_NOW | RTLD_GLOBAL supaya libcrypto ikut terlihat.
-        h = unsafe { dlopen(n.as_ptr(), 2 | 0x100) };
-        if !h.is_null() { break; }
-    }
-    if h.is_null() {
-        return Err("HTTPS butuh libssl (OpenSSL 1.1/3) dan pustakanya tidak ditemukan di sistem ini\n  bantuan: \
-                    Debian/Ubuntu `sudo apt install libssl3`, Termux `pkg install openssl`; atau pakai http://".into());
-    }
+    let n = CString::new(nama).unwrap();
+    // SAFETY: nama berakhir NUL. RTLD_NOW tanpa RTLD_GLOBAL: simbol calon yang ditolak tidak boleh terlihat oleh calon
+    // berikutnya, dan `dlsym` atas pegangan sudah mencari di libcrypto yang dibawanya.
+    let h = unsafe { dlopen(n.as_ptr(), 2) };
+    if h.is_null() { return None; }
     macro_rules! sim {
         ($n:expr) => {{
             let n = CString::new($n).unwrap();
             // SAFETY: simbol dicari di pegangan yang sah; tipenya mengikuti tanda tangan OpenSSL.
             let p = unsafe { dlsym(h, n.as_ptr()) };
-            if p.is_null() { return Err(format!("libssl tanpa simbol `{}` (versi terlalu lama?)", $n)); }
+            if p.is_null() { return None; }
             unsafe { std::mem::transmute(p) }
         }};
     }
-    Ok(Ssl {
+    Some(Ssl {
         ctx_new: sim!("SSL_CTX_new"), client_method: sim!("TLS_client_method"),
         ctx_default_verify_paths: sim!("SSL_CTX_set_default_verify_paths"), ctx_set_verify: sim!("SSL_CTX_set_verify"),
         ctx_free: sim!("SSL_CTX_free"), new: sim!("SSL_new"), set_fd: sim!("SSL_set_fd"), ctrl: sim!("SSL_ctrl"),
@@ -208,5 +217,21 @@ impl Drop for Tls {
             tanpa_sigpipe(|| unsafe { (s.shutdown)(self.ssl) });
             unsafe { (s.free)(self.ssl); (s.ctx_free)(self.ctx); }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// #1613: pustaka yang terbuka tapi bukan OpenSSL (di HP: BoringSSL milik Android) dilewati, tidak mengakhiri pencarian.
+    #[test]
+    fn pustaka_tanpa_simbolnya_dilewati() {
+        let bukan: Vec<String> = ["libc.so.6", "libc.so", "/usr/lib/libSystem.B.dylib"].map(String::from).to_vec();
+        let e = muat_dari(&bukan).err().expect("libc bukan libssl");
+        assert!(e.starts_with("HTTPS butuh libssl"), "{e}");
+        let asli = crate::ffi::native::calon_pustaka(CALON);
+        if muat_dari(&asli).is_err() { eprintln!("dilewati: tanpa libssl"); return; }
+        assert!(muat_dari(&[bukan, asli].concat()).is_ok());
     }
 }

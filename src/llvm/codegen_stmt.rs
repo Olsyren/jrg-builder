@@ -50,9 +50,17 @@ impl Codegen {
             }
             Stmt::ShortDecl(s) => self.codegen_short_decl(s),
             Stmt::If(i) => self.codegen_if(i),
-            Stmt::While(w) => self.codegen_while(w),
-            Stmt::Loop(l) => self.codegen_loop(l),
-            Stmt::For(f) => { self.catat_blok(f.span()); self.codegen_for(f) }
+            Stmt::While(_) | Stmt::Loop(_) | Stmt::For(_) => {
+                self.siapkan_putaran_jinak(stmt);
+                let hasil = match stmt {
+                    Stmt::While(w) => self.codegen_while(w),
+                    Stmt::Loop(l) => self.codegen_loop(l),
+                    Stmt::For(f) => { self.catat_blok(f.span()); self.codegen_for(f) }
+                    _ => unreachable!("cabang loop"),
+                };
+                self.buang_calon_jinak();
+                hasil
+            }
             Stmt::Match(m) => { self.codegen_match_stmt(m)?; Ok(()) }
             Stmt::Return(r) => self.codegen_return(r),
             Stmt::Break(b) => self.codegen_break(b),
@@ -443,7 +451,7 @@ impl Codegen {
     /// Tipe tempat sasaran `a[i]`/`p.x`/`d[k]`, tanpa memancarkan apa pun.
     fn tipe_tempat(&self, e: &Expr) -> Option<JrgType> {
         if let Expr::Field { obj, .. } | Expr::Index { obj, .. } = e {
-            if self.tipe_jalur(obj).is_some_and(|t| Self::nama_handle_pustaka(&t).is_some()) { return None; }
+            if self.handle_di_jalur(obj).is_some() { return None; }
         }
         self.tipe_jalur_isi(e)
     }
@@ -616,7 +624,7 @@ impl Codegen {
         // sesudah sisi kanan: gagalnya saat jalan.
         let tunda_ya = tunda.is_some() || matches!((a.targets.as_slice(), a.values.len()),
             ([Expr::Field { obj, .. } | Expr::Index { obj, .. }], 1)
-                if self.tipe_jalur(obj).is_some_and(|t| Self::nama_handle_pustaka(&t).is_some()))
+                if self.handle_di_jalur(obj).is_some())
             || matches!((a.targets.as_slice(), a.values.len()),
             ([Expr::Field { obj, .. }], 1) if self.tipe_jalur(obj).is_some_and(|t| Self::bukan_pemilik_field(&t)))
             || matches!((a.targets.as_slice(), a.values.len()),
@@ -677,6 +685,15 @@ impl Codegen {
                 | matches!(val_expr, Expr::Ident(n, _) if self.pola_pindah.as_deref() == Some(n.as_str()));
             let v = if milik || tanpa_salin { v }
                 else { self.milik_sebagai(val_expr, v, expected.as_ref().filter(|_| matches!(a.op, AssignOp::Eq)))? };
+            // Dikotakkan SEBELUM tempatnya dibuat: `d["c"] = (d, 1)` dulu menyalin `d` yang sudah berisi kunci baru yang belum
+            // terurut, lalu menandainya terurut (#1619).
+            let v = if matches!(a.op, AssignOp::Eq) && expected == Some(JrgType::Any)
+                && super::codegen_any::tag_untuk(&v.ty) == Some(super::codegen_any::TAG_BURAM) {
+                let lama = self.masuk_span(val_expr.span());
+                let k = self.coerce(&v, &JrgType::Any);
+                self.pulih_span(lama);
+                k
+            } else { v };
             new_vals.push(v);
         }
         if tunda_ya { place_ptrs[0] = Some(self.tempat_tugas(&a.targets[0], &a.op)?); }
@@ -709,7 +726,10 @@ impl Codegen {
                     Some(h) => h,
                     // Bulat lawan pecahan naik jadi pecahan seperti `a = a op b` (`c *= 2` atas `float`/`f32`; dulu
                     // ditolak "tidak bisa `*` antara `float` dan `int`").
-                    None => { let (cur, rhs) = self.naikkan_campuran(cur, rhs); self.gabung_nilai(&op, cur, rhs, a.span)? }
+                    None => {
+                        let (cur, rhs) = self.naikkan_campuran(cur, rhs);
+                        match self.biner_bertag(&op, &cur, &rhs, a.span)? { Some(h) => h, None => self.gabung_nilai(&op, cur, rhs, a.span)? }
+                    }
                 };
                 // Dikoersi ke tipe target, sama seperti cabang `=` di atas.
                 self.coerce(&hasil, &ty)

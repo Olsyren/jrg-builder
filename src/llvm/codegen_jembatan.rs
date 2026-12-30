@@ -753,8 +753,10 @@ impl Codegen {
             f == *v || f == JrgType::Any || *v == JrgType::Any || matches!((&f, v),
                 (JrgType::Slice(a), JrgType::Array(b, _) | JrgType::Slice(b)) if **a == super::codegen_any::luruh(b) || **a == JrgType::Any)
         };
+        // Pegangan pustaka juga calon, field apa pun: di cabangnya tulisan itu gagal dengan kalimat acuan (#1612).
+        let pegangan = |n: &str| Self::nama_handle_pustaka(&JrgType::Struct(n.to_string()));
         let mut calon: Vec<String> = self.types.structs.iter()
-            .filter(|(_, l)| l.field_index(field).is_some_and(|i| cocok(&l.fields[i].1, &v.ty)))
+            .filter(|(n, l)| pegangan(n.as_str()).is_some() || l.field_index(field).is_some_and(|i| cocok(&l.fields[i].1, &v.ty)))
             .map(|(n, _)| n.clone()).collect();
         calon.sort();
         let usai = self.fresh_label("tft.usai.");
@@ -769,6 +771,13 @@ impl Codegen {
                 self.emit(format!("{} = icmp eq i32 {}, {}", c2, kp, kata));
                 self.terminate(format!("br i1 {}, label %{}, label %{}", c2, ya, lain));
                 self.start_block(ya);
+                if let Some(h) = Self::nama_handle_pustaka(&st) {
+                    let lama = self.masuk_span(span);
+                    self.panik(&crate::interpreter::galat_index::tulis_handle(h, field));
+                    self.pulih_span(lama);
+                    self.start_block(lain);
+                    continue;
+                }
                 let s = self.buka_any(&o, &st, span)?;
                 let tempat = self.spill_to_place(&s);
                 let (fp, fty) = self.get_field_place(&tempat, &st, field, span)?;

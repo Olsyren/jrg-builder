@@ -515,6 +515,19 @@ fn rekursi_dalam_yang_berhenti_tetap_dijawab_llvm() {
     assert_eq!(l.keluaran.trim(), "300000 true 10000000 0");
 }
 
+/// #1632: `tangkap`, goroutine, dan `Future` boleh serekursif `main`. Dulu stack-nya 1 MiB, jadi rekursi yang jalan di `main`
+/// dan di dua mesin lain dijawab "stack habis" di sana.
+#[test]
+fn rekursi_di_korutin_sedalam_di_main() {
+    if !ada_clang() { eprintln!("lewati: clang tidak ada"); return; }
+    let src = "package main\nfn d(n: int) -> int { if n == 0 { return 0 }\n return d(n - 1) + 1 }\npub fn main() {\n\
+        wok(d(100000), tangkap(|| d(100000)))\n let c = make_chan(int, 0)\n spawn { c <- d(100000) }\n wok(<-c)\n\
+        wok(future::await(Future::new(d, 100000)))\n}";
+    let (v, l) = (jalankan_vm(src), jalankan_llvm(src));
+    assert!(v.sukses && l.sukses, "--vm: {}\nLLVM: {}", v.galat, l.galat);
+    assert_eq!(l.keluaran, v.keluaran);
+}
+
 /// `jvm::` lewat jembatan menjawab seperti acuan (#1372). Tanpa batas memori: JVM memesan ruang kelas 1 GiB dan di bawah
 /// `JRGC_BATAS_MEMORI=2048` mematikan prosesnya sendiri ("Could not allocate compressed class space").
 #[test]
@@ -717,6 +730,29 @@ fn stack_korutin_selesai_dilepas() {
     };
     let (sedikit, banyak) = (peta(5), peta(60));
     assert!(banyak < sedikit + 20, "pemetaan memori naik {} -> {} untuk 50 -> 600 goroutine", sedikit, banyak);
+}
+
+/// #1625: rekursi tak berujung berbingkai besar (heap) atau sedang (stack, melompati halaman penjaga) DILAPORKAN, di
+/// `main` maupun goroutine; bingkai heap milik badan `tangkap` yang gagal dilepas, jadi memorinya tidak menumpuk.
+#[test]
+fn bingkai_besar_dilaporkan_dan_dilepas() {
+    if !ada_clang() { eprintln!("lewati: clang tidak ada"); return; }
+    for n in [1500, 40000] {
+        let f = format!("package main\nfn dalam(n: int) -> int {{ var a: [{n}]int\n a[n % {n}] = n\n return dalam(n + 1) + a[0] }}\n");
+        let l = jalankan_llvm(&format!("{f}pub fn main() {{ wok(\"mulai\")\n wok(dalam(1)) }}"));
+        assert!(l.kode == Some(1) && l.keluaran == "mulai" && l.galat.contains("rekursi terlalu dalam di fungsi `dalam`"),
+            "main {}: {:?} {:?}\n{}", n, l.kode, l.keluaran, l.galat);
+        let l = jalankan_llvm(&format!("{f}pub fn main() {{ spawn {{ wok(dalam(1)) }}\n time::sleep_ms(1)\n wok(\"lanjut\") }}"));
+        assert!(l.keluaran == "lanjut" && l.galat.contains("rekursi terlalu dalam di fungsi `dalam`"),
+            "goroutine {}: {:?} {:?}\n{}", n, l.kode, l.keluaran, l.galat);
+    }
+    let dir = dir_uji("bingkai");
+    let bin = bangun_llvm(&dir, "bingkai", "package main\nfn gagal(n: int) -> int { var a: [40000]int\n a[n % 40000] = n\n \
+        if a[n % 40000] >= 0 { panik(\"x\") }\n return a[1] }\npub fn main() { var g = 0\n \
+        for i in 0..3000 { match tangkap(|| gagal(i)) { Ok(v) => { g += v }, Err(_) => { g += 1 } } }\n wok(g) }").expect("bangun");
+    let out = Command::new("sh").arg("-c").arg("ulimit -v 400000; exec \"$0\"").arg(&bin).output().expect("jalankan biner");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "3000", "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Kebuntuan yang terlihat dari goroutine `spawn` atau badan Future mengakhiri programnya SEKALI.
@@ -3562,6 +3598,8 @@ fn loop_closure_penulis_di_korutin_diboyong() {
         ("tangkap", true, "var s = \"\"\n var gagal = 0\n let f = |x: int| { s = str::repeat(\"z\", 600) + str(x)\n if x % 5 == 2 { panik(\"p\") } }\n for i in 0..200000 { let r = tangkap(|| panggil(f, i))\n if r.is_err() { gagal += 1 } }\n wok(s, gagal)"),
         ("tangkap_lalu_loop", false, "var s = \"\"\n let f = |x: int| { s = Z + str(x) }\n let r = tangkap(|| { for i in 0..1200000 { panggil(f, i) }\n s + \"!\" })\n wok(r, s)"),
         ("tugas", true, "var s = \"\"\n let f = |x: int| { s = str::repeat(\"z\", 600) + str(x) }\n for i in 0..200000 { let t = Future::new(|| { panggil(f, i)\n i })\n if future::await(t) != i || len(s) < 601 { wok(\"salah\", i) } }\n wok(s)"),
+        // #1615: closure yang ditulis langsung di `Future::new` menulis kotak aslinya, bukan salinannya.
+        ("tugas_langsung", true, "var s = \"\"\n for i in 0..200000 { let t = Future::new(|| { s = str::repeat(\"z\", 600) + str(i)\n i })\n if future::await(t) != i || len(s) < 601 { wok(\"salah\", i) } }\n wok(s)"),
         // Kotak lahir di wilayah pribadi: yang dikembalikan dari tengah putaran harus tetap terboyong sesudahnya.
         ("lolos_dari_wilayah", false, "let hasil = make_chan(string, 0)\n spawn { let g = cari(9)\n var s = \"\"\n let f = |x: int| { s = g(x) + str(x) }\n for i in 0..60000 { panggil(f, i)\n let t = kotak_sendiri(i % 10)\n if len(t) != 61 || len(g(i)) > 9 { wok(\"salah\", i) } }\n hasil <- s + g(3) }\n wok(<-hasil)"),
         // Enam saja: `--vm` memakai satu thread OS per goroutine, dan 20 sekaligus ditolak sistem saat suite ramai.
@@ -3595,6 +3633,239 @@ fn loop_closure_penulis_di_korutin_diboyong() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(gagal.is_empty(), "{}", gagal.join("\n"));
+}
+
+/// Tiap program (`N` = jumlah putaran) menjawab sama dengan `--vm` di 300 putaran dan muat 64 MiB di `banyak` putaran, dengan arena
+/// racun; yang `datar` harus melewati batas itu kalau penjaganya dimatikan lewat `mati`.
+fn uji_memori_putaran(label: &str, mati: &str, kasus: &[(&str, bool, usize, &str)]) {
+    if lewati_tanpa_clang(label) { return; }
+    if std::env::var("JRGC_BATAS_MEMORI").is_ok_and(|v| v.trim().is_empty()) {
+        eprintln!("lewati: tanpa batas memori (sapuan sanitizer)");
+        return;
+    }
+    let dir = dir_uji(label);
+    let mut gagal: Vec<String> = Vec::new();
+    for (nama, datar, banyak, sumber) in kasus {
+        let tulis = |n: usize| {
+            let f = dir.join(format!("{}{}.jrg", nama, n));
+            std::fs::write(&f, sumber.replace("0..N", &format!("0..{}", n))).unwrap();
+            f
+        };
+        let jalan = |f: &std::path::Path, tanpa: bool| {
+            let mut c = Command::new(jrgc());
+            c.arg(f).arg("--emit-llvm").arg("-o").arg(f.with_extension(if tanpa { "mati.bin" } else { "bin" }))
+                .env("JRG_SOPAN", "1").env("JRGC_BATAS_MEMORI", "64").env("JRG_ARENA_RACUN", "1");
+            if tanpa { c.env(mati, "1"); }
+            c.output().unwrap()
+        };
+        let teks = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+        let (kecil, besar) = (tulis(300), tulis(*banyak));
+        let vm = Command::new(jrgc()).arg(&kecil).arg("--vm").env("JRG_SOPAN", "1").output().unwrap();
+        let ll = jalan(&kecil, false);
+        let galat = |b: &[u8]| teks(b).lines().find(|l| l.contains("error")).unwrap_or("").to_string();
+        if (vm.status.code(), teks(&vm.stdout), galat(&vm.stderr)) != (ll.status.code(), teks(&ll.stdout), galat(&ll.stderr)) {
+            gagal.push(format!("{}: jawaban beda\n  vm   {:?} {} {}\n  llvm {:?} {} {}", nama, vm.status.code(), teks(&vm.stdout),
+                teks(&vm.stderr), ll.status.code(), teks(&ll.stdout), teks(&ll.stderr)));
+            continue;
+        }
+        if !vm.status.success() { continue; }
+        let baru = jalan(&besar, false);
+        if !baru.status.success() { gagal.push(format!("{}: harus muat 64 MiB:\n{}", nama, teks(&baru.stderr))); }
+        if !datar { continue; }
+        let tua = jalan(&besar, true);
+        if tua.status.success() || !teks(&tua.stderr).contains("memori habis") {
+            gagal.push(format!("{}: tanpa penjaganya seharusnya melewati 64 MiB:\n{}", nama, teks(&tua.stderr)));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(gagal.is_empty(), "{}", gagal.join("\n"));
+}
+
+/// #1620: pegangan pesan adalah penunjuk, dan di Android bita teratasnya bertanda: dibandingkan sebagai bilangan bertanda ia
+/// negatif, jadi `h > 1` tidak pernah benar dan tiap pesan channel berisi teks bocor. Mesin CI tidak bisa memperlihatkannya.
+#[test]
+fn pegangan_pesan_dibandingkan_tak_bertanda() {
+    let akar = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (berkas, dilarang) in [("runtime/src/lib.rs", &["if h > 1", "&& h > 1", "h <= 1"][..]),
+                               ("src/llvm/korutin.c", &["(s->pesan > 1", "(s->pesan <= 1", "(h > 1", "(h <= 1"][..])] {
+        let isi = std::fs::read_to_string(akar.join(berkas)).unwrap();
+        let kena: Vec<&str> = isi.lines().filter(|l| !l.trim_start().starts_with("//") && dilarang.iter().any(|d| l.contains(d))).collect();
+        assert!(kena.is_empty(), "{}: {:?}", berkas, kena);
+    }
+}
+
+/// #1616: dua korutin yang bergantian tiap putaran (kirim, terima, tidur) menahan seluruh sampahnya: titik simpan loopnya gugur
+/// tiap giliran. Sekarang loop yang bersih menunggu dengan diam, juga di `main` dan di fungsi biasa.
+#[test]
+fn loop_bergiliran_tidak_menumpuk_memori() {
+    uji_memori_putaran("bergiliran", "JRGC_TANPA_DIAM", &[
+        ("pingpong", true, 20000, r#"package main
+var LOG = ""
+var KAS = {"a": "0"}
+fn kerja(x: int) -> string { str::repeat("z", 4000) + str(x) }
+pub fn main() {
+    let maju = make_chan(int, 0)
+    let balik = make_chan(int, 0)
+    spawn { for i in 0..N { let x = <-maju
+        LOG = kerja(x)
+        balik <- x + 1 } }
+    var n = 0
+    for i in 0..N { maju <- i
+        n = n + (<-balik) + len(LOG) }
+    wok(n, len(LOG), LOG[3998:])
+}
+"#),
+        ("pipa", true, 20000, r#"package main
+var LOG = ""
+var KAS = {"a": "0"}
+fn kerja(x: int) -> string { str::repeat("z", 4000) + str(x) }
+pub fn main() {
+    let a = make_chan(int, 4)
+    let b = make_chan(string, 4)
+    let c = make_chan(int, 0)
+    spawn { for i in 0..N { a <- i } }
+    spawn { for i in 0..N { let x = <-a
+        KAS["k" + str(x % 9)] = kerja(x)
+        b <- "q" + str(x) } }
+    spawn { var t = 0
+        for i in 0..N { let s = <-b
+        LOG = s + kerja(i)
+        t = t + len(s) + len(KAS["k" + str(i % 9)]) }
+        c <- t }
+    wok(<-c, len(LOG), len(KAS))
+}
+"#),
+        ("polos", false, 20000, r#"package main
+fn kerja(x: int) -> string { str::repeat("z", 4000) + str(x) }
+pub fn main() {
+    let a = make_chan(string, 4)
+    let b = make_chan(int, 0)
+    spawn { for i in 0..N { let t = kerja(i)
+        a <- t
+        let u = t + "u"
+        a <- u } }
+    spawn { var n = 0
+        for i in 0..N { let x = <-a
+        let w = x + "w"
+        time::sleep_ms(0)
+        let y = <-a
+        n = n + len(w + y) }
+        b <- n }
+    wok(<-b)
+}
+"#),
+        ("lompat", false, 20000, r#"package main
+var LOG = ""
+var KAS = {"a": "0"}
+fn kerja(x: int) -> string { str::repeat("z", 4000) + str(x) }
+pub fn main() {
+    let c = make_chan(int, 0)
+    spawn { for i in 0..300 { c <- i } }
+    var s = ""
+    defer wok("tunda", 1)
+    'luar: for a in 0..10 {
+        for b in 0..100 {
+            let x = <-c
+            LOG = kerja(x)
+            s = "n" + str(x) + LOG[3999:]
+            if x % 30 == 29 { continue 'luar }
+            if x > 250 { break 'luar }
+        }
+    }
+    wok(s, LOG[3998:])
+    loop {
+        let x = <-c
+        LOG = kerja(x)
+        if x == 280 { panik("gagal di " + LOG[3999:] + " " + s) }
+    }
+}
+"#),
+        ("pembawa", false, 20000, r#"package main
+var LOG = ""
+var KAS = {"a": "0"}
+fn kerja(x: int) -> string { str::repeat("z", 4000) + str(x) }
+pub fn main() {
+    let maju = make_chan(int, 0)
+    let balik = make_chan(string, 0)
+    spawn { for i in 0..N { let x = <-maju
+        balik <- "p" + str(x) } }
+    var s = "awal"
+    var xs: []string = []
+    for i in 0..N {
+        maju <- i
+        let y = <-balik
+        s = str::repeat("y", 4000) + y
+        xs = xs + [y]
+        if len(xs) > 5 { xs = xs[4:] }
+    }
+    wok(len(s), s[3999:], xs)
+}
+"#),
+    ]);
+}
+
+/// #1626: `arr::sort_by_key(xs, |x| ..)` dan method atas `var` modul dulu tidak dikenal penjaga, jadi loopnya menumpuk.
+#[test]
+fn loop_hof_bernamespace_dipulihkan() {
+    const ISI: &str = "package main\nvar D: []int = []\nfn siap() { for i in 0..1000 { D = D + [1000 - i] } }\n";
+    let kasus: Vec<(&str, bool, usize, String)> = [
+        ("kelompok", 600, "s += len(arr::group_by(D, |x| x % 10))"),
+        ("urut_kunci", 3000, "s += D.sort_by_key(|x| x % 7)[i % 1000]"),
+        ("ratakan", 3000, "s += len(arr::flat_map(D, |x| [x, i]))"),
+        ("tiap", 20000, "var n = 0\n arr::each(D.map(|x| x + i), |x| { n = n + x })\n s = (s + n) % 1000003"),
+    ].iter().map(|(n, b, isi)| (*n, true, *b, format!("{}pub fn main() {{ siap()\n var s = 0\n for i in 0..N {{ {} }}\n wok(s) }}\n", ISI, isi))).collect();
+    let kasus: Vec<(&str, bool, usize, &str)> = kasus.iter().map(|(n, d, b, s)| (*n, *d, *b, s.as_str())).collect();
+    uji_memori_putaran("loop_hof_bernamespace_dipulihkan", "JRGC_TANPA_PULIH_ARENA", &kasus);
+}
+
+/// #1617: `Chan::new` (isinya bertag) dan method `Option`/`Result` yang belum dikenal penjaga (`unwrap_err`, `expect`, `ok`, `err`,
+/// `map_err`, `and_then`) membuat loop pemanggilnya tidak pernah dipulihkan. Isi yang tak bisa disalin tetap utuh sampai diterima.
+#[test]
+fn loop_channel_bertag_dan_method_opsi_dipulihkan() {
+    uji_memori_putaran("opsi_bertag", "JRGC_TANPA_PULIH_ARENA", &[
+        ("pilihan", true, 300000, r#"package main
+struct K { pub f: fn(int) -> string, pub n: int }
+fn r(n: int) -> Result<string, string> { if n % 2 == 0 { Ok("genap" + str(n)) } else { Err("ganjil" + str(n)) } }
+fn o(n: int) -> Option<string> { if n % 3 == 0 { Some("tiga" + str(n)) } else { None } }
+pub fn main() {
+    var s = 0
+    for i in 0..N {
+        let isi = "z" + str(i)
+        s += len(r(i * 2 + 1).unwrap_err()) + len(r(i * 2).expect("ada " + isi)) + len(o(i * 3).expect("ada"))
+        s += len(r(i).map_err(|e| e + isi).err().unwrap_or(isi)) + len(r(i).ok().unwrap_or(isi))
+        s += len(o(i).and_then(|x| Some(x + isi)).unwrap_or("k"))
+        s += len(tangkap(|| { panik("x" + isi)
+            1 }).unwrap_err().pesan)
+    }
+    wok(s)
+}
+"#),
+        ("bertag", true, 200000, r#"package main
+pub fn main() {
+    let luar = Chan::new(4)
+    var s = 0
+    var simpan: []string = []
+    for i in 0..N {
+        let c = Chan::new(1)
+        c <- i
+        s = s + (<-c)
+        let d = Chan::new(2)
+        d <- "teks" + str(i)
+        d <- [i, i + 1]
+        s = s + len(str(<-d)) + len(<-d)
+        if i % 5000 == 7 {
+            let k = "sel" + str(i)
+            luar <- [|x: int| k + str(x), k + "!"]
+        }
+        if i % 5000 == 9 {
+            let f = <-luar
+            simpan = simpan + [str(f[1])]
+        }
+    }
+    wok(s, simpan)
+}
+"#),
+    ]);
 }
 
 /// #1597: closure yang jadi nilai dan menulis tangkapan BUKAN skalar menitipkan penunjuk arena, jadi dugaan skalar penjaga wajib
@@ -4419,7 +4690,7 @@ fn handler_dok_serve_tidak_menumpuk_memori() {
     let (tumbuh, jawab) = ukur_server("serve_mem", src, &[], &[]);
     assert_eq!(jawab, "16004:/m");
     assert!(tumbuh < 4000, "handler bersih menumpuk {} KB untuk 2000 permintaan", tumbuh);
-    let (tumbuh_mati, _) = ukur_server("serve_mem_mati", src, &[], &[("JRG_WILAYAH_MATI", "1")]);
+    let (tumbuh_mati, _) = ukur_server("serve_mem_mati", src, &[("JRGC_TANPA_PULIH_ARENA", "1")], &[("JRG_WILAYAH_MATI", "1")]);
     assert!(tumbuh_mati > 16000, "tanpa wilayah handler ini seharusnya menumpuk ±32 MB, terukur {} KB — instrumennya tidak membuktikan apa-apa", tumbuh_mati);
 }
 
@@ -4586,4 +4857,82 @@ pub fn main() {
         g lajur ke-1 `u64x2` tidak bisa berisi `{u}` (di luar `u64`)\n\
         h `u64x2::splat`: lajur tidak bisa berisi `{u}` (di luar `u64`)\ntrue true true true\n");
     assert_eq!(keluar, harus, "stderr: {}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// #1614: tanpa `-o` hasilnya cuma untuk dijalankan. Dua `jrgc` di satu folder tidak bertukar program, `a.out` milik
+/// pemakai tidak tersentuh, dan tidak ada yang tertinggal — juga sesudah `kill`, yang diteruskan ke programnya.
+#[cfg(unix)]
+#[test]
+fn jalan_tanpa_o_tidak_berbagi_a_out() {
+    use std::io::{BufRead, Read};
+    use std::os::unix::process::ExitStatusExt;
+    if lewati_tanpa_clang("jalan_tanpa_o_tidak_berbagi_a_out") { return; }
+    let dir = dir_uji("tanpa_o");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(dir.join("a.out"), "milik pemakai").unwrap();
+    for i in 0..2 { std::fs::write(dir.join(format!("p{i}.jrg")), format!("package main\npub fn main() {{ wok(\"program {i}\") }}\n")).unwrap(); }
+    std::fs::write(dir.join("lama.jrg"), "package main\npub fn main() {\n    wok(\"mulai\")\n    time::sleep(60)\n}\n").unwrap();
+    let jalan = |nama: &str| {
+        let mut c = Command::new(jrgc());
+        c.current_dir(&dir).env("TMPDIR", &tmp).env("JRG_SOPAN", "1").arg(nama).arg("--emit-llvm")
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        c
+    };
+    let sisa = || std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("jrgc-jalan")).collect::<Vec<_>>();
+    let anak: Vec<_> = (0..2).map(|i| jalan(&format!("p{i}.jrg")).spawn().unwrap()).collect();
+    for (i, a) in anak.into_iter().enumerate() {
+        let o = a.wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), format!("program {i}\n"), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("a.out")).unwrap(), "milik pemakai");
+    assert!(!dir.join("a.out.ll").exists() && sisa().is_empty(), "tertinggal: {:?}", sisa());
+
+    let mut a = jalan("lama.jrg").spawn().unwrap();
+    let mut keluar = std::io::BufReader::new(a.stdout.take().unwrap());
+    let mut baris = String::new();
+    keluar.read_line(&mut baris).unwrap();
+    assert_eq!(baris, "mulai\n");
+    assert_eq!(sisa().len(), 1);
+    let mulai = std::time::Instant::now();
+    // SAFETY: cuma mengirim sinyal ke anak yang belum ditunggu.
+    unsafe { libc::kill(a.id() as i32, libc::SIGTERM); }
+    assert_eq!(a.wait().unwrap().signal(), Some(libc::SIGTERM));
+    // Pipanya tertutup cuma kalau programnya ikut mati.
+    keluar.read_to_string(&mut baris).unwrap();
+    assert!(mulai.elapsed().as_secs() < 30, "programnya tetap jalan sesudah jrgc dihentikan");
+    assert!(sisa().is_empty(), "tertinggal: {:?}", sisa());
+
+    // Dengan `--no-run` hasilnya memang diminta: tetap `a.out` di folder kerja.
+    assert!(jalan("p0.jrg").arg("--no-run").output().unwrap().status.success());
+    assert_eq!(String::from_utf8_lossy(&Command::new(dir.join("a.out")).output().unwrap().stdout), "program 0\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #1614: sinyal yang datang tepat saat programnya lahir tetap sampai ke programnya. Celahnya sempit, jadi `signal()` di sini
+/// diperlambat lewat `LD_PRELOAD`; penangkap yang dipasang sesudah `spawn` selalu meninggalkan program yatim.
+#[cfg(target_os = "linux")]
+#[test]
+fn sinyal_saat_programnya_lahir_tetap_diteruskan() {
+    use std::os::unix::process::ExitStatusExt;
+    if lewati_tanpa_clang("sinyal_saat_programnya_lahir_tetap_diteruskan") { return; }
+    let dir = dir_uji("sinyal_lahir");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(dir.join("jeda.c"), "#define _GNU_SOURCE\n#include <signal.h>\n#include <unistd.h>\n#include <dlfcn.h>\n\
+        typedef void (*Tangan)(int);\nTangan signal(int s, Tangan h) {\n    static Tangan (*asli)(int, Tangan);\n\
+        if (!asli) asli = (Tangan (*)(int, Tangan))dlsym(RTLD_NEXT, \"signal\");\n\
+        if (s == SIGTERM && h != SIG_DFL) usleep(300000);\n    return asli(s, h);\n}\n").unwrap();
+    let clang = std::env::var("JRGC_CLANG").unwrap_or_else(|_| "clang".to_string());
+    let so = dir.join("jeda.so");
+    assert!(Command::new(clang).current_dir(&dir).args(["-shared", "-fPIC", "jeda.c", "-ldl", "-o"]).arg(&so).status().unwrap().success());
+    std::fs::write(dir.join("p.jrg"), "package main\nextern \"C\" {\n    fn getppid() -> i32\n    fn kill(p: i32, s: i32) -> i32\n}\n\
+        pub fn main() {\n    let _ = kill(getppid().unwrap(), 15 as i32)\n    time::sleep(2)\n    wok(\"yatim\")\n}\n").unwrap();
+    let o = Command::new(jrgc()).current_dir(&dir).env("TMPDIR", &tmp).env("LD_PRELOAD", &so).args(["p.jrg", "--emit-llvm"]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.signal(), Some(libc::SIGTERM), "{}", String::from_utf8_lossy(&o.stderr));
+    let sisa: Vec<_> = std::fs::read_dir(&tmp).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().starts_with("jrgc-jalan")).collect();
+    assert!(sisa.is_empty(), "tertinggal: {:?}", sisa);
+    let _ = std::fs::remove_dir_all(&dir);
 }

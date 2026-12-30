@@ -588,12 +588,12 @@ impl Codegen {
                 self.emit(format!("{} = call i8 @jrg_sama_buram(i32 {}, ptr {}, ptr {})", rb, lw, lp, rp));
                 self.dan_ke_slot(slot, &Val { text: rb, ty: JrgType::Bool });
                 self.terminate(format!("br label %{}", l_gab));
-                // Dua tuple sama panjang tapi beda tipe elemen bisa saja sama isinya (`(1, 2)` lawan
-                // `(1.0, 2.0)`): belum bisa dibandingkan di sini, jadi ditolak, bukan dijawab `false`.
+                // Dua tuple sama panjang tapi beda tipe elemen (`(1, 2)` lawan `(1.0, 2.0)`), dan dua instans generik
+                // (`Some(1)` lawan `Some(1.0)`), bisa sama isinya: dulu yang kedua dijawab `false` (#1628).
                 self.start_block(l_beda);
                 let (la, ra, sp, ad, dua) = (self.fresh("aqa."), self.fresh("aqa."), self.fresh("aqa."), self.fresh("aqa."), self.fresh("aqa."));
-                self.emit(format!("{} = call i32 @jrg_buram_aritas(i32 {})", la, lw));
-                self.emit(format!("{} = call i32 @jrg_buram_aritas(i32 {})", ra, rw));
+                self.emit(format!("{} = call i32 @jrg_buram_keluarga(i32 {})", la, lw));
+                self.emit(format!("{} = call i32 @jrg_buram_keluarga(i32 {})", ra, rw));
                 self.emit(format!("{} = icmp eq i32 {}, {}", sp, la, ra));
                 self.emit(format!("{} = icmp sgt i32 {}, 0", ad, la));
                 self.emit(format!("{} = and i1 {}, {}", dua, sp, ad));
@@ -824,34 +824,86 @@ impl Codegen {
         Ok(())
     }
 
-    /// `@tup.larik.N(ptr) -> %JrgAny`: tuple buram ke-N sebagai larik bertag berisi elemennya; yang bukan tuple nil.
+    /// Isi beralamat (`(tipe, penunjuk)`) dikotak jadi larik bertag, dengan `awal` di depannya kalau ada.
+    fn larik_bertag_dari(&mut self, awal: Option<Val>, isi: &[(JrgType, String)], span: Span) -> Result<Val, String> {
+        let n = (isi.len() + awal.is_some() as usize).to_string();
+        let buf = self.buffer_baru(&n, &JrgType::Any);
+        let mut nilai: Vec<Val> = awal.into_iter().collect();
+        for (t, p) in isi { let x = self.load_place(p, t); nilai.push(x); }
+        for (i, x) in nilai.iter().enumerate() {
+            let x = self.kotak_any(x, span)?;
+            let dp = self.fresh("tupl.");
+            self.emit(format!("{} = getelementptr %JrgAny, ptr {}, i64 {}", dp, buf, i));
+            self.emit(format!("store %JrgAny {}, ptr {}", x.text, dp));
+        }
+        let sl = self.rakit_slice(&buf, &n, &JrgType::Any);
+        self.kotak_any(&sl, span)
+    }
+
+    /// `@tup.larik.N(ptr) -> %JrgAny`: tuple buram ke-N sebagai larik bertag berisi elemennya; instans generik juga
+    /// (struct: field-fieldnya; enum: nomor varian lalu muatannya), untuk `==`. Yang lain nil.
     pub(crate) fn pancarkan_tup_larik(&mut self, no: usize) -> Result<(), String> {
         let t = self.tipe_buram[no].clone();
         let nol = Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 };
         self.mulai_fungsi_kosong(JrgType::Any);
-        let k = match &t {
-            JrgType::Tuple(ts) if !ts.is_empty() => {
-                let n = ts.len().to_string();
-                let buf = self.buffer_baru(&n, &JrgType::Any);
-                for (i, et) in ts.iter().enumerate() {
-                    let gp = self.fresh("tupl.");
-                    self.emit(format!("{} = getelementptr {}, ptr %p, i32 0, i32 {}", gp, t.llvm_ty(), i));
-                    let x = self.load_place(&gp, et);
-                    let x = self.kotak_any(&x, nol)?;
-                    let dp = self.fresh("tupl.");
-                    self.emit(format!("{} = getelementptr %JrgAny, ptr {}, i64 {}", dp, buf, i));
-                    self.emit(format!("store %JrgAny {}, ptr {}", x.text, dp));
-                }
-                let sl = self.rakit_slice(&buf, &n, &JrgType::Any);
-                self.kotak_any(&sl, nol)?
+        let k = match self.isi_tup_larik(&t, nol) {
+            Ok(k) => k,
+            // Instans generik berisi yang tak bisa dikotak: gagal kalau memang dibandingkan, bukan menolak programnya.
+            Err(_) if !matches!(t, JrgType::Tuple(_)) => {
+                let _ = self.take_function_body();
+                self.selesai_fungsi_kosong();
+                self.mulai_fungsi_kosong(JrgType::Any);
+                self.panik(&format!("membandingkan `{}` dari tempat campur tipe belum didukung backend --emit-llvm", t.nama_typeof()));
+                Val::unit()
             }
-            _ => Val { text: "zeroinitializer".into(), ty: JrgType::Any },
+            Err(e) => return Err(e),
         };
-        self.terminate(format!("ret %JrgAny {}", k.text));
+        if !self.is_terminated() { self.terminate(format!("ret %JrgAny {}", k.text)); }
         let badan = self.take_function_body();
         self.tambah_definisi(format!("define internal %JrgAny @tup.larik.{}(ptr %p) {{\n{}}}\n", no + 1, badan));
         self.selesai_fungsi_kosong();
         Ok(())
+    }
+
+    fn isi_tup_larik(&mut self, t: &JrgType, nol: Span) -> Result<Val, String> {
+        let letak = |cg: &mut Self, ty: &str, p: &str, i: usize| {
+            let gp = cg.fresh("tupl.");
+            cg.emit(format!("{} = getelementptr {}, ptr {}, i32 0, i32 {}", gp, ty, p, i));
+            gp
+        };
+        let mut hasil = Val { text: "zeroinitializer".into(), ty: JrgType::Any };
+        match t {
+            JrgType::Tuple(ts) if !ts.is_empty() => {
+                let isi: Vec<_> = ts.iter().enumerate().map(|(i, e)| (e.clone(), letak(self, &t.llvm_ty(), "%p", i))).collect();
+                hasil = self.larik_bertag_dari(None, &isi, nol)?;
+            }
+            JrgType::Struct(n) if n.contains('$') => if let Some(l) = self.types.structs.get(n).cloned() {
+                let isi: Vec<_> = l.fields.iter().enumerate().map(|(i, f)| (f.1.clone(), letak(self, &t.llvm_ty(), "%p", i))).collect();
+                hasil = self.larik_bertag_dari(None, &isi, nol)?;
+            },
+            JrgType::Enum(n) if n.contains('$') => if let Some(l) = self.types.enums.get(n).cloned() {
+                let tp = letak(self, &t.llvm_ty(), "%p", 0);
+                let tag = self.load_place(&tp, &JrgType::I32);
+                let nomor = self.coerce_longgar(&tag, &JrgType::int_bawaan());
+                let lain = self.fresh_label("tupl.lain.");
+                let isi: Vec<_> = l.variants.iter().filter(|v| !v.payload.field_types().is_empty())
+                    .map(|v| (v.clone(), self.fresh_label("tupl.v."))).collect();
+                let kasus: String = isi.iter().map(|(v, l)| format!(" i32 {}, label %{}", v.tag, l)).collect();
+                self.terminate(format!("switch i32 {}, label %{} [{} ]", tag.text, lain, kasus));
+                for (v, label) in isi {
+                    self.start_block(label);
+                    let b = letak(self, &t.llvm_ty(), "%p", 1);
+                    let ps = v.payload.as_llvm_struct();
+                    let f: Vec<_> = v.payload.field_types().into_iter().enumerate().map(|(i, e)| (e, letak(self, &ps, &b, i))).collect();
+                    let k = self.larik_bertag_dari(Some(nomor.clone()), &f, nol)?;
+                    self.terminate(format!("ret %JrgAny {}", k.text));
+                }
+                self.start_block(lain);
+                hasil = self.larik_bertag_dari(Some(nomor), &[], nol)?;
+            },
+            _ => {}
+        }
+        Ok(hasil)
     }
 
     /// `@jrg_tuple_ke_larik(kata, p)`: pemilih `@tup.larik.N` menurut kata-tag buramnya.

@@ -380,6 +380,8 @@ pub struct Codegen {
     pub(crate) situs_sebar: Vec<super::codegen_desk::SitusSebar>,
     pub(crate) pakai_desk: bool,
     pub(crate) desk_metode: Option<Vec<crate::parser::FnParam>>,
+    /// Nama yang tetap ditangkap lewat kotak aslinya oleh closure `move` berikutnya (pembungkus `Future::new`, #1615).
+    pub(crate) tangkap_acuan: std::collections::HashSet<String>,
     /// Fungsi bantu per tipe berulang (`tampil.tipe.T`, …) yang sudah diantre.
     pub(crate) bantu_tipe_ada: std::collections::HashSet<String>,
     /// Tipe yang badan fungsi bantunya sedang dibangun: tingkat pertamanya diturunkan sebaris.
@@ -632,6 +634,7 @@ impl Codegen {
             situs_sebar: Vec::new(),
             pakai_desk: false,
             desk_metode: None,
+            tangkap_acuan: Default::default(),
             bantu_tipe_ada: std::collections::HashSet::new(),
             sebaris_sekali: None,
             salin_di_bantu: false,
@@ -943,11 +946,14 @@ impl Codegen {
         self.finished_blocks.push((lbl, lines));
 
         let mut out = String::new();
-        let mut entry_allocas = Some(std::mem::take(&mut self.entry_allocas));
+        let mut entry_allocas = std::mem::take(&mut self.entry_allocas);
+        let bingkai = pindah_bingkai(&mut entry_allocas);
+        let mut entry_allocas = Some(entry_allocas);
         for (label, lines) in self.finished_blocks.drain(..) {
             out.push_str(&label);
             out.push_str(":\n");
             if label == "entry" {
+                if bingkai > 0 { out.push_str(&format!("  %jrg.bingkai = call ptr @jrg_bingkai_masuk(i64 {})\n", bingkai)); }
                 for line in entry_allocas.take().unwrap_or_default() {
                     out.push_str(&line);
                     out.push('\n');
@@ -958,15 +964,19 @@ impl Codegen {
                 out.push('\n');
             }
         }
+        if bingkai > 0 {
+            self.ensure_extern("declare noalias ptr @jrg_bingkai_masuk(i64) nounwind", "jrg_bingkai_masuk");
+            self.ensure_extern("declare void @jrg_bingkai_keluar(ptr) nounwind", "jrg_bingkai_keluar");
+            out = out.replace("\n  ret ", "\n  call void @jrg_bingkai_keluar(ptr %jrg.bingkai)\n  ret ");
+        }
         self.salin_larik_lewat_memcpy(out)
     }
 
-    /// `%x = load [N x T], ptr %s` LANGSUNG diikuti `store [N x T] %x, ptr %d`, `%x` tak dipakai lagi, larik ≥ 256 B →
-    /// `llvm.memcpy`: larik besar sebagai satu nilai SSA membuat clang memecahnya jadi N operasi (`[0; 50000]` dibunuh).
+    /// `%x = load T, ptr %s` diikuti `store T %x, ptr %d` (di antaranya cuma `getelementptr`), `%x` tak dipakai lagi, `T`
+    /// larik ≥ 256 B atau agregat yang memuatnya → `llvm.memcpy`: sebagai satu nilai SSA clang memecahnya jadi N operasi,
+    /// kuadratik (`[0; 50000]` dibunuh, struct berisi `[30000]int` tak pernah selesai dikompilasi, #1627).
     fn salin_larik_lewat_memcpy(&mut self, body: String) -> String {
-        if !body.contains("store [") { return body; }
-        let lebar = |t: &str| -> Option<u64> { Some(match t { "i8" | "i1" => 1, "i16" => 2, "i32" | "float" => 4,
-            "i64" | "double" | "ptr" => 8, "i128" | "fp128" => 16, _ => return None }) };
+        if !body.contains("store [") && !body.contains("store {") && !body.contains("store %") { return body; }
         let baris: Vec<&str> = body.lines().collect();
         // Penanda posisi `-g` (` ;@lo:berkas`) bukan bagian operan; yang ikut memcpy penanda milik `store`-nya.
         let pisah = |l: &str| l.split_once(" ;@").map_or((l.to_string(), String::new()), |(k, t)| (k.to_string(), format!(" ;@{}", t)));
@@ -975,22 +985,24 @@ impl Codegen {
         let mut i = 0;
         while i < baris.len() {
             let parsed = (|| {
-                if !baris[i].contains(" = load [") { return None; }
-                let (muat, simpan) = (pisah(baris[i].trim_start()).0, pisah(baris.get(i + 1)?.trim_start()));
-                let (x, kanan) = muat.split_once(" = load [")?;
-                let (ty, src) = kanan.split_once("], ptr ")?;
-                let (n, el) = ty.split_once(" x ")?;
-                let byte = n.parse::<u64>().ok()? * lebar(el)?;
-                let dst = simpan.0.strip_prefix(&format!("store [{}] {}, ptr ", ty, x))?;
+                let (x, kanan) = baris[i].trim_start().split_once(" = load ")?;
+                if !kanan.starts_with(['[', '{', '%']) { return None; }
+                let kanan = pisah(kanan).0;
+                let (ty, src) = kanan.rsplit_once(", ptr ")?;
+                let sela = baris[i + 1..].iter().take_while(|l| l.contains(" = getelementptr ")).count();
+                let simpan = pisah(baris.get(i + 1 + sela)?.trim_start());
+                let dst = simpan.0.strip_prefix(&format!("store {} {}, ptr ", ty, x))?;
+                let byte = self.ukuran_salin(ty)?;
                 let dipakai = body.match_indices(x).filter(|(k, _)| {
                     !body[k + x.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '.' || c == '_')
                 }).count();
-                (byte >= 256 && dipakai == 2 && !src.contains(',') && !dst.contains(',')).then(|| (byte, src.to_string(), dst.to_string(), simpan.1.clone()))
+                (dipakai == 2 && !src.contains(',') && !dst.contains(',')).then(|| (byte, src.to_string(), dst.to_string(), simpan.1.clone(), sela))
             })();
-            if let Some((byte, src, dst, tanda)) = parsed {
+            if let Some((byte, src, dst, tanda, sela)) = parsed {
+                for l in &baris[i + 1..=i + sela] { keluar.push_str(l); keluar.push('\n'); }
                 keluar.push_str(&format!("  call void @llvm.memcpy.p0.p0.i64(ptr {}, ptr {}, i64 {}, i1 false){}\n", dst, src, byte, tanda));
                 ganti = true;
-                i += 2;
+                i += 2 + sela;
                 continue;
             }
             keluar.push_str(baris[i]);
@@ -999,6 +1011,29 @@ impl Codegen {
         }
         if ganti { self.ensure_extern("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)", "llvm.memcpy.p0.p0.i64"); }
         keluar
+    }
+
+    /// Ukuran salinan sebuah tipe IR kalau ia pantas lewat `memcpy`: larik skalar ≥ 256 B, atau agregat yang memuat larik
+    /// sepanjang 32 ke atas (ukurannya dihitung LLVM sendiri). Struct biasa tetap satu nilai SSA.
+    fn ukuran_salin(&self, ty: &str) -> Option<String> {
+        let lebar = |t: &str| -> Option<u64> { Some(match t { "i8" | "i1" => 1, "i16" => 2, "i32" | "float" => 4,
+            "i64" | "double" | "ptr" => 8, "i128" | "fp128" => 16, _ => return None }) };
+        if let Some((n, el)) = ty.strip_prefix('[').and_then(|t| t.strip_suffix(']')).and_then(|t| t.split_once(" x ")) {
+            if let (Ok(n), Some(l)) = (n.parse::<u64>(), lebar(el)) { return (n * l >= 256).then(|| (n * l).to_string()); }
+        }
+        self.memuat_larik_panjang(ty, 0).then(|| format!("ptrtoint (ptr getelementptr ({}, ptr null, i64 1) to i64)", ty))
+    }
+
+    fn memuat_larik_panjang(&self, ty: &str, dalam: u32) -> bool {
+        if dalam > 16 { return false; }
+        let langsung = ty.match_indices(" x ").any(|(i, _)| {
+            let n = &ty[ty[..i].rfind('[').map_or(i, |k| k + 1)..i];
+            n.parse::<u64>().is_ok_and(|n| n >= 32)
+        });
+        langsung || ty.match_indices("%\"").any(|(i, _)| {
+            let nama = ty[i + 2..].split('"').next().unwrap_or("");
+            self.types.structs.get(nama).is_some_and(|l| l.fields.iter().any(|(_, t)| self.memuat_larik_panjang(&t.llvm_ty(), dalam + 1)))
+        })
     }
 
     // ── scopes / locals ─────────────────────────────────────────────────
@@ -1037,7 +1072,13 @@ impl Codegen {
     }
 
     pub fn alloca_typed(&mut self, prefix: &str, ty: &JrgType) -> String {
-        self.alloca_raw(prefix, &ty.llvm_ty(), Some(self.align_of_hint(ty)))
+        let (rata, ukuran) = (self.align_of_hint(ty), self.types.sizeof(ty));
+        let reg = self.alloca_raw(prefix, &ty.llvm_ty(), Some(rata));
+        // Stack goroutine bisa cuma 1 MiB: `[150000]int` lokal di sana dulu mati tanpa laporan (#1625).
+        if ukuran > LOKAL_BESAR {
+            if let Some(l) = self.entry_allocas.last_mut() { l.push_str(&format!("{}{} {}", TANDA_BESAR, ukuran, rata)); }
+        }
+        reg
     }
 
     pub fn alloca_raw(&mut self, prefix: &str, llvm_ty: &str, align: Option<u64>) -> String {
@@ -1374,6 +1415,7 @@ impl Codegen {
         self.debug_kepala.clear();
         self.memo_teks_lokal = None;
         self.kursor_teks_lokal = None;
+        self.diam = Default::default();
         self.cur_label = "entry".to_string();
         self.terminated = false;
         self.loop_stack.clear();
@@ -1562,7 +1604,8 @@ impl Codegen {
         let lapis = self.unit_lapis.map(|n| format!("m{}$", n));
         let alok = self.alok_sebaris();
         for def in &self.fn_defs {
-            let d = super::situs::nolkan_panik_tanpa_situs(def, lapis.as_deref());
+            let def = periksa_halaman(def);
+            let d = super::situs::nolkan_panik_tanpa_situs(&def, lapis.as_deref());
             out.push_str(&if alok { d.replace("call ptr @jrg_alloc(", "call ptr @jrg.alok(") } else { d.into_owned() });
             out.push('\n');
         }
@@ -1582,6 +1625,7 @@ impl Codegen {
         if self.pakai_sama_buram {
             out.push_str(&self.definisi_sama_buram());
         }
+        if self.pakai_sama_buram { out.push_str(&self.definisi_keluarga_buram()); }
         if self.pakai_sama_buram || self.pakai_aritas_buram {
             out.push_str(&self.definisi_aritas_buram());
         }
@@ -1609,6 +1653,38 @@ impl Codegen {
 
 }
 
+
+/// Lokal di atas ukuran ini (bita) tinggal di bingkai heap, bukan di stack (#1625).
+const LOKAL_BESAR: u64 = 16 * 1024;
+const TANDA_BESAR: &str = " ;!besar ";
+
+/// Baris `alloca` bertanda besar jadi letak di satu bingkai heap milik fungsinya; jawabannya ukuran bingkai itu.
+fn pindah_bingkai(baris: &mut [String]) -> u64 {
+    let mut n = 0u64;
+    for l in baris {
+        let Some((kiri, kanan)) = l.split_once(TANDA_BESAR) else { continue };
+        let Some((reg, _)) = kiri.split_once(" = ") else { continue };
+        let mut bagian = kanan.splitn(3, ' ');
+        let mut angka = || bagian.next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        let (ukuran, rata) = (angka(), angka().max(1));
+        n = n.next_multiple_of(rata);
+        let ekor = bagian.next().map_or(String::new(), |t| format!(" {}", t));
+        let baru = format!("{} = getelementptr i8, ptr %jrg.bingkai, i64 {}{}", reg, n, ekor);
+        n += ukuran;
+        *l = baru;
+    }
+    n
+}
+
+/// Bingkai di atas satu halaman menyentuh tiap halamannya, supaya stack yang habis kena halaman penjaga dan dilaporkan;
+/// tanpa ini ia melompatinya dan menulis ke memori tetangganya (#1625).
+fn periksa_halaman(def: &str) -> std::borrow::Cow<'_, str> {
+    let ujung = def.find('\n').unwrap_or(def.len());
+    match def[..ujung].find(" nounwind") {
+        Some(i) if def.starts_with("define ") => format!("{} nounwind \"probe-stack\"=\"inline-asm\"{}", &def[..i], &def[i + 9..]).into(),
+        _ => def.into(),
+    }
+}
 
 pub(crate) fn payload_as_jrgtype(p: &EnumPayload) -> JrgType {
     JrgType::Tuple(p.field_types())

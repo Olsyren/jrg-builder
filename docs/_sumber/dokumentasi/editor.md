@@ -55,16 +55,50 @@ Di VS Code, pakai ekstensi LSP generik dengan perintah `jrgc --lsp` untuk berkas
 
 ## JRG IDE++
 
-[JRG IDE++](https://github.com/Olsyren/jrg-ide) adalah penyunting kode untuk JRG, JavaScript, Python, C, dan bahasa lain,
+[JRG IDE++](../ide.html) adalah penyunting kode untuk JRG, JavaScript, Python, C, dan bahasa lain,
 dan pelayannya ditulis dengan JRG sendiri. Isinya saran ketik, panel Masalah, terminal, panel Git, dan pembungkus proyek
 jadi APK.
 
-| Sistem | Yang diunduh |
-|---|---|
-| Android 8 ke atas (arm64) | APK, dipasang langsung |
-| Linux x86_64 (Ubuntu 22.04, Debian 12, atau lebih baru) | arsip `.tar.gz` |
-| macOS 11 ke atas (Apple Silicon, Intel) | arsip `.tar.gz` |
-| Windows 10/11 | arsip `.zip` |
+| Sistem | Yang diunduh | Cara membukanya |
+|---|---|---|
+| Android 8 ke atas (arm64) | APK | pasang APK-nya |
+| Linux x86_64 (Ubuntu 22.04, Debian 12, atau lebih baru) | arsip `.tar.gz` | bongkar, lalu `./jrg-ide`; `./jrg-ide --menu` memasang ikonnya |
+| macOS 11 ke atas (Apple Silicon, Intel) | arsip `.tar.gz` | bongkar, lalu buka `JRG IDE++.app` |
+| Windows 10/11 | arsip `.zip` | ekstrak semua, lalu buka `JRG IDE++.cmd` |
 
-Semuanya ada di halaman [Releases](https://github.com/Olsyren/jrg-ide/releases/latest). Di komputer, IDE-nya terbuka di
-peramban yang sudah terpasang; di Android ia bisa memasang Ubuntu atau Debian di dalam aplikasi, tanpa root.
+Semuanya bisa diunduh langsung dari [halaman JRG IDE++](../ide.html#unduh). Di komputer, IDE-nya terbuka di peramban
+yang sudah terpasang; di Android ia bisa memasang Ubuntu atau Debian di dalam aplikasi, tanpa root. Terminal penuh di
+Windows butuh [Git for Windows](https://gitforwindows.org).
+
+### Memeriksa unduhan
+
+Paketnya belum bersertifikat, jadi Windows dan macOS bisa menampilkan peringatan saat pertama dibuka. Cocokkan dulu
+checksum-nya: unduh `SHA256SUMS` dari [halaman JRG IDE++](../ide.html#unduh), taruh di folder yang sama dengan
+unduhanmu, lalu:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing          # Linux, Termux
+shasum -a 256 -c SHA256SUMS --ignore-missing      # macOS
+```
+
+Di Windows, bandingkan hasil perintah PowerShell ini dengan barisnya di `SHA256SUMS`:
+
+```teks
+Get-FileHash .\nama-berkas.zip -Algorithm SHA256
+```
+
+Kalau cocok, izinkan: di Windows **More info > Run anyway**, di macOS **System Settings > Privacy & Security > Open
+Anyway**. Kalau tidak cocok, jangan dibuka; unduh ulang.
+
+### Menjalankan dari sumber
+
+Tidak ada yang perlu dikompilasi. Yang dibutuhkan cuma [JRG](pasang.html) 0.7.0 atau lebih baru.
+
+```sh
+git clone https://github.com/Olsyren/jrg-ide
+cd jrg-ide
+jrgm run          # lalu buka http://127.0.0.1:8080
+```
+
+Kalau dijalankan begini, pelayannya tidak terkunci: program lain di komputer yang sama bisa memakainya. Paket yang
+diunduh memasang kuncinya sendiri.

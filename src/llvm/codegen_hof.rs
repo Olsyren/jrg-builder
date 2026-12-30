@@ -1,7 +1,7 @@
 // src/llvm/codegen_hof.rs — llvm/codegen_hof.rs — method tingkat-tinggi atas array dan slice.
 
 use crate::lexer::Span;
-use crate::parser::{Expr, LitKind, UnaryOp};
+use crate::parser::{AssignOp, AssignStmt, Block, Expr, LitKind, Stmt, TypeExpr, UnaryOp, VarStmt};
 
 use super::codegen::{Codegen, Val};
 use super::types::JrgType;
@@ -35,6 +35,58 @@ impl Codegen {
         Some(self.hof(obj, &elem, method, args, span))
     }
 
+    /// Tipe akumulator `reduce`/`fold`: sama dengan `var a = awal` yang tiap putaran ditugasi hasil closure-nya (#1630). Dulu
+    /// terpaku di tipe awalnya, jadi `xs.reduce(|a, x| a.push(x), [])` ditolak. `None`: tipe awalnya sudah cukup.
+    fn tipe_akumulator(&self, awal: &Expr, fungsi: &Expr, elem: &JrgType, span: Span) -> Option<JrgType> {
+        use crate::interpreter::capture::names_mentioned;
+        let Expr::Closure { params, body, .. } = fungsi else { return None };
+        let [pa, px] = params.as_slice() else { return None };
+        let (Pattern::Ident { name: akum, .. }, TypeExpr::Inferred) = (&pa.pattern, &pa.ty) else { return None };
+        let mut terlihat: Vec<(String, JrgType)> = names_mentioned(body).into_iter().chain(names_mentioned(awal))
+            .filter_map(|n| { let t = self.lookup_local(&n)?.1; Some((n, t)) }).collect();
+        terlihat.extend(self.ikatan_pola(&px.pattern, elem).unwrap_or_default());
+        let mut lokal = self.benih_closure(&terlihat);
+        lokal.remove(akum);
+        // Badan blok diratakan; `var b = a` di kepalanya (salinan parameter yang ditulis, `nama_lokal`) jadi akumulatornya.
+        let (mut nama, mut isi, ekor) = match &**body {
+            Expr::Block(b) => (akum.clone(), b.stmts.clone(), (**b.tail.as_ref()?).clone()),
+            lain => (akum.clone(), Vec::new(), lain.clone()),
+        };
+        if let Some(Stmt::Var(v)) = isi.first() {
+            if matches!(v.init.as_deref(), Some(Expr::Ident(n, _)) if n == akum) { nama = v.name.clone(); isi.remove(0); }
+        }
+        isi.insert(0, Stmt::Var(VarStmt { name: nama.clone(), ty: None, init: Some(Box::new(awal.clone())), span }));
+        isi.push(Stmt::Assign(AssignStmt { bentuk_f32: Default::default(), targets: vec![Expr::Ident(nama.clone(), span)],
+            op: AssignOp::Eq, values: vec![ekor], span }));
+        let b = Block { stmts: isi, tail: None, span };
+        let subst = Default::default();
+        let mut t = self.tumbuh_di_blok(&b, lokal.clone(), &subst, "$closure").remove(&nama)
+            .or_else(|| super::infer::dict_kosong_yang_diisi(self, &b, &subst).remove(&nama));
+        for (n, g) in self.lokal_berganti(&b, &subst, &lokal) {
+            let bertag = matches!(&t, Some(JrgType::Slice(e) | JrgType::Dict(e)) if **e == JrgType::Any);
+            if n == nama && (g == JrgType::Any || !bertag) { t = Some(g); }
+        }
+        t
+    }
+
+    /// Tipe parameter pertama fungsi `reduce`/`fold` yang bukan closure polos; `Any` untuk yang tanpa anotasi dan bawaan (#1630).
+    fn param_akumulator(&mut self, fungsi: &Expr) -> Option<JrgType> {
+        let ty = match fungsi {
+            Expr::Closure { params, .. } => match &params.first()?.ty { TypeExpr::Inferred => return None, t => t.clone() },
+            Expr::Ident(n, _) => match self.lookup_local(n) {
+                Some((_, JrgType::Fn(ps, _))) => return ps.first().cloned(),
+                Some(_) => return Some(JrgType::Any),
+                None => {
+                    let d = self.cari_fn_bersarang(n).map(|(_, d)| d).or_else(|| self.tables.functions.get(&self.k(n)).cloned());
+                    match d { Some(d) => d.params.first()?.ty.clone(), None => return Some(JrgType::Any) }
+                }
+            },
+            _ => return Some(JrgType::Any),
+        };
+        if matches!(ty, TypeExpr::Inferred) { return Some(JrgType::Any); }
+        self.resolve_type_pub(&ty).ok()
+    }
+
     fn hof(&mut self, obj: &Val, elem: &JrgType, method: &str, args: &[Expr], span: Span)
         -> Result<Val, String>
     {
@@ -43,7 +95,19 @@ impl Codegen {
         // `reduce(f, awal)` dan `fold(awal, f)`: letak nilai awal dan fungsinya bertukar.
         let (i_fungsi, i_awal) = if method == "fold" { (1, 0) } else { (0, 1) };
         let awal = if matches!(method, "reduce" | "fold") {
-            let a = self.codegen_expr(&args[i_awal], None)?;
+            let lebar = self.tipe_akumulator(&args[i_awal], &args[i_fungsi], elem, span);
+            let param = if lebar.is_none() { self.param_akumulator(&args[i_fungsi]) } else { None };
+            let bertag = param == Some(JrgType::Any);
+            let lebar = lebar.or(param.filter(|_| !bertag));
+            let a = self.codegen_expr(&args[i_awal], lebar.as_ref())?;
+            // Larik di dalam tuple tumbuh seperti di `var a = (0, [])` (`codegen_var`): dari tipe nilainya, `[]` tak tersimpul.
+            let lebar = lebar.or_else(|| match &a.ty {
+                JrgType::Array(..) | JrgType::Slice(_) | JrgType::Dict(_) | JrgType::DictCampur(_) | JrgType::Tuple(_) if bertag => Some(JrgType::Any),
+                JrgType::Tuple(ts) if ts.iter().any(|t| matches!(t, JrgType::Array(..))) =>
+                    Some(JrgType::Tuple(ts.iter().map(super::codegen_any::luruh).collect())),
+                _ => None,
+            });
+            let a = match &lebar { Some(t) => self.coerce(&a, t), None => a };
             // Awal literal bulat atas elemen bulat lain (`reduce(xs, f, 0)` dengan `xs: []i128`): akumulator di tipe yang
             // memuat keduanya — dulu `int`, jadi jumlah di atas 64 bit ditolak walau acuan menjawabnya.
             let literal = matches!(&args[i_awal], Expr::Literal(LitKind::Int(..), _))

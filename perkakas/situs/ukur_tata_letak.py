@@ -7,7 +7,7 @@ from pathlib import Path
 
 DOCS = Path(__file__).resolve().parent.parent.parent / "docs"
 HALAMAN = ["index.html", "web_dokumentasi/index.html", "web_dokumentasi/tipe.html", "web_dokumentasi/jrgc.html",
-           "matematika_x_jrg/index.html", "matematika_x_jrg/ch1.html", "matematika_x_jrg/jrg12.html", "profil.html"]
+           "matematika_x_jrg/index.html", "matematika_x_jrg/ch1.html", "matematika_x_jrg/jrg12.html", "profil.html", "ide.html", "id/ide.html"]
 LEBAR = [1280, 390]
 
 SUNTIKAN = """

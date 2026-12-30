@@ -1,6 +1,8 @@
 // src/llvm/codegen_korutin.rs — konkurensi backend LLVM: `spawn`, channel, `select` di atas
 // korutin satu utas (`korutin.c`).
 
+use std::collections::HashSet;
+
 use crate::lexer::Span;
 use crate::parser::*;
 
@@ -78,8 +80,10 @@ impl Codegen {
         let vp = self.kirim_ke(&cv, &ety, val)?;
         let (buf, _) = self.kemas_pesan(&vp, &ety);
         let kirim = if self.kirim_akhir == Some(span) { "jrg_chan_send_akhir" } else { "jrg_chan_send" };
+        let diam = if self.kirim_akhir == Some(span) { None } else { self.mulai_diam_kirim(chan, val, span) };
         self.ensure_extern(&format!("declare void @{}(ptr, ptr, i64)", kirim), kirim);
         self.emit(format!("call void @{}(ptr {}, ptr {}, i64 {})", kirim, cv.text, buf, self.ukuran_elemen_chan(&ety)));
+        if let Some(t) = diam { self.selesai_diam(t); }
         Ok(Val::unit())
     }
 
@@ -147,13 +151,73 @@ impl Codegen {
         self.masa_baru_dgn(args, tugas, true, span)
     }
 
-    /// `salin`: tangkapan closure-nya disalin, seperti `Future::new`; `tangkap` menjalankannya di tempat, jadi tidak.
+    /// Ekspresi yang nilainya sama kapan pun badan tugasnya jalan: literal, lokal yang disalin, dan closure tertulis.
+    fn beku(&self, e: &Expr, acuan: &HashSet<String>) -> bool {
+        match e {
+            Expr::Literal(..) | Expr::PathExpr { .. } | Expr::Closure { is_move: false, .. } => true,
+            Expr::Unary { expr, .. } => matches!(**expr, Expr::Literal(..)),
+            Expr::Binary { lhs, rhs, .. } => matches!((&**lhs, &**rhs), (Expr::Literal(..), Expr::Literal(..))),
+            Expr::Closure { body, .. } => crate::interpreter::capture::names_mentioned(body).is_disjoint(acuan),
+            Expr::Ident(n, _) => if self.lookup_local(n).is_some() { !acuan.contains(n) } else { !self.var_global.contains_key(&self.k(n)) },
+            Expr::Array { elems, .. } | Expr::Tuple { elems, .. } => elems.iter().all(|x| self.beku(x, acuan)),
+            Expr::Call { func, args, .. } => args.iter().all(|x| self.beku(x, acuan)) && match &**func {
+                Expr::Ident(n, _) => matches!(n.as_str(), "Some" | "Ok" | "Err") && self.lookup_local(n).is_none(),
+                Expr::PathExpr { segments, .. } => segments.iter().map(String::as_str).eq(["", "dict", "from_pairs"]),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// `f` dan argumennya dihitung SAAT `new`, di pemanggil, seperti dua mesin acuan (#1615): yang tidak beku pindah ke lokal
+    /// sementara. Dijawab juga: nama yang ditangkap closure tertulis, yang harus tetap menunjuk kotak aslinya.
+    fn bekukan_tugas(&mut self, f: &Expr, sisa: &[Expr], span: Span) -> Result<(Expr, Vec<Expr>, HashSet<String>), String> {
+        let mut acuan = HashSet::new();
+        for e in std::iter::once(f).chain(sisa) {
+            let Expr::Closure { params, body, is_move: false, .. } = e else { continue };
+            let mut nama = crate::interpreter::capture::names_mentioned(body);
+            for p in params {
+                if let Some(n) = super::codegen_access::pattern_simple_name_pub(&p.pattern) { nama.remove(&n); }
+            }
+            acuan.extend(nama);
+        }
+        let mut semua: Vec<Expr> = std::iter::once(f).chain(sisa).cloned().collect();
+        let hitung: Vec<bool> = semua.iter().map(|e| !self.beku(e, &acuan)).collect();
+        let akhir = hitung.iter().rposition(|h| *h);
+        for i in 0..semua.len() {
+            // Lokal yang disebut sebelum argumen yang dihitung diambil dulu: `f(x, ubah_x())` membaca `x` yang lama.
+            let dulu = akhir.is_some_and(|a| i < a) && matches!(&semua[i], Expr::Ident(n, _) if self.lookup_local(n).is_some());
+            if !hitung[i] && !dulu { continue; }
+            let harap = if i > 0 && self.peek_expr_type(&semua[i]).is_none() { self.tipe_param_bernama(f, i - 1) } else { None };
+            let v = self.codegen_expr(&semua[i], harap.as_ref())?;
+            if self.is_terminated() { break; }
+            let v = self.salin_bila_ditulis_sesudahnya(&semua[i], v, semua[i + 1..].iter());
+            let tempat = self.spill_to_place(&v);
+            semua[i] = self.lokal_sementara(tempat, v.ty, span);
+        }
+        let f = semua.remove(0);
+        Ok((f, semua, acuan))
+    }
+
+    /// Tipe parameter ke-`i` fungsi bernama `f`, kalau tertulis dan tidak generik.
+    fn tipe_param_bernama(&mut self, f: &Expr, i: usize) -> Option<JrgType> {
+        let Expr::Ident(n, _) = f else { return None };
+        if self.lookup_local(n).is_some() { return None; }
+        let d = self.tables.functions.get(&self.k(n)).filter(|d| d.generics.params.is_empty())?;
+        let ty = d.params.get(i).filter(|p| !p.is_variadic && !matches!(p.ty, TypeExpr::Inferred))?.ty.clone();
+        self.resolve_type_with_subst(&ty, &Default::default()).ok()
+    }
+
+    /// `salin`: argumennya dibekukan saat `new`, seperti `Future::new`; `tangkap` menjalankannya di tempat, jadi tidak.
     fn masa_baru_dgn(&mut self, args: &[Expr], tugas: bool, salin: bool, span: Span) -> Result<Val, String> {
         let nama = if tugas { "Task::spawn" } else { "Future::new" };
         let Some((f, sisa)) = args.split_first() else {
             return Err(super::galat::tandai(span, format!("`{}` butuh fungsi yang dijalankan", nama)));
         };
-        let panggil = Expr::Call { func: Box::new(f.clone()), args: sisa.to_vec(), span };
+        let (f, sisa, acuan) = if salin { self.bekukan_tugas(f, sisa, span)? } else { (f.clone(), sisa.to_vec(), HashSet::new()) };
+        if self.is_terminated() { return Ok(Val { text: "undef".into(), ty: JrgType::Masa(Box::new(JrgType::Never), tugas) }); }
+        self.tangkap_acuan = acuan;
+        let panggil = Expr::Call { func: Box::new(f), args: sisa, span };
         let clo = self.closure_dgn_params(&[], &panggil, &[], salin, span)?;
         let JrgType::Fn(_, ret) = clo.ty.clone() else { return Err("closure tugas bukan fungsi".to_string()); };
         let ret = *ret;

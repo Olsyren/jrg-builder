@@ -61,7 +61,7 @@ fn tipe_ditugaskan_global(cg: &Codegen, nama: &str) -> Vec<JrgType> {
         cg: &Codegen, b: &crate::parser::Block, nama: &str, subst: &TypeSubst,
         terlihat: &mut Vec<JrgType>,
     ) {
-        use crate::parser::{Expr, ForStmt, MatchBody, Stmt};
+        use crate::parser::{Expr, ForStmt, Stmt};
         let lokal = Lokal::new();
         for st in &b.stmts {
             match st {
@@ -86,26 +86,15 @@ fn tipe_ditugaskan_global(cg: &Codegen, nama: &str) -> Vec<JrgType> {
                     ForStmt::Classic { body, .. } | ForStmt::Range { body, .. } =>
                         di_blok(cg, body, nama, subst, terlihat),
                 },
-                // `if`/`match` di posisi pernyataan diurai jadi `Stmt::Expr`.
-                Stmt::Expr(e) => match &**e {
-                    Expr::If(i) => {
-                        di_blok(cg, &i.then, nama, subst, terlihat);
-                        for (_, _, bb) in &i.else_ifs { di_blok(cg, bb, nama, subst, terlihat); }
-                        if let Some(x) = &i.else_ { di_blok(cg, x, nama, subst, terlihat); }
-                    }
-                    Expr::Block(bb) => di_blok(cg, bb, nama, subst, terlihat),
-                    Expr::Match { arms, .. } => {
-                        for a in arms {
-                            if let MatchBody::Block(bb) = &a.body {
-                                di_blok(cg, bb, nama, subst, terlihat);
-                            }
-                        }
-                    }
-                    _ => {}
-                },
+                // `if`/`match` di posisi pernyataan diurai jadi `Stmt::Expr`, dan di ujung blok jadi ekornya.
+                Stmt::Expr(e) => tiap_blok(e, &mut |bb| di_blok(cg, bb, nama, subst, terlihat)),
+                Stmt::Let(l) => tiap_blok(&l.init, &mut |bb| di_blok(cg, bb, nama, subst, terlihat)),
+                Stmt::Var(v) => if let Some(e) = &v.init { tiap_blok(e, &mut |bb| di_blok(cg, bb, nama, subst, terlihat)) },
+                Stmt::Return(r) => for e in &r.values { tiap_blok(e, &mut |bb| di_blok(cg, bb, nama, subst, terlihat)); },
                 _ => {}
             }
         }
+        if let Some(e) = &b.tail { tiap_blok(e, &mut |bb| di_blok(cg, bb, nama, subst, terlihat)); }
     }
 
     let mut fs: Vec<_> = cg.tables.functions.values().cloned().collect();
@@ -119,10 +108,13 @@ fn tipe_ditugaskan_global(cg: &Codegen, nama: &str) -> Vec<JrgType> {
     terlihat
 }
 
-/// Lokal skalar yang tipenya BERGANTI di dalam satu badan fungsi.
+/// Kepala `for s := ..; ..; s = ..` dibaca seperti pernyataan biasa.
+pub(crate) fn blok_satu(s: &Stmt, span: crate::lexer::Span) -> Block { Block { stmts: vec![s.clone()], tail: None, span } }
+
+/// Lokal skalar yang tipenya BERGANTI di dalam satu badan fungsi, dan tipe tiap lokal yang terbaca.
 pub fn lokal_skalar_bentrok(
     cg: &Codegen, b: &crate::parser::Block, subst: &TypeSubst, awal: &Lokal,
-) -> std::collections::HashSet<String> {
+) -> (std::collections::HashSet<String>, Lokal) {
     let mut tipe: HashMap<String, Vec<JrgType>> = HashMap::new();
     let mut lahir: Vec<String> = Vec::new();
 
@@ -169,8 +161,9 @@ pub fn lokal_skalar_bentrok(
         }
         for st in &b.stmts {
             match st {
-                Stmt::Let(l) => di_closure(cg, &l.init, lokal, subst, lahir, tipe),
-                Stmt::Var(v) => if let Some(i) = &v.init { di_closure(cg, i, lokal, subst, lahir, tipe) },
+                Stmt::Let(l) => di_ekspr(cg, &l.init, lokal, subst, lahir, tipe),
+                Stmt::Var(v) => if let Some(i) = &v.init { di_ekspr(cg, i, lokal, subst, lahir, tipe) },
+                Stmt::Return(r) => for v in &r.values { di_ekspr(cg, v, lokal, subst, lahir, tipe) },
                 _ => {}
             }
             match st {
@@ -204,7 +197,9 @@ pub fn lokal_skalar_bentrok(
                             lokal.insert(n, t);
                         }
                     }
+                    lokal.extend(cg.ikatan_let(l, lokal, subst, ""));
                 }
+                Stmt::ShortDecl(d) => lokal.extend(cg.ikatan_pendek(d, lokal, subst, "")),
                 Stmt::Assign(a) => {
                     for (t, val) in a.targets.iter().zip(nilai_per_sasaran(a).iter()) {
                         let Expr::Ident(n, _) = t else { continue };
@@ -222,7 +217,11 @@ pub fn lokal_skalar_bentrok(
                 Stmt::While(w) => jelajah(cg, &w.body, lokal, subst, lahir, tipe),
                 Stmt::Loop(l) => jelajah(cg, &l.body, lokal, subst, lahir, tipe),
                 Stmt::For(f) => match f {
-                    ForStmt::Classic { body, .. } => jelajah(cg, body, lokal, subst, lahir, tipe),
+                    ForStmt::Classic { init, post, body, span, .. } => {
+                        if let Some(i) = init { jelajah(cg, &blok_satu(i, *span), lokal, subst, lahir, tipe); }
+                        jelajah(cg, body, lokal, subst, lahir, tipe);
+                        if let Some(l) = post { jelajah(cg, &blok_satu(l, *span), lokal, subst, lahir, tipe); }
+                    }
                     ForStmt::Range { vars, iter, body, .. } => {
                         cg.ikat_var_loop(vars, iter, lokal, subst, "");
                         jelajah(cg, body, lokal, subst, lahir, tipe)
@@ -241,25 +240,17 @@ pub fn lokal_skalar_bentrok(
         cg: &Codegen, e: &crate::parser::Expr, lokal: &mut Lokal, subst: &TypeSubst,
         lahir: &mut Vec<String>, tipe: &mut HashMap<String, Vec<JrgType>>,
     ) {
-        use crate::parser::{Expr, MatchBody};
         di_closure(cg, e, lokal, subst, lahir, tipe);
-        match e {
-            Expr::If(i) => {
-                jelajah(cg, &i.then, lokal, subst, lahir, tipe);
-                for (_, _, bb) in &i.else_ifs { jelajah(cg, bb, lokal, subst, lahir, tipe); }
-                if let Some(x) = &i.else_ { jelajah(cg, x, lokal, subst, lahir, tipe); }
-            }
-            Expr::Block(bb) => jelajah(cg, bb, lokal, subst, lahir, tipe),
-            Expr::Match { arms, .. } => {
+        // Nama yang diikat pola ikut dikenal: `Some(x) => { var y = x`.
+        if let crate::parser::Expr::Match { scrutinee, arms, .. } = e {
+            if let Some(t) = cg.tipe_ekspresi(scrutinee, lokal, subst, "") {
                 for a in arms {
-                    match &a.body {
-                        MatchBody::Block(bb) => jelajah(cg, bb, lokal, subst, lahir, tipe),
-                        MatchBody::Expr(x) => di_ekspr(cg, x, lokal, subst, lahir, tipe),
-                    }
+                    let [p] = a.patterns.as_slice() else { continue };
+                    for (n, tn) in cg.ikatan_pola(p, &t).unwrap_or_default() { lokal.insert(n, tn); }
                 }
             }
-            _ => {}
         }
+        tiap_blok(e, &mut |bb| jelajah(cg, bb, lokal, subst, lahir, tipe));
     }
 
     /// Badan closure (argumen panggilan, nilai `let`) yang menugasi lokal luar: `tangkap(|| { b = b[0] })`
@@ -310,21 +301,21 @@ pub fn lokal_skalar_bentrok(
     for v in tipe.values_mut() {
         if v.iter().any(|t| !separuh(t)) { v.retain(|t| !separuh(t)); }
     }
-    tipe.into_iter()
+    let ganti = tipe.into_iter()
         .filter(|(_, v)| v.len() > 1 && (v.iter().all(skalar)
             || v.iter().fold(JrgType::Never, |a, t| super::codegen_any::satukan_jenis(&a, t)) == JrgType::Any))
         .map(|(k, _)| k)
-        .collect()
+        .collect();
+    (ganti, lokal)
 }
 
 /// Lokal yang lahir sebagai dict atau array bertipe lalu ditulis nilai berjenis lain (`d["b"] = "x"` atas
 /// `{"a": 1}`, `a[1] = "q"` atas `[1, 2]`): slotnya bernilai bertag sejak awal, seperti dua mesin acuan.
-pub fn dict_ditulis_jenis_lain(cg: &Codegen, b: &crate::parser::Block, subst: &TypeSubst) -> Vec<(String, JrgType)> {
+pub fn dict_ditulis_jenis_lain(cg: &Codegen, b: &crate::parser::Block, subst: &TypeSubst, mut lokal: Lokal) -> Vec<(String, JrgType)> {
     let (mut lahir, mut tulis) = (Vec::new(), Vec::new());
     tulisan_dict(b, &mut lahir, &mut tulis);
     // Tipe awal tiap lokal dikenal, supaya nilai yang ditulis boleh menyebutnya: `m[i] = m[i].push([5])`.
     // Lokal BERANOTASI dari anotasinya — dulu tak dikenal, jadi `d["q"] = a` atas `a: float` tidak membuat `d` bertag.
-    let mut lokal = Lokal::new();
     let mut beranotasi = Vec::new();
     lokal_beranotasi(b, &mut beranotasi);
     let ctx = super::sema::TypeResolveCtx { tables: &cg.tables, subst };
@@ -354,14 +345,45 @@ pub fn dict_ditulis_jenis_lain(cg: &Codegen, b: &crate::parser::Block, subst: &T
     hasil
 }
 
+/// Blok milik sebuah ekspresi: cabang `if`, lengan `match`, dan blok telanjang, juga yang duduk di dalam argumen, operan,
+/// atau elemen. Badan closure tidak ikut (#1622: dulu cuma sebagian bentuknya yang dipindai).
+fn tiap_blok<'e>(e: &'e crate::parser::Expr, f: &mut dyn FnMut(&'e Block)) {
+    use crate::parser::{Expr, MatchBody};
+    match e {
+        Expr::Block(b) => f(b),
+        Expr::If(i) => {
+            f(&i.then);
+            for (_, _, b) in &i.else_ifs { f(b); }
+            if let Some(b) = &i.else_ { f(b); }
+        }
+        Expr::Match { scrutinee, arms, .. } => {
+            tiap_blok(scrutinee, f);
+            for a in arms { match &a.body { MatchBody::Block(b) => f(b), MatchBody::Expr(x) => tiap_blok(x, f) } }
+        }
+        Expr::Call { func: x, args, .. } | Expr::Method { obj: x, args, .. } => { tiap_blok(x, f); for a in args { tiap_blok(a, f); } }
+        Expr::Binary { lhs, rhs, .. } => { tiap_blok(lhs, f); tiap_blok(rhs, f); }
+        Expr::Ternary { cond, then, else_, .. } => for x in [cond, then, else_] { tiap_blok(x, f); },
+        Expr::Array { elems, .. } | Expr::Tuple { elems, .. } => for x in elems { tiap_blok(x, f); },
+        Expr::Unary { expr, .. } | Expr::Cast { expr, .. } | Expr::Propagate { expr, .. } => tiap_blok(expr, f),
+        _ => {}
+    }
+}
+
 /// `let`/`var` BERANOTASI di blok (dan blok di dalamnya): nama dan anotasinya.
 fn lokal_beranotasi(b: &crate::parser::Block, out: &mut Vec<(String, TypeExpr)>) {
+    if let Some(e) = &b.tail { tiap_blok(e, &mut |bb| lokal_beranotasi(bb, out)); }
     for s in &b.stmts {
         match s {
-            Stmt::Let(l) => if let (Some(n), Some(t)) = (super::codegen::pattern_simple_name(&l.pattern), &l.ty) {
-                out.push((n, t.clone()));
-            },
-            Stmt::Var(v) => if let Some(t) = &v.ty { out.push((v.name.clone(), t.clone())); },
+            Stmt::Let(l) => {
+                if let (Some(n), Some(t)) = (super::codegen::pattern_simple_name(&l.pattern), &l.ty) { out.push((n, t.clone())); }
+                tiap_blok(&l.init, &mut |bb| lokal_beranotasi(bb, out));
+            }
+            Stmt::Var(v) => {
+                if let Some(t) = &v.ty { out.push((v.name.clone(), t.clone())); }
+                if let Some(e) = &v.init { tiap_blok(e, &mut |bb| lokal_beranotasi(bb, out)); }
+            }
+            Stmt::Expr(e) => tiap_blok(e, &mut |bb| lokal_beranotasi(bb, out)),
+            Stmt::Return(r) => for e in &r.values { tiap_blok(e, &mut |bb| lokal_beranotasi(bb, out)); },
             Stmt::Block(bb) => lokal_beranotasi(bb, out),
             Stmt::While(w) => lokal_beranotasi(&w.body, out),
             Stmt::Loop(l) => lokal_beranotasi(&l.body, out),
@@ -400,8 +422,9 @@ fn tabel_literal_campur(cg: &Codegen, e: &crate::parser::Expr, lokal: &Lokal, su
 fn diganti_utuh(cg: &Codegen, n: &str, ty: &JrgType, e: &crate::parser::Expr, lokal: &Lokal, subst: &TypeSubst) -> Option<JrgType> {
     use crate::parser::Expr;
     let JrgType::DictCampur(tabel) = ty else { return None };
-    // `d = dict::set(d, ..)` sudah tercatat sebagai tulisan kedalaman 1.
-    if matches!(e, Expr::Call { args, .. } if matches!(args.first(), Some(Expr::Ident(m, _)) if m == n)) { return None; }
+    // `d = dict::set(d, ..)` sudah tercatat sebagai tulisan kedalaman 1; `dict::remove(d, ..)` membuang susunan kuncinya (#1622).
+    if matches!(e, Expr::Call { func, args, .. } if matches!(args.first(), Some(Expr::Ident(m, _)) if m == n)
+        && matches!(&**func, Expr::PathExpr { segments, .. } if segments.iter().map(String::as_str).eq(["dict", "set"]))) { return None; }
     let luruh = |t: &[(String, JrgType)]| {
         let mut v: Vec<(String, JrgType)> = t.iter().map(|(k, t)| (k.clone(), super::codegen_any::luruh(t))).collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -454,6 +477,10 @@ fn isi_berganti(t: &JrgType, d: usize, kunci: Option<&str>, v: &JrgType) -> Opti
         JrgType::Array(i, _) | JrgType::Slice(i) => (i, |x, _| JrgType::Slice(Box::new(x))),
         _ => return None,
     };
+    // Beda panjang larik saja bukan ganti jenis: `h["q"] = h["q"].push(5)` atas `{"q": [0]}` dulu membuat `h` bertag, jadi
+    // tiap dorongan menyalin seluruh lariknya (#1622).
+    let datar = super::codegen_any::luruh(isi);
+    if d <= 1 && datar == super::codegen_any::luruh(v) { return (datar != *isi && isi != v).then(|| bungkus(datar, t)); }
     if d <= 1 { return super::codegen_any::ganti_jenis_isi(isi, v).then(|| bungkus(JrgType::Any, t)); }
     isi_berganti(isi, d - 1, None, v).map(|x| bungkus(x, t))
 }
@@ -462,7 +489,7 @@ fn isi_berganti(t: &JrgType, d: usize, kunci: Option<&str>, v: &JrgType) -> Opti
 /// dengan kedalaman jalurnya.
 fn tulisan_dict(b: &crate::parser::Block, lahir: &mut Vec<(String, crate::parser::Expr)>,
                 tulis: &mut Vec<(String, usize, Option<String>, crate::parser::Expr)>) {
-    use crate::parser::{Expr, MatchBody, Stmt};
+    use crate::parser::{Expr, Stmt};
     fn akar(e: &Expr, d: usize) -> Option<(String, usize)> {
         match e {
             Expr::Ident(n, _) if d > 0 => Some((n.clone(), d)),
@@ -503,12 +530,14 @@ fn tulisan_dict(b: &crate::parser::Block, lahir: &mut Vec<(String, crate::parser
     for s in &b.stmts {
         match s {
             Stmt::Let(l) => {
+                tiap_blok(&l.init, &mut |bb| tulisan_dict(bb, lahir, tulis));
                 if let Some(n) = super::codegen::pattern_simple_name(&l.pattern) {
                     if l.ty.is_none() { lahir.push((n, (*l.init).clone())); }
                 }
                 di_closure(&l.init, tulis);
             }
             Stmt::Var(v) => {
+                if let Some(init) = &v.init { tiap_blok(init, &mut |bb| tulisan_dict(bb, lahir, tulis)); }
                 if let (Some(init), None) = (&v.init, &v.ty) { lahir.push((v.name.clone(), (**init).clone())); }
                 if let Some(init) = &v.init { di_closure(init, tulis); }
             }
@@ -529,28 +558,24 @@ fn tulisan_dict(b: &crate::parser::Block, lahir: &mut Vec<(String, crate::parser
             Stmt::Block(bb) => tulisan_dict(bb, lahir, tulis),
             Stmt::While(w) => tulisan_dict(&w.body, lahir, tulis),
             Stmt::Loop(l) => tulisan_dict(&l.body, lahir, tulis),
-            Stmt::For(crate::parser::ForStmt::Classic { body, .. })
-            | Stmt::For(crate::parser::ForStmt::Range { body, .. }) => tulisan_dict(body, lahir, tulis),
+            Stmt::For(crate::parser::ForStmt::Classic { init, post, body, span, .. }) => {
+                if let Some(i) = init { tulisan_dict(&blok_satu(i, *span), lahir, tulis); }
+                tulisan_dict(body, lahir, tulis);
+                if let Some(l) = post { tulisan_dict(&blok_satu(l, *span), lahir, tulis); }
+            }
+            Stmt::For(crate::parser::ForStmt::Range { body, .. }) => tulisan_dict(body, lahir, tulis),
             Stmt::If(i) => {
                 tulisan_dict(&i.then, lahir, tulis);
                 for (_, _, bb) in &i.else_ifs { tulisan_dict(bb, lahir, tulis); }
                 if let Some(bb) = &i.else_ { tulisan_dict(bb, lahir, tulis); }
             }
-            Stmt::Expr(e) => match &**e {
-                Expr::If(i) => {
-                    tulisan_dict(&i.then, lahir, tulis);
-                    for (_, _, bb) in &i.else_ifs { tulisan_dict(bb, lahir, tulis); }
-                    if let Some(x) = &i.else_ { tulisan_dict(x, lahir, tulis); }
-                }
-                Expr::Block(bb) => tulisan_dict(bb, lahir, tulis),
-                Expr::Match { arms, .. } => for a in arms {
-                    if let MatchBody::Block(bb) = &a.body { tulisan_dict(bb, lahir, tulis); }
-                },
-                x => di_closure(x, tulis),
-            },
+            Stmt::Expr(e) => { tiap_blok(e, &mut |bb| tulisan_dict(bb, lahir, tulis)); di_closure(e, tulis); }
+            Stmt::Return(r) => for e in &r.values { tiap_blok(e, &mut |bb| tulisan_dict(bb, lahir, tulis)); di_closure(e, tulis); },
             _ => {}
         }
     }
+    // `if`/`match` di ujung blok diurai jadi EKOR blok, bukan pernyataan.
+    if let Some(e) = &b.tail { tiap_blok(e, &mut |bb| tulisan_dict(bb, lahir, tulis)); di_closure(e, tulis); }
 }
 
 /// Lokal yang lahir sebagai `dict::new()` lalu diisi lewat `d[k] = v`.
@@ -588,6 +613,7 @@ pub fn dict_kosong_yang_diisi(
         for s in &b.stmts {
             match s {
                 Stmt::Let(l) => {
+                    tiap_blok(&l.init, &mut |bb| jelajah(cg, bb, subst, lokal, lahir, tulis));
                     let n = super::codegen::pattern_simple_name(&l.pattern);
                     if dict_new(&l.init) { if let Some(n) = &n { lahir.push(n.clone()); } }
                     if let (Some(n), Expr::Index { obj, .. }) = (&n, &*l.init) {
@@ -596,9 +622,12 @@ pub fn dict_kosong_yang_diisi(
                         } }
                     }
                     if let (Some(n), Some(t)) = (n, cg.tipe_ekspresi(&l.init, lokal, subst, "")) { lokal.insert(n, t); }
+                    lokal.extend(cg.ikatan_let(l, lokal, subst, ""));
                 }
+                Stmt::ShortDecl(d) => lokal.extend(cg.ikatan_pendek(d, lokal, subst, "")),
                 Stmt::Var(v) => {
                     if let Some(init) = &v.init {
+                        tiap_blok(init, &mut |bb| jelajah(cg, bb, subst, lokal, lahir, tulis));
                         if dict_new(init) { lahir.push(v.name.clone()); }
                         if let Expr::Index { obj, .. } = &**init {
                             if let Expr::Ident(d, _) = &**obj { if lahir.contains(d) {
@@ -633,12 +662,13 @@ pub fn dict_kosong_yang_diisi(
                 | Stmt::For(crate::parser::ForStmt::Range { body, .. }) => jelajah(cg, body, subst, lokal, lahir, tulis),
                 // Tulisan di cabang `if` (pernyataan `if` diurai jadi `Stmt::Expr(Expr::If)`).
                 Stmt::If(i) => if_cabang(cg, i, subst, lokal, lahir, tulis),
-                Stmt::Expr(e) => if let Expr::If(i) = &**e { if_cabang(cg, i, subst, lokal, lahir, tulis) },
+                Stmt::Expr(e) => tiap_blok(e, &mut |bb| jelajah(cg, bb, subst, lokal, lahir, tulis)),
+                Stmt::Return(r) => for e in &r.values { tiap_blok(e, &mut |bb| jelajah(cg, bb, subst, lokal, lahir, tulis)); },
                 _ => {}
             }
         }
         // `if .. else ..` di ujung blok diurai jadi EKOR blok, bukan pernyataan.
-        if let Some(Expr::If(i)) = b.tail.as_deref() { if_cabang(cg, i, subst, lokal, lahir, tulis) }
+        if let Some(e) = &b.tail { tiap_blok(e, &mut |bb| jelajah(cg, bb, subst, lokal, lahir, tulis)); }
     }
     fn if_cabang(cg: &Codegen, i: &crate::parser::IfStmt, subst: &TypeSubst, lokal: &mut Lokal,
                  lahir: &mut Vec<String>, tulis: &mut Vec<(String, Option<JrgType>)>) {
@@ -741,6 +771,16 @@ pub fn tipe_argumen_pemanggilan(
 /// Separuh tipe `Result`/`Option` yang terbaca dari sebuah argumen.
 pub type PetaParuh = HashMap<(String, usize), (Option<JrgType>, Option<JrgType>)>;
 
+fn larik_kosong(e: &Expr) -> bool { matches!(e, Expr::Array { elems, .. } if elems.is_empty()) }
+
+/// Penanda argumen `[]`: isinya ditentukan situs lain.
+fn belum_berisi() -> JrgType { JrgType::Array(Box::new(JrgType::Never), 0) }
+
+/// Tipe parameter yang juga menerima `[]`.
+fn berpanjang_bebas(t: &JrgType) -> JrgType {
+    match t { JrgType::Array(..) | JrgType::Slice(_) => super::codegen_any::luruh(t), _ => JrgType::Any }
+}
+
 /// Sama dengan [`tipe_argumen_pemanggilan`], plus paruh `Result`/`Option`.
 pub fn tipe_argumen_dan_paruh(
     cg: &Codegen, b: &crate::parser::Block, lokal: &Lokal, subst: &TypeSubst,
@@ -765,6 +805,7 @@ pub fn tipe_argumen_dan_paruh(
                     let mut lengkap = true;
                     for a in args {
                         match cg.tipe_ekspresi(a, lokal, subst, "") {
+                            _ if larik_kosong(a) => ts.push(belum_berisi()),
                             Some(t) => ts.push(t),
                             None => { lengkap = false; break; }
                         }
@@ -775,6 +816,11 @@ pub fn tipe_argumen_dan_paruh(
                         // jenis argumen closure — dulu situs pertama mengikat dan yang kedua ditolak (golongan H).
                         Some(lama) if lengkap && lama.len() == ts.len() => {
                             for (l, t) in lama.iter_mut().zip(ts) {
+                                // `f([1, 2])` lalu `f([])`: panjangnya tidak ikut jadi tipe parameternya (#1623).
+                                if *l == belum_berisi() || t == belum_berisi() {
+                                    if *l != t { *l = berpanjang_bebas(if *l == belum_berisi() { &t } else { &*l }); }
+                                    continue;
+                                }
                                 if *l != t && super::codegen_any::tag_untuk(l).is_some() && super::codegen_any::tag_untuk(&t).is_some() {
                                     *l = JrgType::Any;
                                 }
@@ -793,8 +839,7 @@ pub fn tipe_argumen_dan_paruh(
                                 if slot.0.is_none() { slot.0 = t; }
                                 if slot.1.is_none() { slot.1 = e; }
                             }
-                            let kosong = matches!(a, Expr::Array { elems, .. } if elems.is_empty());
-                            if !kosong && !out.koleksi.contains_key(&(n.to_string(), i)) {
+                            if !larik_kosong(a) && !out.koleksi.contains_key(&(n.to_string(), i)) {
                                 if let Some(JrgType::Array(el, _) | JrgType::Slice(el)) = cg.tipe_ekspresi(a, lokal, subst, "") {
                                     out.koleksi.insert((n.to_string(), i), *el);
                                 }
@@ -867,7 +912,9 @@ pub fn tipe_argumen_dan_paruh(
                         (&l.pattern, cg.tipe_ekspresi(&l.init, lokal, subst, "")) {
                         milik.insert(name.clone(), t);
                     }
+                    milik.extend(cg.ikatan_let(l, lokal, subst, ""));
                 }
+                Stmt::ShortDecl(d) => milik.extend(cg.ikatan_pendek(d, lokal, subst, "")),
                 Stmt::Var(v) => {
                     if let Some(x) = &v.init {
                         di_ekspr(cg, x, lokal, subst, out);
@@ -926,6 +973,8 @@ pub fn tipe_argumen_dan_paruh(
     }
 
     di_blok(cg, b, lokal, subst, &mut out);
+    // Yang cuma pernah menerima `[]` tetap tak terbaca.
+    out.arg.retain(|_, ts| !ts.contains(&belum_berisi()));
     (out.arg, out.paruh, out.koleksi)
 }
 

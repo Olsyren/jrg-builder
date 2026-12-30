@@ -68,8 +68,8 @@ fn api() -> Result<&'static Api, String> {
 fn muat_api() -> Result<Api, String> {
     let mut gagal = Vec::new();
     let mut lib = None;
-    for nama in KANDIDAT {
-        match crate::ffi::native::load_library(Some(nama)) {
+    for nama in crate::ffi::native::calon_pustaka(KANDIDAT) {
+        match crate::ffi::native::load_library(Some(&nama)) {
             Ok(h) => { lib = Some(h); break }
             Err(e) => gagal.push(format!("{}: {}", nama, e)),
         }

@@ -95,6 +95,7 @@ impl Codegen {
         let ret_tertulis = self.ret_closure_tertulis.take();
         let desk_metode = self.desk_metode.take();
         let badan_spawn = std::mem::take(&mut self.spawn_berikut);
+        let acuan = std::mem::take(&mut self.tangkap_acuan);
         let harap_fn: Option<(Vec<JrgType>, Option<JrgType>)> = match harap {
             Some((ps, r)) if ps.len() == params.len() => Some((ps, r)),
             _ => None,
@@ -156,10 +157,10 @@ impl Codegen {
         let n_env = tangkap.len().max(1) as u64;   // minimal 1: lihat catatan `typeof`
         let env = self.fresh("env.");
         self.emit(format!("{} = call ptr @jrg_alloc(i64 {}, i64 8)", env, n_env * 8));
-        for (i, (_, ty, ptr)) in tangkap.iter().enumerate() {
+        for (i, (n, ty, ptr)) in tangkap.iter().enumerate() {
             // `move` menyimpan penunjuk ke KOTAK BARU berisi salinan, bukan ke kotak
             // milik binding aslinya.
-            let simpan = if is_move {
+            let simpan = if is_move && !acuan.contains(n) {
                 let uk = self.types.sizeof(ty).max(1);
                 let al = self.types.alignof(ty).max(1);
                 let baru = self.fresh("mvkotak.");

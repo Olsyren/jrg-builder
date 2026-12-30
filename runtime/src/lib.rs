@@ -523,14 +523,20 @@ pub unsafe extern "C" fn jrg_evak_perlu_modul(titik: *mut usize, ambang: *const 
     jrg_evak_perlu(titik, &batas)
 }
 
+/// Ambang evakuasi terkecil. Sesudah ada nilai yang menetap (closure lewat channel, #1617) sampah di bawahnya ikut menetap
+/// tiap kali itu terjadi lagi, jadi yang ditunda dibuat sedikit.
+unsafe fn ambang_dasar() -> i64 { if (*core::ptr::addr_of!(LANTAI_TETAP)).chunk != 0 { 1 << 16 } else { 1 << 20 } }
+
 /// `jrg_evak_perlu` untuk loop yang badannya membuat goroutine/channel (mode sepi, #1543); `titik[2]` = goroutine hidup saat
 /// titik diambil. Cuma di ujung putaran tanpa goroutine hidup, dari titik yang juga diambil tanpa goroutine hidup: semua
 /// yang lahir di antaranya milik korutin ini atau goroutine yang sudah tamat. Selain itu ditunda ke putaran berikutnya.
 #[no_mangle]
-pub unsafe extern "C" fn jrg_evak_perlu_sepi(titik: *mut usize, ambang: *const i64) -> bool {
+pub unsafe extern "C" fn jrg_evak_perlu_sepi(titik: *mut usize, ambang: *mut i64) -> bool {
     if jrg_ko_ramai != 0 || WIL.aktif != 0 { return false; }
     let a = &*core::ptr::addr_of!(ARENA);
-    if *titik.add(2) != 0 || byte_sejak(a, *titik, *titik.add(1)) == usize::MAX || di_bawah_lantai_tetap(a, *titik, *titik.add(1)) {
+    let menetap = di_bawah_lantai_tetap(a, *titik, *titik.add(1));
+    if menetap { *ambang = ambang_dasar(); }
+    if menetap || *titik.add(2) != 0 || byte_sejak(a, *titik, *titik.add(1)) == usize::MAX {
         jrg_arena_titik(titik);
         *titik.add(2) = 0;
         return false;
@@ -577,11 +583,23 @@ pub unsafe extern "C" fn jrg_titik_hilang(titik: *const usize) -> bool {
     (c == a.chunk && k > a.kursor) || byte_sejak(a, k, c) == usize::MAX || di_bawah_lantai_tetap(a, k, c)
 }
 
+/// Bita di arena bersama sejak `titik` (-1: titiknya tidak ada lagi di rantainya).
+#[no_mangle]
+pub unsafe extern "C" fn jrg_sampah_bersama(titik: *const usize) -> i64 {
+    if jrg_titik_hilang(titik) { return -1; }
+    let a = if WIL.aktif != 0 { &*core::ptr::addr_of!(BERSAMA) } else { &*core::ptr::addr_of!(ARENA) };
+    byte_sejak(a, *titik, *titik.add(1)) as i64
+}
+
+/// Pegangan pesan (0/1 = tidak ada) adalah penunjuk: di Android bita teratasnya bertanda, jadi sebagai `i64` ia NEGATIF. Dulu
+/// `h > 1` selalu salah di sana dan tiap pesan channel berisi teks bocor (#1620).
+fn pesan_ada(h: i64) -> bool { h as u64 > 1 }
+
 /// Bita yang ditahan rantai pesan `h` (0/1 = tidak ada).
 #[no_mangle]
 pub unsafe extern "C" fn jrg_pesan_ukuran(h: i64) -> i64 {
     let mut n = 0usize;
-    let mut c = if h > 1 { h as usize } else { 0 };
+    let mut c = if pesan_ada(h) { h as usize } else { 0 };
     while c != 0 { n += *((c + 8) as *const usize) - c; c = *(c as *const usize); }
     n as i64
 }
@@ -677,7 +695,8 @@ pub unsafe extern "C" fn jrg_pesan_selesai() -> i64 {
     let kepala = ARENA.chunk;
     ARENA = PESAN_ASAL;
     e.fase = 0;
-    if e.gagal { e.gagal = false; lepas_rantai(kepala); return 1; }
+    // Nilai aslinya hidup di antrean channel, di luar jangkauan penjaga loop mana pun: ia menetap.
+    if e.gagal { e.gagal = false; lepas_rantai(kepala); jrg_arena_lantai_tetap(); return 1; }
     kepala as i64
 }
 
@@ -691,7 +710,7 @@ pub unsafe extern "C" fn jrg_pesan_masuk_mulai(h: i64) {
 /// Percobaan kirim yang tak terkirim (`ok` bukan 1): salinan pesannya dilepas.
 #[no_mangle]
 pub unsafe extern "C" fn jrg_pesan_batal(ok: i32, h: i64) {
-    if ok != 1 && h > 1 { lepas_rantai(h as usize); }
+    if ok != 1 && pesan_ada(h) { lepas_rantai(h as usize); }
 }
 
 /// Pesan selesai dipakai (sudah disalin masuk, atau tak jadi terkirim): rantainya dilepas.
@@ -699,7 +718,7 @@ pub unsafe extern "C" fn jrg_pesan_batal(ok: i32, h: i64) {
 pub unsafe extern "C" fn jrg_pesan_lepas(h: i64) {
     (*core::ptr::addr_of_mut!(EVAK)).fase = 0;
     PESAN_KEPALA = 0;
-    if h > 1 { lepas_rantai(h as usize); }
+    if pesan_ada(h) { lepas_rantai(h as usize); }
 }
 
 /// Salin `n` bita dari `p` ke arena yang sedang dipakai kalau `p` harus dipindah; selain itu `p` apa adanya.
@@ -771,7 +790,7 @@ pub unsafe extern "C" fn jrg_evak_tengah() -> bool {
     true
 }
 
-/// Lepas arena samping; ambang berikutnya `max(1 MiB, 4 × yang tersisa sesudah titik)`. Empat, bukan dua: kapasitas
+/// Lepas arena samping; ambang berikutnya `max(ambang_dasar, 4 × yang tersisa sesudah titik)`. Empat, bukan dua: kapasitas
 /// penyangga hilang saat disalin, jadi pertumbuhan pertama sesudahnya (salin + gandakan = 3×) tidak boleh langsung memicu
 /// evakuasi lagi — dengan 2× pengumpul `acc = acc + [i]` jadi kuadratik (terukur 400 ribu putaran: 161 s lawan 0,3 s).
 #[no_mangle]
@@ -783,7 +802,7 @@ pub unsafe extern "C" fn jrg_evak_selesai(titik: *mut usize, ambang: *mut i64) {
         e.gagal = false;
         e.fase = 0;
         jrg_arena_titik(titik);
-        *ambang = 1 << 20;
+        *ambang = ambang_dasar();
         return;
     }
     // Yang terbaru (terbesar untuk keadaan yang tumbuh) disimpan untuk evakuasi berikutnya; sisanya dilepas.
@@ -802,7 +821,7 @@ pub unsafe extern "C" fn jrg_evak_selesai(titik: *mut usize, ambang: *mut i64) {
     let sisa = byte_sejak(&*core::ptr::addr_of!(ARENA), *titik, *titik.add(1));
     // Titipan yang dibawa pembawa (`jrg_titipan_bita` sesudah pemulihan) ikut, supaya tidak memicu evakuasi tiap putaran.
     let empat = if sisa == usize::MAX { 0 } else { (sisa as i64).saturating_add(jrg_titipan_bita).saturating_mul(4) };
-    *ambang = empat.max(1 << 20).max(e.jelajah as i64);
+    *ambang = empat.max(ambang_dasar()).max(e.jelajah as i64);
     e.fase = 0;
 }
 
@@ -1537,7 +1556,7 @@ static mut PANIK_SEMUA: Vec<(usize, Panik)> = Vec::new();
 /// Situs galat badan Future/Task, dititipkan `mati` ke pengambil hasilnya (yang jalan di korutin lain).
 static mut SITUS_TITIP: i32 = 0;
 
-extern "C" { fn jrg_ko_id() -> usize; }
+extern "C" { fn jrg_ko_id() -> usize; fn jrg_ko_jinak_gugur(); }
 
 /// Korutin `id` selesai: status paniknya dibuang (dulu satu entri per korutin selamanya, dan alamat catatan korutin
 /// yang dilepas bisa dipakai ulang korutin baru, yang lalu mewarisi status lama).
@@ -1666,6 +1685,7 @@ pub extern "C" fn jrg_henti_debug(p: usize) { core::hint::black_box(p | 1); }
 fn mati() -> ! {
     // Galat dari dalam blok `malloc` (kanvas): `defer` dan pelapornya kembali ke arena nilai.
     unsafe { BLOK_MALLOC = 0 };
+    unsafe { jrg_ko_jinak_gugur() };
     let siapa = unsafe { jrg_ko_id() };
     if !panik_kini().sedang { jrg_henti_awal(siapa); }
     panik_kini().sedang = true;

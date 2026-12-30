@@ -1,18 +1,23 @@
-// Tunggu yang diam: goroutine `spawn` yang seluruh badannya bersih menurut Juru Kunci tidak menahan pembersihan memori
-// `dok::serve` (`jrg_layan_akhir`) selagi tidur atau menunggu channel; lokal yang masih dipakainya dititipkan dulu.
+// Tunggu yang diam: korutin yang seluruh badannya (atau loop yang sedang dijalankannya) bersih menurut Juru Kunci tidak menahan
+// pembersihan arena bersama selagi tidur atau menunggu channel; lokal yang masih dipakainya dititipkan dulu.
 use std::collections::{HashMap, HashSet};
 use super::codegen::Codegen;
 use super::types::JrgType;
 use crate::interpreter::capture::kumpul_nama_blok;
+use crate::lexer::Span;
 use crate::parser::*;
 
-/// Keadaan analisis badan `spawn` yang sedang dipancarkan.
+/// Keadaan analisis badan `spawn` atau loop jinak yang sedang dipancarkan.
 #[derive(Default, Clone)]
 pub(crate) struct Diam {
     /// Letak pernyataan tunggu → nama milik badan yang masih disebut sesudahnya.
     tidur: HashMap<u32, HashSet<String>>,
     /// Jumlah scope saat putaran berwilayah pribadi terluar dibuka: lokal di scope sesudahnya hidup paling lama satu putaran.
     pub(crate) dasar: Option<usize>,
+    /// Hasil `siapkan_putaran_jinak` yang menunggu `badan_loop`-nya.
+    calon: Option<HashMap<u32, HashSet<String>>>,
+    /// Loop jinak yang sedang dipancarkan: kedalamannya di `loop_stack` dan slot tandanya.
+    putaran: Option<(usize, String)>,
     /// Blok bangun yang ditulis di akhir fungsi (daftar slot kapasitasnya baru lengkap di sana): (blok bangun, lanjut).
     bangun: Vec<(String, String)>,
 }
@@ -20,7 +25,7 @@ pub(crate) struct Diam {
 /// Tunggu yang sedang diturunkan: slot handle titipannya (1 = tidak diam) dan lokal yang dititipkan (slot, titipan, tipe).
 pub(crate) struct Tunggu { h: String, tahan: Vec<(String, String, JrgType)> }
 
-/// Ekspresi tunggu sebuah pernyataan: `time::sleep(..)`, `<-c`, `let x = <-c`, `x := <-c`.
+/// Ekspresi tunggu sebuah pernyataan: `time::sleep(..)`, `<-c`, `let x = <-c`, `x := <-c`, `c <- v`.
 fn tunggu_stmt(s: &Stmt) -> Option<&Expr> {
     let terima = |e: &'_ Expr| matches!(e, Expr::Recv { .. });
     match s {
@@ -145,7 +150,7 @@ fn ada_let_berpola_if(i: &IfStmt) -> bool {
 
 impl Codegen {
     fn panggilan_tidur(&self, e: &Expr) -> bool {
-        if let Expr::Recv { chan, .. } = e { return matches!(**chan, Expr::Ident(..)); }
+        if let Expr::Recv { chan, .. } | Expr::Send { chan, .. } = e { return matches!(**chan, Expr::Ident(..)); }
         let Expr::Call { func, args, .. } = e else { return false };
         let [a] = args.as_slice() else { return false };
         if !durasi_sederhana(a) { return false; }
@@ -161,7 +166,6 @@ impl Codegen {
     /// Awal badan `spawn` (tangkapannya sudah terikat): kalau seluruh badannya bersih, goroutine-nya ditandai jinak dan
     /// letak tidurnya dicatat. Badan yang membuat goroutine/tugas/kunci sendiri tidak.
     pub(crate) fn siapkan_diam(&mut self, body: &Expr) {
-        self.diam = Diam::default();
         let Expr::Block(b) = body else { return };
         if !self.badan_spawn || self.options.ptr32 || self.types.lebar_ptr != 8
             || std::env::var_os("JRGC_TANPA_PULIH_ARENA").is_some() || std::env::var_os("JRGC_TANPA_DIAM").is_some() { return; }
@@ -185,6 +189,88 @@ impl Codegen {
         self.diam.tidur = tidur;
         self.ensure_extern("declare void @jrg_ko_jinak()", "jrg_ko_jinak");
         self.emit("call void @jrg_ko_jinak()".to_string());
+    }
+
+    /// Loop yang memuat tunggu di fungsi mana pun, juga `main`: kalau seluruh pernyataannya bersih, korutinnya jinak selama
+    /// loop itu jalan. Yang ditinggalkannya di luar cuma `var` modul (diboyong) dan lokal luar yang ditulisnya (dititipkan).
+    pub(crate) fn siapkan_putaran_jinak(&mut self, s: &Stmt) {
+        self.diam.calon = None;
+        let body = match s {
+            Stmt::Loop(l) => &l.body,
+            Stmt::While(w) => &w.body,
+            Stmt::For(ForStmt::Range { body, .. } | ForStmt::Classic { body, .. }) => body,
+            _ => return,
+        };
+        if !self.berkonkurensi || !self.diam.tidur.is_empty() || self.options.ptr32 || self.types.lebar_ptr != 8
+            || std::env::var_os("JRGC_TANPA_PULIH_ARENA").is_some() || std::env::var_os("JRGC_TANPA_DIAM").is_some()
+            || ada_let_berpola(body) { return; }
+        let cari = |cg: &Self, luar: &HashSet<String>, milik: &HashSet<String>| {
+            let apa = |e: &Expr| cg.panggilan_tidur(e);
+            let mut p = Pencari { tidur: HashMap::new(), apa_tidur: &apa, milik };
+            p.putaran(body, s, luar, luar);
+            p.tidur
+        };
+        let kosong = HashSet::new();
+        if cari(self, &kosong, &kosong).is_empty() { return; }
+        let seluruh = Block { stmts: vec![s.clone()], tail: None, span: s.span() };
+        let milik = self.nama_badan_blok(&seluruh);
+        let mut nama: HashSet<String> = milik.keys().cloned().collect();
+        let pembawa = self.kumpul_pembawa.replace(Vec::new());
+        let tipe = std::mem::replace(&mut self.tipe_lokal_badan, milik);
+        let modul = std::mem::take(&mut self.tulis_modul);
+        let ko = std::mem::take(&mut self.pakai_ko);
+        let bersih = self.blok_bersih(&seluruh, true);
+        let jinak = bersih && !std::mem::replace(&mut self.pakai_ko, ko);
+        self.tulis_modul = modul;
+        self.tipe_lokal_badan = tipe;
+        let ditulis: HashSet<String> = std::mem::replace(&mut self.kumpul_pembawa, pembawa).unwrap_or_default().into_iter().collect();
+        if !jinak || ditulis.iter().any(|n| self.lookup_local(n).is_none()) { return; }
+        // Nama di kepala loop (`for s := ..; ..; s = s + "x"`) dipakai lagi oleh syarat dan langkahnya, seperti nama luar.
+        let mut luar = ditulis;
+        match s {
+            Stmt::For(ForStmt::Classic { init: Some(i), .. }) => deklarasi(i, &mut luar),
+            Stmt::For(ForStmt::Range { vars, .. }) => luar.extend(vars.iter().map(|v| v.to_string())),
+            _ => {}
+        }
+        nama.extend(luar.iter().cloned());
+        self.diam.calon = Some(cari(self, &luar, &nama));
+    }
+
+    /// Loop yang calonnya tidak dipakai (`badan_loop` tidak dipanggil) tidak mewariskannya ke loop lain.
+    pub(crate) fn buang_calon_jinak(&mut self) { self.diam.calon = None; }
+
+    /// Awal badan loop jinak: putaran pertama menandai korutinnya, pintu keluar loopnya mencabut tandanya.
+    pub(crate) fn masuk_putaran_jinak(&mut self) -> bool {
+        let Some(tidur) = self.diam.calon.take() else { return false };
+        let Some(keluar) = self.loop_stack.last().map(|c| c.break_bb.clone()) else { return false };
+        for (d, n) in [("declare void @jrg_ko_jinak_masuk(ptr)", "jrg_ko_jinak_masuk"), ("declare void @jrg_ko_jinak_keluar(ptr)", "jrg_ko_jinak_keluar")] {
+            self.ensure_extern(d, n);
+        }
+        let buka = self.alloca_raw("jnk.", "i8", Some(1));
+        self.entry_allocas.push(format!("  store i8 0, ptr {}", buka));
+        let (v, c, masuk, lanjut) = (self.fresh("jnv."), self.fresh("jnc."), self.fresh_label("jinak.masuk."), self.fresh_label("jinak.badan."));
+        self.emit(format!("{} = load i8, ptr {}", v, buka));
+        self.emit(format!("{} = icmp eq i8 {}, 0", c, v));
+        self.terminate(format!("br i1 {}, label %{}, label %{}, !prof !0", c, masuk, lanjut));
+        self.start_block(masuk);
+        self.emit(format!("call void @jrg_ko_jinak_masuk(ptr {})", buka));
+        self.terminate(format!("br label %{}", lanjut));
+        self.start_block(lanjut);
+        self.saat_mulai_blok.entry(keluar).or_default().push(format!("  call void @jrg_ko_jinak_keluar(ptr {})", buka));
+        self.diam.tidur = tidur;
+        self.diam.putaran = Some((self.loop_stack.len() - 1, buka));
+        true
+    }
+
+    pub(crate) fn selesai_putaran_jinak(&mut self) {
+        self.diam.tidur.clear();
+        self.diam.putaran = None;
+    }
+
+    /// `return` (`None`) atau lompatan berlabel ke loop di kedalaman `sasaran` meninggalkan loop jinak ini.
+    pub(crate) fn tinggalkan_putaran_jinak(&mut self, sasaran: Option<usize>) {
+        let Some((d, buka)) = self.diam.putaran.clone() else { return };
+        if sasaran.is_none_or(|s| s < d) { self.emit(format!("call void @jrg_ko_jinak_keluar(ptr {})", buka)); }
     }
 
     /// Lokal berpenyangga yang masih dipakai sesudah tunggu ini; `None` kalau ada yang tidak bisa dititipkan.
@@ -222,9 +308,19 @@ impl Codegen {
         self.mulai_diam_ekspr(tunggu_stmt(s)?)
     }
 
+    /// `c <- v` diam sesudah `v` dikemas jadi pesan (dipanggil `codegen_send`), bukan sebelum `v` dihitung.
+    pub(crate) fn mulai_diam_kirim(&mut self, chan: &Expr, val: &Expr, span: Span) -> Option<Tunggu> {
+        if self.diam.tidur.is_empty() { return None; }
+        self.titipkan_dan_diam(&Expr::Send { chan: Box::new(chan.clone()), val: Box::new(val.clone()), span })
+    }
+
     /// Sama, untuk ekspresi ekor blok yang nilainya dibuang (`loop { ..; time::sleep_ms(3) }`).
     pub(crate) fn mulai_diam_ekspr(&mut self, e: &Expr) -> Option<Tunggu> {
-        if self.diam.tidur.is_empty() { return None; }
+        if self.diam.tidur.is_empty() || matches!(e, Expr::Send { .. }) { return None; }
+        self.titipkan_dan_diam(e)
+    }
+
+    fn titipkan_dan_diam(&mut self, e: &Expr) -> Option<Tunggu> {
         let ditahan = self.lokal_ditahan(e)?;
         for (d, n) in [("declare i32 @jrg_ko_diam_mau(i32)", "jrg_ko_diam_mau"), ("declare void @jrg_ko_diam(i64)", "jrg_ko_diam"),
                        ("declare i32 @jrg_ko_diam_bangun()", "jrg_ko_diam_bangun")] { self.ensure_extern(d, n); }
@@ -232,7 +328,20 @@ impl Codegen {
         self.emit(format!("store i64 1, ptr {}", h));
         let (m, c) = (self.fresh("dtm."), self.fresh("dtc."));
         let (titip, diam, tunggu) = (self.fresh_label("diam.titip."), self.fresh_label("diam.mulai."), self.fresh_label("diam.tunggu."));
-        self.emit(format!("{} = call i32 @jrg_ko_diam_mau(i32 {})", m, self.diam.dasar.is_some() as i32));
+        let ragam = self.diam.dasar.is_some() as i32 | (ditahan.is_empty() as i32) << 1;
+        // Loop jinak yang tandanya sudah dipasang pemanggil fungsi ini: lokal pemanggil tidak dititipkan, jadi tidak diam (#1616).
+        let ragam = match self.diam.putaran.clone() {
+            Some((_, buka)) => {
+                let (b, x, g, r) = (self.fresh("dtj."), self.fresh("dtj."), self.fresh("dtj."), self.fresh("dtj."));
+                self.emit(format!("{} = load i8, ptr {}", b, buka));
+                self.emit(format!("{} = icmp eq i8 {}, 0", x, b));
+                self.emit(format!("{} = select i1 {}, i32 4, i32 0", g, x));
+                self.emit(format!("{} = or i32 {}, {}", r, g, ragam));
+                r
+            }
+            None => ragam.to_string(),
+        };
+        self.emit(format!("{} = call i32 @jrg_ko_diam_mau(i32 {})", m, ragam));
         self.emit(format!("{} = icmp ne i32 {}, 0", c, m));
         self.terminate(format!("br i1 {}, label %{}, label %{}", c, titip, tunggu));
         self.start_block(titip);

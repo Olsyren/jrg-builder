@@ -79,12 +79,23 @@ fn u_s() -> int { US.xs[0] += 100
     return US.xs[0] }
 fn pas(a, b) { return (a, b) }"""
 
+SERENTAK = """struct F { pub f: fn(int) -> int, pub t: string }
+var GF: []fn(int) -> int = []
+fn kali(f: fn(int) -> int, n: int) -> int { var h = 0
+    for i in 0..n { h = (h * 3 + f(i)) % 9973 }
+    return h }
+fn ambil<T>(xs: []T, i: int, d: T) -> T { if i < len(xs) { return xs[i] }
+    return d }
+fn kirim<T>(c, x: T, n: int) { for i in 0..n { c <- x } }
+fn pakai(f: F, n: int) -> string { return f.t + str((f.f)(n)) }"""
+
 
 class Pembuat:
-    def __init__(self, benih, bayang=0.0, urut=0.0):
+    def __init__(self, benih, bayang=0.0, urut=0.0, serentak=0.0):
         self.r = random.Random(benih)
         self.bayang = bayang    # peluang tiap pengikat memakai nama yang sudah terlihat; 0 = keluaran benih lama tetap
         self.urut = urut        # peluang pernyataan `urutan` (dibaca lalu ditulis di ekspresi yang sama); 0 = seperti dulu
+        self.serentak = serentak  # peluang pernyataan goroutine/channel/closure tersimpan; 0 = seperti dulu
         self.no = 0
         self.fungsi = []        # (nama, [tipe param], tipe hasil)
         self.modul = []         # (nama, tipe, bisa ditulis)
@@ -477,6 +488,67 @@ class Pembuat:
             f'wok({{"a": pas({x}, {w}), "b": pas({y}, {w})}})', f"wok(str({x}) + str({w}) + str({y}))",
             f"let {self.baru('u')} = (Some({x}), {w})", f"wok(({m}, {w}).0 == {m}, ({x}, {w}))"])]
 
+    def bersama(self, d):
+        """Goroutine, channel, tugas, `tangkap`, dan closure penulis yang disimpan. Hasilnya tidak bergantung giliran:
+        badan goroutine cuma menyentuh salinannya sendiri, dan yang berbagi nama ditunggu dulu."""
+        r, t = self.r, self.r.choice([x for x in self.tipe if x != "P"])
+        a, b, c, f, g = (self.baru(x) for x in "uvhfg")
+        nilai, lain, n = self.simpan(t, 1), self.simpan(t, 1), r.randint(1, 4)
+        x, i = self.simpan("[]int", 1), self.simpan("int", 1)
+        teks = f'str::repeat("{r.choice(["ab", "é", "x"])}", {r.randint(1, 40)})'
+        depan = [f"var {a}: {t} = {nilai}", f"let {b}: {t} = {lain}"]
+        tulis = f"var {g}: []int = l_ai({x})"
+        def saluran():
+            return depan + [f"let {c} = make_chan({t}, {r.randint(0, 2)})", f"spawn {{ for k in 0..{n} {{ {c} <- {a} }} }}",
+                            [f"for k in 0..{n} {{", [f"let z = <-{c}", f"{a} = {b}", f"wok(z, {a})"], "}"]]
+        def pipa():
+            return [tulis, f"let {c} = make_chan([]int, {r.randint(0, 2)})", f"let {f} = make_chan(string, 1)",
+                    ["spawn {", [f"var s = {teks}", [f"for k in 0..{n} {{", [f"let z = <-{c}", "s = s + str(z)", "if len(s) > 90 { s = s[0:60] }"], "}"],
+                                 f"{f} <- s"], "}"],
+                    [f"for k in 0..{n} {{", [f"{g} = {g}.push(k)", f"{c} <- {g}", f"{g}[0] = k"], "}"], f"wok(<-{f}, {g})"]
+        def tugas():
+            buat, ambil = r.choice([("Future::new", "future::await"), ("Task::spawn", "task::join")])
+            isi = [f"let {c} = {buat}(|| {{ {a} = {b}\n {a} }})", f"let {f} = {ambil}({c})", f"wok({f}, {a})"]
+            return depan + ([[f"for k in 0..{n} {{", isi, "}"]] if self.ada(0.5) else isi)
+        def semua():
+            return depan + [f"let {c} = [Future::new(|| {a}), Future::new(|| {b}), Future::new(|| {a})]", f"let {f} = future::all({c})",
+                            f"{a} = {b}", f"wok({f}, {a})"]
+        def tangkapan():
+            rusak = r.choice([f'panik("rusak " + str({a}))', f"wok([1, 2][{n + 4}])", f"wok({n} / ({n} - {n}))", f"return {b}"])
+            return depan + [[f"for k in 0..{n} {{", [[f"match tangkap(|| {{", [f"defer wok(\"tunda\", {a})", f"{a} = {b}",
+                            f"if k % 2 == {r.randint(0, 1)} {{ {rusak} }}", f"{a}"], "}) { Ok(z) => { wok(z) }, Err(z) => { wok(z.pesan) } }"],
+                            f"wok({a})"], "}"]]
+        def tersimpan():
+            simpan = r.choice([("GF = GF.push(", ")", "kali(GF[-1], 3)"), (f"let {f} = F {{ t: {teks}, f: ", " }", f"pakai({f}, 2)"),
+                               (f"var {f}: []fn(int) -> int = []\n{f} = {f}.push(", ")", f"kali({f}[0], 3)"),
+                               (f"let {f} = ", "", f"[1, 2, 3].map({f})"), (f"let {f} = ", "", f"kali({f}, 5)")])
+            pindah = "move " if self.ada(0.3) else ""
+            clo = f"{pindah}|v: int| {{ {g} = pi({g}.push(v))\n {a} = {b}\n return arr::sum({g}) % 9973 }}"
+            isi = f"{simpan[0]}{clo}{simpan[1]}".split("\n")
+            baris = depan + [tulis] + ["\n".join(isi), f"wok({simpan[2]}, {g}, {a})"]
+            return baris + ([[f"for k in 0..{n} {{", [f"wok({simpan[2]})", f"{g} = pi({g}.push(k))"], "}"], f"wok({g})"] if self.ada(0.6) else [])
+        def pilihan():
+            return depan + [f"let {c} = make_chan({t}, 2)", f"let {f} = make_chan([]int, 1)", f"{c} <- {a}", f"{a} = {b}",
+                            f"select {{ case z := <-{c}: {{ wok(z, {a}) }}\n case y := <-{f}: {{ wok(y) }} }}",
+                            f"select {{ case z := <-{c}: {{ wok(z) }}\n default: {{ {a} = {nilai if self.murni else b}\n wok(\"kosong\", {a}) }} }}"]
+        def berlabel():
+            return depan + [tulis, [f"'atas: for j := 0; j < {n + 2}; j += 1 {{", [f"let s = {teks} + str(j)",
+                            [f"for k, w in {g} {{", [f"let q = [str(w), s]", f"if k == {r.randint(0, 2)} {{ {r.choice(['continue', 'break'])} 'atas }}",
+                                                     f"{a} = {b}", "wok(q, k)"], "}"], f"{g} = pi({g}.push(j))"], "}"], f"wok({g}, {a})"]
+        def penunjuk():
+            return depan + [f"let {c} = ptr::new({a})", f"let {f} = {c}", f"{a} = {b}", f"wok(ptr::get({c}))", f"ptr::set({f}, {a})",
+                            f"ptr::update({c}, |z| z)", f"wok(ptr::get({c}), {a})"]
+        def kunci():
+            return [tulis, f"let {c} = Mutex::new()", f"let {f} = make_chan(int, 3)",
+                    [f"for k in 0..3 {{", [["spawn {", [[f"mutex::with_lock({c}, || {{", [f"let s = {teks} + str(k)", "len(s)"], "})"], f"{f} <- k"], "}"]], "}"],
+                    f"var {b} = 0", f"for k in 0..3 {{ {b} += <-{f} }}", f"wok({b}, {g})"]
+        def generik():
+            return depan + [f"let {c} = make_chan({t}, 1)", f"spawn {{ kirim({c}, {a}, {n}) }}", f"var {f}: []{t} = []",
+                            [f"for k in 0..{n} {{", [f"{f} = {f}.push(<-{c})", f"{a} = ambil({f}, k + {r.randint(0, 1)}, {b})"], "}"],
+                            f"wok({f}, {a}, ambil({f}, {i} % 3, {a}))"]
+        # Program yang bercabang menurut giliran cuma mengotori hasil, jadi `EF` tidak disentuh goroutine.
+        return r.choice([saluran, pipa, tugas, semua, tangkapan, tersimpan, tersimpan, pilihan, berlabel, penunjuk, kunci, generik])()
+
     def cetak(self):
         t = self.r.choice(self.tipe)
         return [f"wok({', '.join(self.e(x, 2) for x in self.r.choices([t] + T_DASAR, k=self.r.randint(1, 2)))})"]
@@ -561,6 +633,8 @@ class Pembuat:
     def p(self, d):
         if self.urut and self.ada(self.urut):
             return self.urutan()
+        if self.serentak and self.ada(self.serentak):
+            return self.bersama(d)
         b = self.r.random()
         if b < 0.25: return self.deklarasi()
         if b < 0.52: return self.tugas()
@@ -600,6 +674,8 @@ class Pembuat:
         pohon = ["package main", KEPALA, impl + CAMPUR, "var EF = 0"]
         if self.urut:
             pohon.append(URUT)
+        if self.serentak:
+            pohon.append(SERENTAK)
         for _ in range(self.r.randint(2, 5)):
             t = self.r.choice(self.tipe)
             n = self.baru("G")
