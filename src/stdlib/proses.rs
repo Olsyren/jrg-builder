@@ -45,6 +45,8 @@ fn args(v: Option<&Value>, nama: &str) -> Result<Vec<String>, String> {
 fn siapkan(a: &[Value], nama: &str) -> Result<Command, String> {
     let prog = teks(a.first().ok_or_else(|| format!("{}(program, args?)", nama))?, nama, 0)?;
     let arg = args(a.get(1), nama)?;
+    // Program lain menulis ke stdout/stderr yang sama: penampung stdout dikuras sebelum ia jalan.
+    crate::host::siram();
     let mut c = Command::new(&prog);
     c.args(&arg);
     Ok(c)
@@ -64,19 +66,20 @@ fn b_jalankan(a: &[Value]) -> Result<Value, String> {
     if a.is_empty() || a.len() > 2 {
         return Err("proses::jalankan(program, args?) -> Result".to_string());
     }
-    let prog = teks(&a[0], "proses::jalankan", 0)?;
-    let mut c = siapkan(a, "proses::jalankan")?;
-    match c.output() {
-        Err(e) => Ok(crate::interpreter::err_value(galat_spawn(&prog, e))),
-        Ok(o) => {
-            let mut s = String::from_utf8_lossy(&o.stdout).to_string();
-            if !o.stderr.is_empty() {
-                s.push_str(&String::from_utf8_lossy(&o.stderr));
-            }
-            Ok(crate::interpreter::ok_value(Value::Str(std::sync::Arc::new(s))))
-        }
-    }
+    let o = match tunggu_selesai(a, "proses::jalankan", Opsi::default())? {
+        Err(e) => return Ok(crate::interpreter::err_value(e)),
+        Ok(o) => o,
+    };
+    let mut s = String::from_utf8_lossy(&o.keluar).to_string();
+    if !o.galat.is_empty() { s.push_str(&String::from_utf8_lossy(&o.galat)); }
+    Ok(crate::interpreter::ok_value(Value::Str(std::sync::Arc::new(s))))
 }
+
+/// Keluaran satu aliran yang ditampung paling banyak segini; lebih dari itu programnya dihentikan. Dulu anak yang
+/// menulis 3 GB membuat `jrgc` mati SIGABRT karena alokasinya gagal (Fase AMAN-59).
+const MAKS_KELUARAN: usize = 256 * 1024 * 1024;
+
+struct Selesai { keluar: Vec<u8>, galat: Vec<u8>, status: Option<std::process::ExitStatus>, habis: bool }
 
 /// Opsi `proses::keluaran`: batas waktu, isi stdin, direktori kerja, dan variabel lingkungan.
 #[derive(Default)]
@@ -136,27 +139,53 @@ fn b_keluaran(a: &[Value]) -> Result<Value, String> {
     if a.is_empty() || a.len() > 3 {
         return Err("proses::keluaran(program, args?, opsi?) -> Result".to_string());
     }
-    let prog = teks(&a[0], "proses::keluaran", 0)?;
     let o = opsi(a.get(2), "proses::keluaran")?;
-    let mut c = siapkan(a, "proses::keluaran")?;
+    let Selesai { keluar: k, galat: g, status, habis } = match tunggu_selesai(a, "proses::keluaran", o)? {
+        Err(e) => return Ok(crate::interpreter::err_value(e)),
+        Ok(o) => o,
+    };
+    let mut f: HashMap<String, Value> = HashMap::new();
+    f.insert("keluaran".into(), Value::Str(std::sync::Arc::new(String::from_utf8_lossy(&k).to_string())));
+    f.insert("galat".into(), Value::Str(std::sync::Arc::new(String::from_utf8_lossy(&g).to_string())));
+    f.insert("kode".into(), Value::Int(status.and_then(|s| s.code()).unwrap_or(-1) as i128));
+    f.insert("sukses".into(), Value::Bool(!habis && status.map_or(false, |s| s.success())));
+    f.insert("habis_waktu".into(), Value::Bool(habis));
+    Ok(crate::interpreter::ok_value(Value::Struct { name: "ProsesHasil".to_string(), fields: f.into() }))
+}
+
+/// Jalankan sampai selesai dengan tiga pipa dikuras; `Ok(Err(..))` kalau tidak bisa dimulai atau keluarannya
+/// melewati `MAKS_KELUARAN`.
+fn tunggu_selesai(a: &[Value], nama: &str, o: Opsi) -> Result<Result<Selesai, String>, String> {
+    let prog = teks(&a[0], nama, 0)?;
+    let mut c = siapkan(a, nama)?;
     if let Some(d) = &o.dir { c.current_dir(d); }
     for (k, v) in &o.env { c.env(k, v); }
     atur_kelompok(&mut c, o.kelompok);
     use std::process::Stdio;
     c.stdin(if o.masukan.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut anak = match c.spawn() {
-        Err(e) => return Ok(crate::interpreter::err_value(galat_spawn(&prog, e))),
+        Err(e) => return Ok(Err(galat_spawn(&prog, e))),
         Ok(x) => x,
     };
     // Tiga pipa dikuras di utasnya sendiri: program yang menulis banyak tidak boleh macet menunggu dibaca.
     let tulis = anak.stdin.take().zip(o.masukan.clone()).map(|(mut p, t)| std::thread::spawn(move || {
         use std::io::Write;
-        let _ = p.write_all(t.as_bytes());
+        let _ = tanpa_sigpipe(|| p.write_all(t.as_bytes()));
     }));
-    fn kuras<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || { let mut b = Vec::new(); if let Some(mut r) = r { let _ = std::io::Read::read_to_end(&mut r, &mut b); } b })
-    }
-    let (keluar, galat) = (kuras(anak.stdout.take()), kuras(anak.stderr.take()));
+    let lebih = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let kuras = |r: Option<Box<dyn std::io::Read + Send>>| {
+        let lebih = lebih.clone();
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(r) = r {
+                let _ = std::io::Read::read_to_end(&mut std::io::Read::take(r, MAKS_KELUARAN as u64 + 1), &mut b);
+                if b.len() > MAKS_KELUARAN { b.truncate(MAKS_KELUARAN); lebih.store(true, std::sync::atomic::Ordering::SeqCst); }
+            }
+            b
+        })
+    };
+    let keluar = kuras(anak.stdout.take().map(|x| Box::new(x) as Box<dyn std::io::Read + Send>));
+    let galat = kuras(anak.stderr.take().map(|x| Box::new(x) as Box<dyn std::io::Read + Send>));
     let mulai = std::time::Instant::now();
     let mut habis = false;
     let status = loop {
@@ -164,6 +193,10 @@ fn b_keluaran(a: &[Value]) -> Result<Value, String> {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {}
             Err(_) => break None,
+        }
+        if lebih.load(std::sync::atomic::Ordering::SeqCst) {
+            matikan(&mut anak, o.kelompok);
+            break anak.wait().ok();
         }
         if o.batas_ms.map_or(false, |b| mulai.elapsed().as_millis() as u64 >= b) {
             habis = true;
@@ -174,20 +207,21 @@ fn b_keluaran(a: &[Value]) -> Result<Value, String> {
     };
     if let Some(t) = tulis { let _ = t.join(); }
     let (k, g) = (keluar.join().unwrap_or_default(), galat.join().unwrap_or_default());
-    let mut f: HashMap<String, Value> = HashMap::new();
-    f.insert("keluaran".into(), Value::Str(std::sync::Arc::new(String::from_utf8_lossy(&k).to_string())));
-    f.insert("galat".into(), Value::Str(std::sync::Arc::new(String::from_utf8_lossy(&g).to_string())));
-    f.insert("kode".into(), Value::Int(status.and_then(|s| s.code()).unwrap_or(-1) as i128));
-    f.insert("sukses".into(), Value::Bool(!habis && status.map_or(false, |s| s.success())));
-    f.insert("habis_waktu".into(), Value::Bool(habis));
-    Ok(crate::interpreter::ok_value(Value::Struct { name: "ProsesHasil".to_string(), fields: f.into() }))
+    if lebih.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(Err(format!("{}: keluaran `{}` melewati {} MiB, jadi programnya dihentikan\n  bantuan: tulis keluarannya \
+            ke berkas lewat programnya sendiri, atau baca sedikit-sedikit lewat `proses::mulai` dan `proses::baca`",
+            nama, prog, MAKS_KELUARAN >> 20)));
+    }
+    Ok(Ok(Selesai { keluar: k, galat: g, status, habis }))
 }
 
 /// Proses yang dimulai `proses::mulai` dan masih bisa ditanya: pipanya dikuras utas ke penampung,
 /// jadi `proses::baca` tidak pernah menunggu.
 struct Jalan {
     anak: std::process::Child,
-    masukan: Option<std::process::ChildStdin>,
+    /// Kunci stdin milik proses ini sendiri: menulis ke pipa yang penuh tidak menahan kunci daftar global, jadi
+    /// timer `batas_ms` dan proses lain tetap jalan (AGI-20261119-30).
+    masukan: Masukan,
     keluar: Penampung,
     galat: Penampung,
     pembaca: Vec<std::thread::JoinHandle<()>>,
@@ -196,6 +230,31 @@ struct Jalan {
 }
 
 type Penampung = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+/// Tulisan ke stdin anak yang sudah berhenti menjawab `Err`, bukan SIGPIPE: biner `--emit-llvm` (main C) tidak
+/// mengabaikan sinyal itu seperti runtime Rust, jadi dulu ia mati diam-diam dengan kode 141 (AGI-20261119-30).
+fn tanpa_sigpipe<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(unix)]
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGPIPE);
+        let mut lama: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut lama);
+        let r = f();
+        let mut tertunda: libc::sigset_t = std::mem::zeroed();
+        libc::sigpending(&mut tertunda);
+        if libc::sigismember(&tertunda, libc::SIGPIPE) == 1 && libc::sigismember(&lama, libc::SIGPIPE) == 0 {
+            let mut sig = 0;
+            libc::sigwait(&set, &mut sig);
+        }
+        libc::pthread_sigmask(libc::SIG_SETMASK, &lama, std::ptr::null_mut());
+        r
+    }
+    #[cfg(not(unix))]
+    f()
+}
+type Masukan = std::sync::Arc<std::sync::Mutex<Option<std::process::ChildStdin>>>;
 
 fn daftar_jalan() -> std::sync::MutexGuard<'static, (i128, HashMap<i128, Jalan>)> {
     static D: std::sync::OnceLock<std::sync::Mutex<(i128, HashMap<i128, Jalan>)>> = std::sync::OnceLock::new();
@@ -210,6 +269,11 @@ fn tampung<R: std::io::Read + Send + 'static>(r: Option<R>) -> (Penampung, Optio
         while let Ok(n) = std::io::Read::read(&mut r, &mut b) {
             if n == 0 { break; }
             q.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&b[..n]);
+            // Penampung yang tidak dibaca berhenti dikuras: programnya menunggu di pipanya, tidak ada yang hilang.
+            while q.lock().unwrap_or_else(|e| e.into_inner()).len() >= MAKS_KELUARAN {
+                if std::sync::Arc::strong_count(&q) == 1 { return; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
     }));
     (p, utas)
@@ -257,13 +321,20 @@ fn b_mulai(a: &[Value]) -> Result<Value, String> {
         Err(e) => return Ok(crate::interpreter::err_value(galat_spawn(&prog, e))),
         Ok(x) => x,
     };
-    let mut masukan = anak.stdin.take();
-    if let (Some(p), Some(t)) = (masukan.as_mut(), &o.masukan) {
-        use std::io::Write;
-        let _ = p.write_all(t.as_bytes()).and_then(|_| p.flush());
-    }
+    let masukan: Masukan = std::sync::Arc::new(std::sync::Mutex::new(anak.stdin.take()));
     let (keluar, u1) = tampung(anak.stdout.take());
     let (galat, u2) = tampung(anak.stderr.take());
+    // Ditulis di utas sendiri SESUDAH pengurasnya jalan: masukan besar ke program yang menulis dulu dulu membuat
+    // `mulai` macet sebelum timer `batas_ms` sempat dipasang (AGI-20261119-30).
+    if let Some(t) = o.masukan.clone() {
+        let m = masukan.clone();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            if let Some(p) = m.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                let _ = tanpa_sigpipe(|| p.write_all(t.as_bytes()).and_then(|_| p.flush()));
+            }
+        });
+    }
     let mut d = daftar_jalan();
     d.0 += 1;
     let id = d.0;
@@ -293,12 +364,27 @@ fn b_baca(a: &[Value]) -> Result<Value, String> {
     if let Some(s) = status {
         let mut j = d.1.remove(&id).expect("baru saja ada");
         drop(d);
-        j.masukan = None;
+        if let Ok(mut m) = j.masukan.try_lock() { *m = None; }
         // Sisa kelompoknya (pekerjaan latar sebuah shell) masih memegang pipanya; tanpa ini `join` di bawah menunggu selamanya.
         if j.kelompok { matikan(&mut j.anak, true); }
-        for u in j.pembaca.drain(..) { let _ = u.join(); }
-        f.insert("keluaran".into(), Value::Str(std::sync::Arc::new(ambil(&j.keluar, true))));
-        f.insert("galat".into(), Value::Str(std::sync::Arc::new(ambil(&j.galat, true))));
+        // Penampung dikuras sambil menunggu pembacanya: yang penuh menahan pembacanya sampai dikosongkan.
+        let (mut k, mut g) = (Vec::new(), Vec::new());
+        let kuras = |p: &Penampung, ke: &mut Vec<u8>| ke.append(&mut p.lock().unwrap_or_else(|e| e.into_inner()));
+        // Cucu yang mewarisi pipanya bisa memegangnya selamanya: ditunggu sebentar saja, lalu yang sudah datang dijawab
+        // (dulu menunggu tanpa batas, dan penampungnya tumbuh tanpa `MAKS_KELUARAN`) — AGI-20261119-30.
+        let awal = std::time::Instant::now();
+        while !j.pembaca.iter().all(|u| u.is_finished()) && awal.elapsed() < std::time::Duration::from_millis(500) {
+            kuras(&j.keluar, &mut k);
+            kuras(&j.galat, &mut g);
+            k.truncate(MAKS_KELUARAN);
+            g.truncate(MAKS_KELUARAN);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for u in j.pembaca.drain(..) { if u.is_finished() { let _ = u.join(); } }
+        kuras(&j.keluar, &mut k);
+        kuras(&j.galat, &mut g);
+        f.insert("keluaran".into(), Value::Str(std::sync::Arc::new(String::from_utf8_lossy(&k).to_string())));
+        f.insert("galat".into(), Value::Str(std::sync::Arc::new(String::from_utf8_lossy(&g).to_string())));
         f.insert("selesai".into(), Value::Bool(true));
         f.insert("kode".into(), Value::Int(s.code().unwrap_or(-1) as i128));
         f.insert("sukses".into(), Value::Bool(!j.habis && s.success()));
@@ -320,14 +406,14 @@ fn b_tulis(a: &[Value]) -> Result<Value, String> {
     if a.len() != 2 { return Err("proses::tulis(nomor, teks) -> Result".to_string()); }
     let id = nomor(a, "proses::tulis")?;
     let t = teks(&a[1], "proses::tulis", 1)?;
-    let mut d = daftar_jalan();
-    let j = match d.1.get_mut(&id) { None => return Ok(tidak_ada("proses::tulis", id)), Some(j) => j };
-    let p = match j.masukan.as_mut() {
+    let m = match daftar_jalan().1.get(&id) { None => return Ok(tidak_ada("proses::tulis", id)), Some(j) => j.masukan.clone() };
+    let mut kunci = m.lock().unwrap_or_else(|e| e.into_inner());
+    let p = match kunci.as_mut() {
         None => return Ok(crate::interpreter::err_value(format!("proses::tulis: masukan proses {} sudah ditutup", id))),
         Some(p) => p,
     };
     use std::io::Write;
-    Ok(match p.write_all(t.as_bytes()).and_then(|_| p.flush()) {
+    Ok(match tanpa_sigpipe(|| p.write_all(t.as_bytes()).and_then(|_| p.flush())) {
         Ok(()) => crate::interpreter::ok_value(Value::Unit),
         Err(e) => crate::interpreter::err_value(format!("proses::tulis: proses {} tidak menerima masukan lagi ({})", id, crate::host::galat_io(&e))),
     })
@@ -337,10 +423,9 @@ fn b_tulis(a: &[Value]) -> Result<Value, String> {
 fn b_tutup_masukan(a: &[Value]) -> Result<Value, String> {
     if a.len() != 1 { return Err("proses::tutup_masukan(nomor) -> Result".to_string()); }
     let id = nomor(a, "proses::tutup_masukan")?;
-    match daftar_jalan().1.get_mut(&id) {
-        None => Ok(tidak_ada("proses::tutup_masukan", id)),
-        Some(j) => { j.masukan = None; Ok(crate::interpreter::ok_value(Value::Unit)) }
-    }
+    let m = match daftar_jalan().1.get(&id) { None => return Ok(tidak_ada("proses::tutup_masukan", id)), Some(j) => j.masukan.clone() };
+    *m.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    Ok(crate::interpreter::ok_value(Value::Unit))
 }
 
 /// Hentikan proses yang dimulai `proses::mulai`. `true` kalau ia memang masih jalan.

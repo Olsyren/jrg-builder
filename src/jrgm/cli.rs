@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser, Debug)]
 #[command(
     name    = "jrgm",
-    version,
+    version = crate::versi(),
     about   = "JawaRustGo++ Package Manager",
     long_about = "jrgm — manajer proyek untuk JawaRustGo++.",
     after_help = "\
@@ -24,6 +24,7 @@ Contoh:
   jrgm lint                  periksa tanpa menjalankan (galat + peringatan)
   jrgm publish               tag v<versi> lalu dorong ke repositori git
   jrgm new gameku --android  proyek aplikasi Android
+  jrgm new osku --bebas      bare metal: kernel tanpa sistem operasi (jrgm run --bebas)
   jrgm apk                   bungkus jadi target/<nama>.apk
   jrgm siapkan android       pasang SDK/NDK/build-tools (ditawarkan otomatis oleh jrgm apk)
   jrgm run --android         pasang ke HP, buka, tampilkan keluarannya
@@ -46,16 +47,16 @@ pub(crate) struct Cli {
     pub(crate) command: JrgmCommand,
 
     /// Nada diagnostik SOPAN — buang baris sapaan di atas tiap error.
-    #[arg(long = "sopan", global = true, conflicts_with_all = ["galak", "nada"])]
+    #[arg(long = "sopan", visible_alias = "polite", global = true, conflicts_with_all = ["galak", "nada"])]
     pub(crate) sopan: bool,
 
-    /// Pilih nada diagnostik: sopan, galak, judes, hangat, cool, lawak.
+    /// Pilih nada diagnostik: sopan, galak, judes, hangat, cool, lawak (atau polite, fierce, sassy, warm, cool, funny).
     #[arg(long = "nada", global = true, value_name = "NAMA")]
     pub(crate) nada: Option<String>,
 
     /// Nada GALAK — ini sudah bawaan, jadi flag ini cuma dipakai kalau
     /// `JRG_SOPAN` di lingkungan sedang mematikannya.
-    #[arg(long = "galak", global = true)]
+    #[arg(long = "galak", visible_alias = "fierce", global = true)]
     pub(crate) galak: bool,
 }
 
@@ -69,6 +70,9 @@ pub(crate) enum JrgmCommand {
         /// Sama dengan `--kind android`: proyek aplikasi Android (kanvas + sentuhan)
         #[arg(long)]
         android: bool,
+        /// Sama dengan `--kind bebas`: bare metal, kernel tanpa sistem operasi (`jrgm run --bebas`)
+        #[arg(long)]
+        bebas: bool,
         /// Proyek bahasa lain: python, javascript, c, cpp, rust, go, java, php, lua, ruby, sh
         #[arg(long, visible_alias = "lang")]
         bahasa: Option<String>,
@@ -125,6 +129,12 @@ pub(crate) enum JrgmCommand {
         /// yang sudah menyiapkan dependency-nya sendiri)
         #[arg(long = "skip-python-deps")]
         skip_python_deps: bool,
+        /// Hasilkan biner native lewat backend LLVM (`jrgc --emit-llvm`) di `target/<nama>`
+        #[arg(long = "emit-llvm")]
+        llvm: bool,
+        /// Biner native rilis (`jrgc --release`: -O3, LTO penuh, strip) di `target/<nama>`
+        #[arg(long = "release")]
+        release: bool,
     },
 
     /// Jalankan project via Tree-Walking Interpreter
@@ -141,6 +151,18 @@ pub(crate) enum JrgmCommand {
         /// Gunakan Bytecode VM
         #[arg(long = "vm")]
         use_vm: bool,
+        /// Gunakan JRGJIT: VM yang mengompilasi bagian panas jadi kode mesin saat jalan
+        #[arg(long = "jit")]
+        use_jit: bool,
+        /// Bare metal: susun jadi kernel tanpa sistem operasi lalu boot di QEMU (`jrgc --bebas`)
+        #[arg(long = "bebas", conflicts_with_all = ["use_vm", "use_jit", "watch"])]
+        bebas: bool,
+        /// Susun jadi biner native lewat backend LLVM (`jrgc --emit-llvm`) di `target/<nama>`, lalu jalankan
+        #[arg(long = "emit-llvm", conflicts_with_all = ["use_vm", "use_jit", "bebas", "watch", "emit_bc", "prof"])]
+        llvm: bool,
+        /// Susun biner native rilis (`jrgc --release`) lalu jalankan
+        #[arg(long = "release", conflicts_with_all = ["use_vm", "use_jit", "bebas", "watch", "emit_bc", "prof"])]
+        release: bool,
         /// Emit bytecode disassembly (butuh --vm)
         #[arg(long = "emit-bc")]
         emit_bc: bool,
@@ -173,6 +195,9 @@ pub(crate) enum JrgmCommand {
         /// Gunakan Bytecode VM
         #[arg(long = "vm")]
         use_vm: bool,
+        /// Gunakan JRGJIT: VM yang mengompilasi bagian panas jadi kode mesin saat jalan
+        #[arg(long = "jit")]
+        use_jit: bool,
         /// Emit bytecode disassembly (butuh --vm)
         #[arg(long = "emit-bc")]
         emit_bc: bool,
@@ -192,6 +217,12 @@ pub(crate) enum JrgmCommand {
         /// Jalankan lewat bytecode VM
         #[arg(long = "vm")]
         use_vm: bool,
+        /// Gunakan JRGJIT: VM yang mengompilasi bagian panas jadi kode mesin saat jalan
+        #[arg(long = "jit")]
+        use_jit: bool,
+        /// Jalankan tiap berkas uji sebagai biner native lewat backend LLVM (`jrgc --uji --emit-llvm`)
+        #[arg(long = "emit-llvm", conflicts_with_all = ["use_vm", "use_jit"])]
+        llvm: bool,
         /// Batas waktu per berkas, dalam detik (0 = tanpa batas)
         #[arg(long = "timeout", default_value_t = 60)]
         timeout: u64,
@@ -252,6 +283,13 @@ pub(crate) enum JrgmCommand {
 
     /// Jalankan Language Server Protocol server (untuk VS Code / Neovim)
     Lsp,
+
+    /// Bahasa pesan JRG untuk semua jalan berikutnya: en (bawaan) atau id
+    #[command(alias = "bahasa")]
+    Language {
+        /// en atau id; tanpa ini, tampilkan bahasa yang berlaku
+        kode: Option<String>,
+    },
 
     /// Terbitkan versi: tag v<versi> didorong ke repositori git
     Publish {

@@ -36,10 +36,19 @@ pub fn kalimat_slot(nama: &str, pos: usize, p: &str) -> String {
     crate::interpreter::pesan_bukan_bulat(nama, "float", Some(p))
 }
 
+/// Posisi bulat yang jawabannya di luar 64 bit SAMA dengan di batasnya (`arr::get(a, 2^64)` = `None`, seperti
+/// `i64::MAX`): bulat lebar di sana dijenuhkan, bukan ditolak. `true` = dua arah; `false` = cuma ke atas, karena di
+/// bawah nol acuan gagal sambil menyebut angkanya, jadi yang negatif tetap gagal keras di pintu `int`.
+pub const SLOT_JENUH: &[(&str, usize, bool)] = &[
+    ("arr::get", 1, true), ("arr::get_or", 1, true), ("arr::chunks", 1, false), ("arr::windows", 1, false),
+    ("arr::take", 1, false), ("arr::drop", 1, false), ("arr::skip", 1, false), ("arr::sample", 1, false),
+    ("str::substr", 2, false),
+];
+
 impl Codegen {
     pub(crate) fn pasti_pecahan(&self, e: &Expr) -> bool {
         match e {
-            Expr::Literal(LitKind::Float(_), _) => true,
+            Expr::Literal(LitKind::Float(_, _), _) => true,
             Expr::Unary { op: UnaryOp::Neg, expr, .. } => self.pasti_pecahan(expr),
             _ => self.peek_expr_type(e).map_or(false, |t| t.is_float()),
         }
@@ -69,13 +78,60 @@ impl Codegen {
             for b in bagian {
                 pesan = Some(match pesan.take() {
                     None => b,
-                    Some(a) => Expr::Binary { op: BinaryOp::Add, lhs: Box::new(a), rhs: Box::new(b), span },
+                    Some(a) => Expr::Binary { op: BinaryOp::Add, lhs: Box::new(a), rhs: Box::new(b), span, lit_pecahan: false },
                 });
             }
         }
         stmts.push(Stmt::Expr(Box::new(bawaan("panik", vec![pesan?]))));
         self.slot_bulat_gagal = Some(span);
-        Some(self.codegen_expr(&Expr::Block(Block { stmts, tail: None, span }), expected))
+        let r = self.codegen_expr(&Expr::Block(Block { stmts, tail: None, span }), expected);
+        // Pasti gagal di sini: di tempat bertipe (`|| math::factorial(1.5)`) nilainya tidak pernah dipakai, bukan `()` (#1680).
+        Some(r.map(|v| match expected {
+            Some(t) if v.ty == JrgType::Unit && !matches!(t, JrgType::Unit | JrgType::Never | JrgType::Any) =>
+                Val { text: "undef".into(), ty: t.clone() },
+            _ => v,
+        }))
+    }
+
+    /// `{ let $b0 = a0; …; nama($b0, …, int(math::clamp($bk, MIN, MAX)), …) }` untuk bulat lebar di `SLOT_JENUH`:
+    /// semua argumen dievaluasi urut tulis lebih dulu, seperti di acuan.
+    pub(crate) fn slot_bulat_jenuh(&mut self, nama: &str, semua: &[Expr], expected: Option<&JrgType>, span: Span)
+        -> Option<Result<Val, String>> {
+        let lebar = |cg: &Self, e: &Expr| matches!(cg.peek_expr_type(e), Some(JrgType::U64 | JrgType::I128 | JrgType::U128));
+        // Tak bertanda tidak punya sisi bawah: `math::clamp` di sana akan menolak batas negatifnya.
+        let jenuh: Vec<(usize, bool)> = SLOT_JENUH.iter().filter(|(n, k, _)| *n == nama && semua.get(*k).map_or(false, |e| lebar(self, e)))
+            .map(|(_, k, dua)| (*k, *dua && self.peek_expr_type(&semua[*k]).map_or(false, |t| t.is_signed_int()))).collect();
+        let putar = nama == "arr::rotate" && semua.get(1).map_or(false, |e| lebar(self, e));
+        if jenuh.is_empty() && !putar { return None; }
+        self.penerima_lapis += 1;
+        let nomor = self.penerima_lapis;
+        let id = |i: usize| Expr::Ident(format!("$jenuh{}_{}", nomor, i), span);
+        let bawaan = |n: &[&str], a: Vec<Expr>| Expr::Call { func: Box::new(Expr::PathExpr {
+            segments: std::iter::once(String::new()).chain(n.iter().map(|x| x.to_string())).collect(), span }), args: a, span };
+        let lit = |v: u128| Expr::Literal(LitKind::bulat(v), span);
+        let min = Expr::Binary { op: BinaryOp::Sub, lhs: Box::new(Expr::Unary { op: UnaryOp::Neg,
+            expr: Box::new(lit(9223372036854775807)), span }), rhs: Box::new(lit(1)), span, lit_pecahan: false };
+        let stmts: Vec<Stmt> = semua.iter().enumerate().map(|(i, e)| Stmt::Let(LetStmt {
+            is_mut: false, ownership: None,
+            pattern: Pattern::Ident { name: format!("$jenuh{}_{}", nomor, i), is_mut: false, span },
+            ty: None, init: Box::new(e.clone()), lifetime: None, span })).collect();
+        let args: Vec<Expr> = (0..semua.len()).map(|i| match jenuh.iter().find(|(k, _)| *k == i) {
+            Some((_, true)) => bawaan(&["int"], vec![bawaan(&["math", "clamp"], vec![id(i), min.clone(),
+                lit(9223372036854775807)])]),
+            Some((_, false)) => bawaan(&["int"], vec![bawaan(&["math", "min"], vec![id(i), lit(9223372036854775807)])]),
+            None => id(i),
+        }).collect();
+        // `arr::rotate` berputar tiap `len(a)` langkah: bulat lebar diganti sisa baginya (di tipe lebarnya, jadi tanda ikut).
+        let mut args = args;
+        if nama == "arr::rotate" {
+            if putar {
+                let panjang = bawaan(&["math", "max"], vec![bawaan(&["len"], vec![id(0)]), lit(1)]);
+                args[1] = bawaan(&["int"], vec![Expr::Binary { op: BinaryOp::Rem, lhs: Box::new(id(1)), rhs: Box::new(panjang), span, lit_pecahan: false }]);
+            }
+        }
+        let jalur: Vec<&str> = nama.split("::").collect();
+        let panggil = bawaan(&jalur, args);
+        Some(self.codegen_expr(&Expr::Block(Block { stmts, tail: Some(Box::new(panggil)), span }), expected))
     }
 
     /// Bentuk method (`a.get(1.5)`): penerimanya argumen ke-0 builtin namespace-nya.
@@ -91,21 +147,51 @@ impl Codegen {
         let mut semua = Vec::with_capacity(args.len() + 1);
         semua.push(obj.clone());
         semua.extend(args.iter().cloned());
-        self.slot_bulat_pecahan(&nama, &semua, expected, span)
+        if let Some(r) = self.slot_bulat_pecahan(&nama, &semua, expected, span) { return Some(r); }
+        self.slot_bulat_jenuh(&nama, &semua, expected, span)
     }
 }
 
 impl Codegen {
     /// `s.upper(1)`, `"a-b".split()`: jumlah argumen method bawaan yang salah gagal SAAT JALAN
     /// dengan kalimat acuan, sesudah penerima dan argumennya dievaluasi — dulu yang lebih dibuang.
+    /// `Option`/`Result` dari BENTUK ekspresinya: konstruktor, atau `if` yang cabang pertamanya berekor konstruktor.
+    fn keluarga_bentuk(e: &Expr) -> Option<&'static str> {
+        match e {
+            Expr::Call { func, .. } => match &**func {
+                Expr::Ident(n, _) if n == "Some" => Some("Option"),
+                Expr::Ident(n, _) if n == "Ok" || n == "Err" => Some("Result"),
+                _ => None,
+            },
+            Expr::Ident(n, _) if n == "None" => Some("Option"),
+            Expr::If(i) => i.then.tail.as_deref().and_then(Self::keluarga_bentuk),
+            _ => None,
+        }
+    }
+
     pub(crate) fn jumlah_arg_metode_salah(&mut self, obj: &Expr, method: &str, args: &[Expr], expected: Option<&JrgType>, span: Span)
         -> Option<Result<Val, String>> {
         use crate::interpreter::{pesan_arg_metode_skalar, pesan_jumlah_arg_metode};
         let n = args.len();
-        let pesan = if matches!(obj, Expr::Array { .. } | Expr::ArrayRepeat { .. }) {
-            pesan_jumlah_arg_metode("arr", method, n)
+        let tipe = self.peek_expr_type(obj);
+        // Keluarga penerima yang punya method HOF: kalimat HOF acuan (`map`, `fold`, …), kurang maupun lebih.
+        let keluarga_hof = if matches!(obj, Expr::Array { .. } | Expr::ArrayRepeat { .. }) { Some("arr") }
+            else if let Some(kel) = Self::keluarga_bentuk(obj) { Some(kel) }
+            else { match &tipe {
+                Some(JrgType::Array(..) | JrgType::Slice(_)) => Some("arr"),
+                Some(JrgType::Enum(e)) if e.starts_with("Option$") => Some("Option"),
+                Some(JrgType::Enum(e)) if e.starts_with("Result$") => Some("Result"),
+                _ => None,
+            } };
+        let hof = keluarga_hof.and_then(|_| crate::interpreter::bentuk_hof_method(method))
+            .filter(|(k, _)| *k != n).map(|_| crate::interpreter::pesan_hof_method_argumen(method, n));
+        let pesan = if let Some(p) = hof { p } else if matches!(obj, Expr::Array { .. } | Expr::ArrayRepeat { .. }) {
+            pesan_jumlah_arg_metode("arr", method, n)?
+        } else if let Some(kel) = Self::keluarga_bentuk(obj) {
+            // Penerima yang tipenya belum bisa diintip (`Some(5)`, `if .. { Some(5) } else { None }`) — AGI-20261120-08.
+            pesan_jumlah_arg_metode(kel, method, n)?
         } else {
-            match self.peek_expr_type(obj)? {
+            match tipe? {
                 JrgType::Str => pesan_jumlah_arg_metode("str", method, n),
                 JrgType::Array(..) | JrgType::Slice(_) => pesan_jumlah_arg_metode("arr", method, n),
                 t if t.is_float() => pesan_arg_metode_skalar("float", method, n),
@@ -116,8 +202,8 @@ impl Codegen {
                 JrgType::Enum(e) if e.starts_with("Option$") => pesan_jumlah_arg_metode("Option", method, n),
                 JrgType::Enum(e) if e.starts_with("Result$") => pesan_jumlah_arg_metode("Result", method, n),
                 _ => None,
-            }
-        }?;
+            }?
+        };
         self.penerima_lapis += 1;
         let nomor = self.penerima_lapis;
         let mut stmts: Vec<Stmt> = std::iter::once(obj).chain(args.iter()).enumerate().map(|(i, e)| Stmt::Let(LetStmt {

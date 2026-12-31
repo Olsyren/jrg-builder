@@ -1,7 +1,7 @@
 // src/llvm/codegen_hof.rs — llvm/codegen_hof.rs — method tingkat-tinggi atas array dan slice.
 
 use crate::lexer::Span;
-use crate::parser::Expr;
+use crate::parser::{AssignOp, AssignStmt, Block, Expr, LitKind, Stmt, TypeExpr, UnaryOp, VarStmt};
 
 use super::codegen::{Codegen, Val};
 use super::types::JrgType;
@@ -35,6 +35,63 @@ impl Codegen {
         Some(self.hof(obj, &elem, method, args, span))
     }
 
+    /// Tipe akumulator `reduce`/`fold`: sama dengan `var a = awal` yang tiap putaran ditugasi hasil closure-nya (#1630). Dulu
+    /// terpaku di tipe awalnya, jadi `xs.reduce(|a, x| a.push(x), [])` ditolak. `None`: tipe awalnya sudah cukup.
+    fn tipe_akumulator(&self, awal: &Expr, fungsi: &Expr, elem: &JrgType, span: Span) -> Option<JrgType> {
+        use crate::interpreter::capture::names_mentioned;
+        let Expr::Closure { params, body, .. } = fungsi else { return None };
+        let [pa, px] = params.as_slice() else { return None };
+        let (Pattern::Ident { name: akum, .. }, TypeExpr::Inferred) = (&pa.pattern, &pa.ty) else { return None };
+        let mut terlihat: Vec<(String, JrgType)> = names_mentioned(body).into_iter().chain(names_mentioned(awal))
+            .filter_map(|n| { let t = self.lookup_local(&n)?.1; Some((n, t)) }).collect();
+        terlihat.extend(self.ikatan_pola(&px.pattern, elem).unwrap_or_default());
+        let mut lokal = self.benih_closure(&terlihat);
+        lokal.remove(akum);
+        let akum = super::codegen_lipat::nama_akumulator(akum);
+        // Badan blok diratakan; `var b = a` di kepalanya (salinan parameter yang ditulis, `nama_lokal`) jadi akumulatornya.
+        let (mut nama, mut isi, ekor) = match &**body {
+            Expr::Block(b) => (akum.clone(), b.stmts.clone(), (**b.tail.as_ref()?).clone()),
+            lain => (akum.clone(), Vec::new(), lain.clone()),
+        };
+        if let Some(Stmt::Var(v)) = isi.first() {
+            if matches!(v.init.as_deref(), Some(Expr::Ident(n, _)) if *n == akum) { nama = v.name.clone(); isi.remove(0); }
+        }
+        isi.insert(0, Stmt::Var(VarStmt { name: nama.clone(), ty: None, init: Some(Box::new(awal.clone())), span }));
+        // Tiap cabang terlihat sebagai penugasannya sendiri (`match x { 1 => a, _ => a + [x] }`).
+        match super::codegen_lipat::badan_tugas(&ekor, &nama) {
+            Some(b) => isi.extend(b.stmts),
+            None => isi.push(Stmt::Assign(AssignStmt { bentuk_f32: Default::default(), targets: vec![Expr::Ident(nama.clone(), span)],
+                op: AssignOp::Eq, values: vec![ekor], span })),
+        }
+        let b = Block { stmts: isi, tail: None, span };
+        let subst = Default::default();
+        let mut t = self.tumbuh_dari(&[], &b, lokal.clone(), &subst, "$closure").remove(&nama)
+            .or_else(|| super::infer::dict_kosong_yang_diisi(self, &b, &subst).remove(&nama));
+        for (n, g) in self.lokal_berganti(&b, &subst, &lokal) {
+            let bertag = matches!(&t, Some(JrgType::Slice(e) | JrgType::Dict(e)) if **e == JrgType::Any);
+            if n == nama && (g == JrgType::Any || !bertag) { t = Some(g); }
+        }
+        t
+    }
+
+    /// Tipe parameter pertama fungsi `reduce`/`fold` yang bukan closure polos; `Any` untuk yang tanpa anotasi dan bawaan (#1630).
+    fn param_akumulator(&mut self, fungsi: &Expr) -> Option<JrgType> {
+        let ty = match fungsi {
+            Expr::Closure { params, .. } => match &params.first()?.ty { TypeExpr::Inferred => return None, t => t.clone() },
+            Expr::Ident(n, _) => match self.lookup_local(n) {
+                Some((_, JrgType::Fn(ps, _))) => return ps.first().cloned(),
+                Some(_) => return Some(JrgType::Any),
+                None => {
+                    let d = self.cari_fn_bersarang(n).map(|(_, d)| d).or_else(|| self.tables.functions.get(&self.k(n)).cloned());
+                    match d { Some(d) => d.params.first()?.ty.clone(), None => return Some(JrgType::Any) }
+                }
+            },
+            _ => return Some(JrgType::Any),
+        };
+        if matches!(ty, TypeExpr::Inferred) { return Some(JrgType::Any); }
+        self.resolve_type_pub(&ty).ok()
+    }
+
     fn hof(&mut self, obj: &Val, elem: &JrgType, method: &str, args: &[Expr], span: Span)
         -> Result<Val, String>
     {
@@ -43,10 +100,31 @@ impl Codegen {
         // `reduce(f, awal)` dan `fold(awal, f)`: letak nilai awal dan fungsinya bertukar.
         let (i_fungsi, i_awal) = if method == "fold" { (1, 0) } else { (0, 1) };
         let awal = if matches!(method, "reduce" | "fold") {
-            Some(self.codegen_expr(&args[i_awal], None)?)
+            let lebar = super::codegen_ganti::jenis_situs(span)
+                .or_else(|| self.tipe_akumulator(&args[i_awal], &args[i_fungsi], elem, span));
+            let param = if lebar.is_none() { self.param_akumulator(&args[i_fungsi]) } else { None };
+            let bertag = param == Some(JrgType::Any);
+            let lebar = lebar.or(param.filter(|_| !bertag));
+            let a = self.codegen_expr(&args[i_awal], lebar.as_ref())?;
+            // Larik di dalam tuple tumbuh seperti di `var a = (0, [])` (`codegen_var`): dari tipe nilainya, `[]` tak tersimpul.
+            let lebar = lebar.or_else(|| match &a.ty {
+                JrgType::Array(..) | JrgType::Slice(_) | JrgType::Dict(_) | JrgType::DictCampur(_) | JrgType::Tuple(_) if bertag => Some(JrgType::Any),
+                JrgType::Tuple(ts) if ts.iter().any(|t| matches!(t, JrgType::Array(..))) =>
+                    Some(JrgType::Tuple(ts.iter().map(super::codegen_any::luruh).collect())),
+                _ => None,
+            });
+            let a = match &lebar { Some(t) => self.coerce(&a, t), None => a };
+            // Awal literal bulat atas elemen bulat lain (`reduce(xs, f, 0)` dengan `xs: []i128`): akumulator di tipe yang
+            // memuat keduanya — dulu `int`, jadi jumlah di atas 64 bit ditolak walau acuan menjawabnya.
+            let literal = matches!(&args[i_awal], Expr::Literal(LitKind::Int(..), _))
+                || matches!(&args[i_awal], Expr::Unary { op: UnaryOp::Neg, expr, .. } if matches!(&**expr, Expr::Literal(LitKind::Int(..), _)));
+            Some(match Self::int_bersama(&a.ty, elem) { Some(t) if literal => self.coerce_longgar(&a, &t), _ => a })
         } else {
             None
         };
+        if let Some(a) = &awal {
+            if let Some(v) = self.lipat_sebaris(obj, elem, a, &args[i_awal], &args[i_fungsi], span)? { return Ok(v); }
+        }
         let ptys = match &awal {
             Some(a) => vec![a.ty.clone(), elem.clone()],
             None => vec![elem.clone()],
@@ -99,7 +177,7 @@ impl Codegen {
                         let usai = cg.fresh_label("hof.usai.");
                         cg.terminate(format!("br i1 {}, label %{}, label %{}", b, ya, usai));
                         cg.start_block(ya);
-                        let c = cg.load_place(&cacah_k, &JrgType::I64);
+                        let c = cg.load_place(&cacah_k, &JrgType::lebar_mesin());
                         let p = cg.fresh("hofp.");
                         cg.emit(format!("{} = getelementptr {}, ptr {}, i64 {}",
                             p, he.llvm_ty(), buf_k, c.text));
@@ -114,7 +192,7 @@ impl Codegen {
                         (false, v)
                     };
                     if simpan {
-                        let c = cg.load_place(&cacah_k, &JrgType::I64);
+                        let c = cg.load_place(&cacah_k, &JrgType::lebar_mesin());
                         let p = cg.fresh("hofp.");
                         cg.emit(format!("{} = getelementptr {}, ptr {}, i64 {}",
                             p, he.llvm_ty(), buf_k, c.text));
@@ -127,7 +205,7 @@ impl Codegen {
                     }
                     Ok(())
                 })?;
-                let c = self.load_place(&cacah, &JrgType::I64);
+                let c = self.load_place(&cacah, &JrgType::lebar_mesin());
                 Ok(self.rakit_slice(&buf, &c.text, &hasil_elem))
             }
             "reduce" | "fold" => {
@@ -142,6 +220,7 @@ impl Codegen {
                 self.loop_hof(&data, &n, elem, move |cg, v| {
                     let a = cg.load_place(&akum_k, &aty);
                     let r = cg.panggil_hof(&f, &[a, v])?;
+                    cg.catat_situs(span, &aty, &r.ty);
                     let r = cg.coerce(&r, &aty);
                     if aty != JrgType::Unit {
                         cg.emit(format!("store {} {}, ptr {}", aty.llvm_ty(), r.text, akum_k));
@@ -159,10 +238,16 @@ impl Codegen {
                 self.emit(format!("store i8 {}, ptr {}", if semua { 1 } else { 0 }, slot));
                 let f = f.clone();
                 self.loop_hof(&data, &n, elem, move |cg, v| {
+                    // Berhenti memanggil predikat begitu jawabannya pasti, seperti `find` dan acuan (AGI-20261120-01):
+                    // `[1, 0].any(|x| 10 / x > 0)` dulu tetap memanggilnya atas 0.
+                    let (kini, pasti) = (cg.load_place(&slot_k, &JrgType::Bool), cg.fresh("hofp."));
+                    cg.emit(format!("{} = icmp eq i8 {}, {}", pasti, kini.text, if semua { 0 } else { 1 }));
+                    let (cek, usai) = (cg.fresh_label("hof.cek."), cg.fresh_label("hof.usai."));
+                    cg.terminate(format!("br i1 {}, label %{}, label %{}", pasti, usai, cek));
+                    cg.start_block(cek);
                     let r = cg.panggil_hof(&f, &[v])?;
                     let b = cg.to_i1(&r);
                     let ubah = cg.fresh_label("hof.ubah.");
-                    let usai = cg.fresh_label("hof.usai.");
                     if semua {
                         cg.terminate(format!("br i1 {}, label %{}, label %{}", b, usai, ubah));
                     } else {
@@ -228,7 +313,7 @@ impl Codegen {
     /// Turunkan argumen fungsi sebuah HOF, dengan tipe parameternya sudah
     /// diketahui tapi tipe hasilnya belum.
     /// `Err` di dalam berarti kalimat acuan yang diucapkan saat fungsinya dipanggil.
-    fn turunkan_fungsi_arg(&mut self, e: &Expr, ptys: &[JrgType], span: Span)
+    pub(crate) fn turunkan_fungsi_arg(&mut self, e: &Expr, ptys: &[JrgType], span: Span)
         -> Result<Result<Val, String>, String>
     {
         // `is_move` DIBACA, bukan dibuang lewat `..`.
@@ -282,12 +367,14 @@ impl Codegen {
                 Ok(Err(Self::pesan_aritas_hof(&n, &nama, ptys.len())))
             }
             JrgType::Fn(..) => Ok(Ok(v)),
+            // Nilai yang jenisnya baru diketahui saat jalan (parameter tanpa anotasi): celah backend, bukan "bukan fungsi".
+            JrgType::Any => Ok(Ok(self.buka_fungsi_bertag(&v, ptys.len()))),
             lain => Ok(Err(crate::interpreter::pesan_bukan_fungsi(&lain.nama_typeof()))),
         }
     }
 
     /// Kalimat acuan untuk fungsi yang dipanggil dengan `diberi` argumen.
-    fn pesan_aritas_hof(fnama: &str, param: &[String], diberi: usize) -> String {
+    pub(crate) fn pesan_aritas_hof(fnama: &str, param: &[String], diberi: usize) -> String {
         if param.len() > diberi {
             crate::interpreter::pesan_parameter_wajib(fnama, &param[diberi], diberi + 1)
         } else {
@@ -324,7 +411,7 @@ impl Codegen {
         self.terminate(format!("br label %{}", cond));
 
         self.start_block(cond.clone());
-        let i = self.load_place(&idx, &JrgType::I64);
+        let i = self.load_place(&idx, &JrgType::lebar_mesin());
         let lanjut = self.fresh("hlc.");
         self.emit(format!("{} = icmp slt i64 {}, {}", lanjut, i.text, len));
         self.terminate(format!("br i1 {}, label %{}, label %{}", lanjut, body, end));
@@ -337,7 +424,7 @@ impl Codegen {
         // Indeksnya dibaca ULANG dari slotnya, bukan dipakai `i` di atas:
         // badan HOF membuat blok sendiri (cabang `filter`, keluar awal
         // `find`), jadi register `i` tidak lagi mendominasi tempat ini.
-        let i2 = self.load_place(&idx, &JrgType::I64);
+        let i2 = self.load_place(&idx, &JrgType::lebar_mesin());
         let inext = self.fresh("hln.");
         self.emit(format!("{} = add i64 {}, 1", inext, i2.text));
         self.emit(format!("store i64 {}, ptr {}", inext, idx));

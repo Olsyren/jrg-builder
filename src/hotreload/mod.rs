@@ -44,7 +44,8 @@ impl FileWatcher {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p.is_dir() && !hidden(&p) { self.watch_dir(&p); }
+                // Folder lewat `file_type` (tidak mengikuti tautan): `ln -s . a` dulu ditelusuri eksponensial (AGI-20261119-42).
+                if e.file_type().is_ok_and(|t| t.is_dir()) && !hidden(&p) { self.watch_dir(&p); }
                 else if p.extension().and_then(|x| x.to_str()) == Some("jrg") {
                     if let Some(s) = FileState::read(&p) { self.states.insert(p, s); }
                 }
@@ -60,7 +61,7 @@ impl FileWatcher {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p.is_dir() && !hidden(&p) { self.refresh(&p); }
+                if e.file_type().is_ok_and(|t| t.is_dir()) && !hidden(&p) { self.refresh(&p); }
                 else if p.extension().and_then(|x| x.to_str()) == Some("jrg") {
                     if !self.states.contains_key(&p) {
                         if let Some(s) = FileState::read(&p) { self.states.insert(p, s); }
@@ -95,11 +96,15 @@ pub struct ReloadConfig {
     pub entry:        PathBuf,
     pub watch_dir:    PathBuf,
     pub use_vm:       bool,
+    /// `--jit` (VM plus kode mesin) untuk tiap jalan ulang.
+    pub use_jit:      bool,
     pub profiling:    bool,
     pub emit_bc:      bool,
     pub clear_screen: bool,
     pub debounce_ms:  u64,
     pub search_paths: Vec<PathBuf>,
+    /// Argumen untuk programnya (`env::args()` sesudah nama skrip), diteruskan tiap jalan ulang.
+    pub args:         Vec<String>,
 }
 
 impl ReloadConfig {
@@ -111,10 +116,12 @@ impl ReloadConfig {
             search_paths: vec![dir],
             entry,
             use_vm:       false,
+            use_jit:      false,
             profiling:    false,
             emit_bc:      false,
             clear_screen: false,
             debounce_ms:  150,
+            args:         Vec::new(),
         }
     }
 }
@@ -201,10 +208,13 @@ impl HotReloader {
         println!("{} #{}", bold_cyan("[jrg:watch] ↺ Reload"), self.reloads);
 
         let mut cmd = std::process::Command::new(biner_jrgc());
+        // Anaknya dimatikan tiap muat ulang: keluarannya per baris, supaya yang belum dikuras tidak hilang bersamanya.
+        cmd.env("JRG_STDOUT", "baris");
         cmd.arg(&self.cfg.entry);
-        if self.cfg.use_vm    { cmd.arg("--vm"); }
+        if self.cfg.use_jit   { cmd.arg("--jit"); } else if self.cfg.use_vm { cmd.arg("--vm"); }
         if self.cfg.profiling { cmd.arg("--profile"); }
         if self.cfg.emit_bc   { cmd.arg("--emit-bc"); }
+        if !self.cfg.args.is_empty() { cmd.arg("--").args(&self.cfg.args); }
 
         self.mulai = Some(Instant::now());
         match cmd.spawn() {

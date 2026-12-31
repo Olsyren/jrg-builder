@@ -42,6 +42,14 @@ impl<'a> Baca<'a> {
         Err("LEB128 u32 lebih dari 5 byte".to_string())
     }
 
+    /// Hitungan dari berkas, dibatasi SEBELUM dipakai mengalokasi (batas `wasmparser`); tiap
+    /// elemen memakan paling sedikit satu byte, jadi kapasitasnya tidak pernah melebihi sisa berkas.
+    pub fn hitungan(&mut self, apa: &str, maks: u32) -> Result<(u32, usize), String> {
+        let n = self.u32v()?;
+        if n > maks { return Err(format!("{} {} melewati batas {}", apa, n, maks)); }
+        Ok((n, (n as usize).min(self.b.len().saturating_sub(self.i))))
+    }
+
     pub fn u64v(&mut self) -> Result<u64, String> {
         let mut hasil: u64 = 0;
         let mut geser = 0;
@@ -62,12 +70,21 @@ impl<'a> Baca<'a> {
         self.i64v_bit(64)
     }
 
+    /// Paling banyak `ceil(bit/7)` byte, dan bit byte terakhir di luar `bit` harus salinan bit tanda (spesifikasi
+    /// Wasm): byte ke-11 untuk `i64` dulu digeser 70 bit dan membungkus (AGI-20261201-16).
     fn i64v_bit(&mut self, bit: u32) -> Result<i64, String> {
+        let maks = (bit + 6) / 7;
         let mut hasil: i64 = 0;
         let mut geser: u32 = 0;
-        loop {
-            if geser >= bit + 7 { return Err("LEB128 bertanda kepanjangan".to_string()); }
+        for k in 0..maks {
             let b = self.byte()?;
+            if k == maks - 1 {
+                let dipakai = bit - geser;
+                let sisa = (b & 0x7f) >> (dipakai - 1);
+                if b & 0x80 != 0 || (sisa != 0 && sisa != 0x7f >> (dipakai - 1)) {
+                    return Err("LEB128 bertanda kepanjangan".to_string());
+                }
+            }
             hasil |= ((b & 0x7f) as i64) << geser;
             geser += 7;
             if b & 0x80 == 0 {
@@ -75,6 +92,7 @@ impl<'a> Baca<'a> {
                 return Ok(hasil);
             }
         }
+        Err("LEB128 bertanda kepanjangan".to_string())
     }
 
     pub fn f32b(&mut self) -> Result<f32, String> {
@@ -155,7 +173,7 @@ fn salah_tipe(mau: &str, dapat: &Nilai) -> String {
 #[derive(Clone, Debug)]
 pub struct TipeFungsi { pub param: Vec<Tipe>, pub hasil: Vec<Tipe> }
 
-pub struct Fungsi { pub tipe: usize, pub lokal: Vec<Tipe>, pub kode: Vec<u8> }
+pub struct Fungsi { pub tipe: usize, pub lokal: Vec<Tipe>, pub kode: std::sync::Arc<Vec<u8>> }
 
 pub struct Modul {
     pub tipe: Vec<TipeFungsi>,
@@ -200,11 +218,11 @@ pub fn baca_modul(b: &[u8]) -> Result<Modul, String> {
                     if r.byte()? != 0x60 {
                         return Err("entri seksi tipe bukan functype".to_string());
                     }
-                    let np = r.u32v()?;
-                    let mut param = Vec::with_capacity(np as usize);
+                    let (np, kap) = r.hitungan("jumlah parameter", MAKS_PARAM)?;
+                    let mut param = Vec::with_capacity(kap);
                     for _ in 0..np { param.push(Tipe::dari(r.byte()?)?); }
-                    let nh = r.u32v()?;
-                    let mut hasil = Vec::with_capacity(nh as usize);
+                    let (nh, kap) = r.hitungan("jumlah hasil", MAKS_PARAM)?;
+                    let mut hasil = Vec::with_capacity(kap);
                     for _ in 0..nh { hasil.push(Tipe::dari(r.byte()?)?); }
                     m.tipe.push(TipeFungsi { param, hasil });
                 }
@@ -282,13 +300,15 @@ pub fn baca_modul(b: &[u8]) -> Result<Modul, String> {
                     for _ in 0..nl {
                         let ulang = r.u32v()?;
                         let t = Tipe::dari(r.byte()?)?;
-                        if ulang > 100_000 {
-                            return Err("jumlah lokal tidak masuk akal".to_string());
+                        if ulang as usize > MAKS_LOKAL - lokal.len() {
+                            return Err(format!("jumlah lokal satu fungsi melewati batas {}", MAKS_LOKAL));
                         }
                         for _ in 0..ulang { lokal.push(t); }
                     }
                     if sampai > b.len() { return Err("badan fungsi terpotong".to_string()); }
-                    let kode = b[r.i..sampai].to_vec();
+                    // Deklarasi lokal yang melewati ukuran badannya: dulu `b[r.i..sampai]` panik (AGI-20261118-05).
+                    if r.i > sampai { return Err("deklarasi lokal sebuah fungsi melewati ukuran badannya".to_string()); }
+                    let kode = std::sync::Arc::new(b[r.i..sampai].to_vec());
                     r.i = sampai;
                     m.fungsi.push(Fungsi { tipe: idx_tipe_fungsi[k], lokal, kode });
                 }
@@ -352,14 +372,27 @@ const HALAMAN: usize = 65_536;
 /// batas sebuah berkas rusak (atau jahat) bisa meminta 4 TiB sebelum satu …
 const MAKS_HALAMAN: u32 = 4096; // 256 MiB
 const MAKS_KEDALAMAN: usize = 1024;
+/// Batas `wasmparser` (Wasmtime): parameter/hasil per tipe, lokal per fungsi, cabang `br_table`.
+const MAKS_PARAM: u32 = 1000;
+const MAKS_LOKAL: usize = 50_000;
+const MAKS_BR_TABLE: u32 = 128 * 1024;
 
 pub struct Mesin {
     pub modul: Modul,
     pub memori: Vec<u8>,
     pub global: Vec<Nilai>,
+    /// Instruksi paling banyak per `wasm::panggil` (`wasm::batas_langkah`); 0 = tanpa batas. Tanpa ini modul berisi
+    /// `(loop br 0)` menggantung pemanggilnya, jadi `wasm::` tidak bisa dipakai sebagai kotak pasir (antrean B).
+    pub batas_langkah: u64,
+    sisa_langkah: u64,
+    /// `else`/`end` tiap blok per fungsi, dihitung sekali saat fungsinya pertama dipanggil: memindai badan blok di
+    /// tiap eksekusinya tidak dihitung `batas_langkah` (AGI-20261201-16).
+    pasangan: Vec<Option<std::sync::Arc<Pasangan>>>,
 }
 
-#[derive(Clone, Copy)]
+type Pasangan = HashMap<usize, (Option<usize>, usize)>;
+
+#[derive(Clone, Copy, PartialEq)]
 enum Jenis { Blok, Loop, If }
 
 struct Label { jenis: Jenis, arity: usize, tinggi: usize, mulai: usize, akhir: usize }
@@ -383,7 +416,8 @@ impl Mesin {
             memori[a..a + isi.len()].copy_from_slice(isi);
         }
         let global = modul.global.iter().map(|(_, _, v)| *v).collect();
-        Ok(Mesin { modul, memori, global })
+        let pasangan = vec![None; modul.fungsi.len()];
+        Ok(Mesin { modul, memori, global, batas_langkah: 0, sisa_langkah: 0, pasangan })
     }
 
     pub fn tipe_ekspor(&self, nama: &str) -> Option<&TipeFungsi> {
@@ -398,6 +432,7 @@ impl Mesin {
             format!("modul wasm tidak mengekspor fungsi `{}` — yang ada: {}",
                     nama, if ada.is_empty() { "(tidak ada)".to_string() } else { ada.join(", ") })
         })?;
+        self.sisa_langkah = self.batas_langkah;
         self.panggil(idx, args, 0)
     }
 
@@ -423,14 +458,29 @@ impl Mesin {
         for t in &f.lokal { lokal.push(Nilai::nol(*t)); }
         let kode = f.kode.clone();
         let hasil_arity = tf.hasil.len();
+        let pasangan = match &self.pasangan[idx] {
+            Some(p) => p.clone(),
+            None => {
+                let p = std::sync::Arc::new(semua_pasangan(&kode)?);
+                self.pasangan[idx] = Some(p.clone());
+                p
+            }
+        };
 
         let mut stack: Vec<Nilai> = Vec::new();
-        self.jalankan(&kode, &mut lokal, &mut stack, dalam)?;
+        self.jalankan(&kode, &pasangan, &mut lokal, &mut stack, dalam)?;
         if stack.len() < hasil_arity {
             return Err("fungsi wasm selesai tanpa cukup nilai hasil".to_string());
         }
         let mulai = stack.len() - hasil_arity;
-        Ok(stack.split_off(mulai))
+        let hasil = stack.split_off(mulai);
+        // Pemeriksa tipe modul belum ada; yang keluar ke JRG minimal bertipe seperti deklarasinya (AGI-20261120-25).
+        for (v, t) in hasil.iter().zip(tf.hasil.iter()) {
+            if v.tipe() != *t {
+                return Err(format!("fungsi wasm mengembalikan {} padahal tipenya {} — modulnya tidak sah", v.tipe().nama(), t.nama()));
+            }
+        }
+        Ok(hasil)
     }
 }
 
@@ -440,7 +490,7 @@ fn lewati_immediate(r: &mut Baca, op: u8) -> Result<(), String> {
         0x02 | 0x03 | 0x04 => { baca_blocktype(r)?; }
         0x0c | 0x0d => { r.u32v()?; }
         0x0e => {
-            let n = r.u32v()?;
+            let (n, _) = r.hitungan("ukuran br_table", MAKS_BR_TABLE)?;
             for _ in 0..n { r.u32v()?; }
             r.u32v()?;
         }
@@ -473,25 +523,22 @@ fn baca_blocktype(r: &mut Baca) -> Result<usize, String> {
     Err("blok dengan tipe multi-value belum didukung".to_string())
 }
 
-/// Cari `else` dan `end` milik blok yang dimulai di `mulai` (sesudah
-/// blocktype-nya).
-fn pasangan(kode: &[u8], mulai: usize) -> Result<(Option<usize>, usize), String> {
-    let mut r = Baca { b: kode, i: mulai };
-    let mut dalam = 0usize;
-    let mut lain: Option<usize> = None;
-    loop {
+/// `else` dan `end` milik tiap blok di badan fungsi, dengan kunci posisi sesudah blocktype-nya — satu lintasan.
+fn semua_pasangan(kode: &[u8]) -> Result<Pasangan, String> {
+    let mut r = Baca { b: kode, i: 0 };
+    let mut terbuka: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut peta = Pasangan::new();
+    while !r.habis() {
         let pc = r.i;
         let op = r.byte()?;
         match op {
-            0x02 | 0x03 | 0x04 => { dalam += 1; lewati_immediate(&mut r, op)?; }
-            0x05 if dalam == 0 => { lain = Some(pc); }
-            0x0b => {
-                if dalam == 0 { return Ok((lain, pc)); }
-                dalam -= 1;
-            }
+            0x02 | 0x03 | 0x04 => { lewati_immediate(&mut r, op)?; terbuka.push((r.i, None)); }
+            0x05 => { if let Some(t) = terbuka.last_mut() { t.1 = Some(pc); } }
+            0x0b => { if let Some((m, lain)) = terbuka.pop() { peta.insert(m, (lain, pc)); } }
             _ => lewati_immediate(&mut r, op)?,
         }
     }
+    Ok(peta)
 }
 
 macro_rules! biner_i32 {
@@ -583,7 +630,7 @@ impl Mesin {
     }
 
     fn jalankan(
-        &mut self, kode: &[u8], lokal: &mut Vec<Nilai>,
+        &mut self, kode: &[u8], pasangan: &Pasangan, lokal: &mut Vec<Nilai>,
         stack: &mut Vec<Nilai>, dalam: usize,
     ) -> Result<(), String> {
         let mut r = Baca::baru(kode);
@@ -591,13 +638,19 @@ impl Mesin {
 
         loop {
             if r.habis() { return Ok(()); }
+            if self.batas_langkah > 0 {
+                if self.sisa_langkah == 0 {
+                    return Err(format!("wasm: batas {} langkah (`wasm::batas_langkah`) habis", self.batas_langkah));
+                }
+                self.sisa_langkah -= 1;
+            }
             let op = r.byte()?;
             match op {
                 0x00 => return Err("wasm: `unreachable` tereksekusi".to_string()),
                 0x01 => {}
                 0x02 | 0x03 | 0x04 => {
                     let arity = baca_blocktype(&mut r)?;
-                    let (lain, akhir) = pasangan(kode, r.i)?;
+                    let (lain, akhir) = *pasangan.get(&r.i).ok_or("modul wasm terpotong: blok tanpa `end`")?;
                     let jenis = match op {
                         0x02 => Jenis::Blok, 0x03 => Jenis::Loop, _ => Jenis::If,
                     };
@@ -620,10 +673,18 @@ impl Mesin {
                 0x05 => {
                     // Akhir cabang `then`: lompat ke `end` milik blok ini.
                     let l = label.last().ok_or("`else` tanpa `if`")?;
+                    if l.jenis != Jenis::If { return Err("`else` di dalam `block`/`loop`, bukan `if` — modulnya tidak sah".to_string()); }
                     r.i = l.akhir;
                 }
                 0x0b => {
-                    if label.pop().is_none() { return Ok(()); }
+                    match label.pop() {
+                        None => return Ok(()),
+                        // Blok yang selesai meninggalkan tepat `arity` nilai di atas tingginya (AGI-20261120-25).
+                        Some(l) if stack.len() != l.tinggi + l.arity => return Err(format!(
+                            "akhir blok wasm meninggalkan {} nilai, padahal tipenya {} — modulnya tidak sah",
+                            stack.len().saturating_sub(l.tinggi), l.arity)),
+                        Some(_) => {}
+                    }
                 }
                 0x0c => { let l = r.u32v()? as usize; cabang(stack, &mut label, l, &mut r)?; }
                 0x0d => {
@@ -632,8 +693,8 @@ impl Mesin {
                     if c != 0 { cabang(stack, &mut label, l, &mut r)?; }
                 }
                 0x0e => {
-                    let n = r.u32v()?;
-                    let mut target = Vec::with_capacity(n as usize);
+                    let (n, kap) = r.hitungan("ukuran br_table", MAKS_BR_TABLE)?;
+                    let mut target = Vec::with_capacity(kap);
                     for _ in 0..n { target.push(r.u32v()? as usize); }
                     let bawaan = r.u32v()? as usize;
                     let i = stack.pop().ok_or("stack wasm kosong")?.i32()?;
@@ -673,12 +734,16 @@ impl Mesin {
                 0x21 => {
                     let i = r.u32v()? as usize;
                     let v = stack.pop().ok_or("stack wasm kosong")?;
-                    *lokal.get_mut(i).ok_or_else(|| format!("local.set {} tidak ada", i))? = v;
+                    let slot = lokal.get_mut(i).ok_or_else(|| format!("local.set {} tidak ada", i))?;
+                    if slot.tipe() != v.tipe() { return Err(format!("local.set {}: {} ke lokal {}", i, v.tipe().nama(), slot.tipe().nama())); }
+                    *slot = v;
                 }
                 0x22 => {
                     let i = r.u32v()? as usize;
                     let v = *stack.last().ok_or("stack wasm kosong")?;
-                    *lokal.get_mut(i).ok_or_else(|| format!("local.tee {} tidak ada", i))? = v;
+                    let slot = lokal.get_mut(i).ok_or_else(|| format!("local.tee {} tidak ada", i))?;
+                    if slot.tipe() != v.tipe() { return Err(format!("local.tee {}: {} ke lokal {}", i, v.tipe().nama(), slot.tipe().nama())); }
+                    *slot = v;
                 }
                 0x23 => {
                     let i = r.u32v()? as usize;
@@ -691,6 +756,9 @@ impl Mesin {
                         .ok_or_else(|| format!("global {} tidak ada", i))?;
                     if !bisa_ubah {
                         return Err(format!("global {} bukan `mut`, tidak bisa diubah", i));
+                    }
+                    if self.global[i].tipe() != v.tipe() {
+                        return Err(format!("global.set {}: {} ke global {}", i, v.tipe().nama(), self.global[i].tipe().nama()));
                     }
                     self.global[i] = v;
                 }
@@ -1072,6 +1140,8 @@ fn nilai_ke_wasm(v: &Value, t: Tipe, ke: usize) -> Result<Nilai, String> {
         (Tipe::I64, Value::Int(i)) => Nilai::I64(i64::try_from(*i).map_err(|_| format!(
             "argumen ke-{} ({}) tidak muat di `i64`", ke + 1, i))?),
         (Tipe::F32, Value::Float(f)) => Nilai::F32(*f as f32),
+        (Tipe::F32, Value::F32(f)) => Nilai::F32(*f),
+        (Tipe::F64, Value::F32(f)) => Nilai::F64(*f as f64),
         (Tipe::F32, Value::Int(i)) => Nilai::F32(*i as f32),
         (Tipe::F64, Value::Float(f)) => Nilai::F64(*f),
         (Tipe::F64, Value::Int(i)) => Nilai::F64(*i as f64),
@@ -1083,6 +1153,8 @@ fn wasm_ke_nilai(v: Nilai) -> Value {
     match v {
         Nilai::I32(i) => Value::Int(i as i128),
         Nilai::I64(i) => Value::Int(i as i128),
+        // Kembalian `f32` WASM: `f32` sungguhan (titik N4 rencana pecahan), `float` kalau sakelarnya mati.
+        Nilai::F32(f) if crate::interpreter::konversi::f32_sungguhan() => Value::F32(f),
         Nilai::F32(f) => Value::Float(f as f64),
         Nilai::F64(f) => Value::Float(f),
     }
@@ -1107,7 +1179,7 @@ fn bilangan(v: &Value, nama: &str, ke: usize) -> Result<i64, String> {
 pub fn b_muat(a: &[Value]) -> Result<Value, String> {
     if a.len() != 1 { return Err("wasm::muat(path)".to_string()); }
     let path = teks(a.first().ok_or("wasm::muat(path)")?, "wasm::muat", 0)?;
-    let isi = match std::fs::read(&path) {
+    let isi = match crate::host::baca_berkas(&path) {
         Ok(b) => b,
         Err(e) => return Ok(err_value(format!("tidak bisa baca `{}`: {}", path, crate::host::galat_io(&e)))),
     };
@@ -1242,6 +1314,22 @@ pub fn b_tulis_memori(a: &[Value]) -> Result<Value, String> {
     Ok(ok_value(Value::Int(b.len() as i128)))
 }
 
+/// `wasm::batas_langkah(h, n)`: tiap `wasm::panggil` sesudahnya berhenti `Err` sesudah `n` instruksi (0 = tanpa).
+pub fn b_batas_langkah(a: &[Value]) -> Result<Value, String> {
+    let [h, n] = a else { return Err("wasm::batas_langkah(modul, langkah)".to_string()) };
+    let id = id_dari(h)?;
+    let n = match n {
+        Value::Int(n) if (0..=1_000_000_000_000).contains(n) => *n as u64,
+        Value::Int(n) => return Err(format!("wasm::batas_langkah: {} di luar 0..1000000000000 (0 = tanpa batas)", n)),
+        lain => return Err(format!("wasm::batas_langkah: langkahnya harus bilangan bulat, dapat `{}`", lain.type_name())),
+    };
+    let mut reg = REGISTRI.lock().map_err(|_| "registri wasm rusak".to_string())?;
+    match reg.get_mut(id) {
+        Some(Some(m)) => { m.batas_langkah = n; Ok(ok_value(Value::Unit)) }
+        _ => Ok(err_value("modul wasm ini sudah ditutup")),
+    }
+}
+
 pub fn b_tutup(a: &[Value]) -> Result<Value, String> {
     if a.len() != 1 { return Err("wasm::tutup(modul)".to_string()); }
     let id = id_dari(a.first().ok_or("wasm::tutup(modul)")?)?;
@@ -1249,5 +1337,87 @@ pub fn b_tutup(a: &[Value]) -> Result<Value, String> {
     match reg.get_mut(id) {
         Some(slot) if slot.is_some() => { *slot = None; Ok(ok_value(Value::Unit)) }
         _ => Ok(err_value("modul wasm ini sudah ditutup")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn leb(mut n: u64) -> Vec<u8> {
+        let mut o = Vec::new();
+        loop { let b = (n & 0x7f) as u8; n >>= 7; if n == 0 { o.push(b); return o } o.push(b | 0x80) }
+    }
+    fn seksi(i: u8, isi: Vec<u8>) -> Vec<u8> { [vec![i], leb(isi.len() as u64), isi].concat() }
+    fn modul(badan: Vec<u8>) -> Vec<u8> {
+        let kode = [leb(1), leb(badan.len() as u64), badan].concat();
+        [b"\0asm\x01\0\0\0".to_vec(), seksi(1, [leb(1), vec![0x60, 0, 0]].concat()), seksi(3, vec![1, 0]),
+         seksi(7, vec![1, 1, b'f', 0, 0]), seksi(10, kode)].concat()
+    }
+
+    // Kelas RUSTSEC-2026-0432/0435: hitungan dari berkas dulu langsung dipakai mengalokasi, jadi berkas
+    // 17 byte membunuh proses ("memory allocation of 4294967280 bytes failed"), bukan menjawab `Err`.
+    #[test]
+    fn hitungan_dari_berkas_dibatasi_sebelum_alokasi() {
+        let param = [b"\0asm\x01\0\0\0".to_vec(), seksi(1, [leb(1), vec![0x60], leb(0xFFFF_FFF0)].concat())].concat();
+        assert!(baca_modul(&param).err().unwrap().contains("jumlah parameter"));
+        let entri: Vec<u8> = (0..20).flat_map(|_| [leb(5000), vec![0x7e]].concat()).collect();
+        let lokal = modul([leb(20), entri, vec![0x0b]].concat());
+        assert!(baca_modul(&lokal).err().unwrap().contains("jumlah lokal"));
+        let br = modul([leb(0), vec![0x41, 0, 0x0e], leb(0xFFFF_FFF0), vec![0x0b]].concat());
+        let mut m = Mesin::baru(baca_modul(&br).unwrap()).unwrap();
+        assert!(m.panggil_ekspor("f", &[]).err().unwrap().contains("br_table"));
+        let pas = modul([leb(1), leb(50_000), vec![0x7e, 0x0b]].concat());
+        assert!(Mesin::baru(baca_modul(&pas).unwrap()).unwrap().panggil_ekspor("f", &[]).is_ok());
+    }
+
+    /// AGI-20261118-05: badan berukuran 1 yang deklarasi lokalnya 3 byte dulu membuat `wasm::muat` panik.
+    #[test]
+    fn lokal_melewati_badan_jadi_err_bukan_panik() {
+        let w = [b"\0asm\x01\0\0\0".to_vec(), seksi(1, vec![1, 0x60, 0, 0]), seksi(3, vec![1, 0]),
+            seksi(10, [leb(1), leb(1), vec![1, 0, 0x7f]].concat())].concat();
+        assert!(baca_modul(&w).err().unwrap().contains("deklarasi lokal"));
+    }
+
+    /// `(loop br 0)` berhenti sesudah `batas_langkah` instruksi, dan batasnya diisi ulang tiap panggilan.
+    #[test]
+    fn batas_langkah_menghentikan_loop_tak_berujung() {
+        let abadi = modul([leb(0), vec![0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b]].concat());
+        let mut m = Mesin::baru(baca_modul(&abadi).unwrap()).unwrap();
+        m.batas_langkah = 10_000;
+        for _ in 0..2 {
+            assert!(m.panggil_ekspor("f", &[]).err().unwrap().contains("batas 10000 langkah"));
+        }
+        let pendek = modul([leb(0), vec![0x01, 0x01, 0x0b]].concat());
+        let mut p = Mesin::baru(baca_modul(&pendek).unwrap()).unwrap();
+        p.batas_langkah = 3;
+        assert!(p.panggil_ekspor("f", &[]).is_ok());
+        p.batas_langkah = 2;
+        assert!(p.panggil_ekspor("f", &[]).is_err());
+    }
+
+    /// AGI-20261201-16: pasangan blok dihitung sekali per fungsi, dan LEB128 bertanda tidak melewati panjangnya.
+    #[test]
+    fn blok_panjang_tidak_memutari_batas_dan_leb128_ketat() {
+        let isi = [vec![0x03, 0x40, 0x02, 0x40, 0x0c, 0x00], vec![0x01; 100_000], vec![0x0b, 0x0c, 0x00, 0x0b, 0x0b]].concat();
+        let mut m = Mesin::baru(baca_modul(&modul([leb(0), isi].concat())).unwrap()).unwrap();
+        m.batas_langkah = 30_000;
+        let t = std::time::Instant::now();
+        assert!(m.panggil_ekspor("f", &[]).err().unwrap().contains("batas 30000 langkah"));
+        assert!(t.elapsed().as_millis() < 500, "{:?}", t.elapsed());
+        let konst = |op: u8, b: &[u8]| {
+            let badan = [leb(0), vec![op], b.to_vec(), vec![0x1a, 0x0b]].concat();
+            Mesin::baru(baca_modul(&modul(badan)).map_err(|e| e)?)?.panggil_ekspor("f", &[])
+        };
+        let mut sebelas = vec![0x80u8; 10];
+        sebelas.push(0x01);
+        assert!(konst(0x42, &sebelas).err().unwrap().contains("kepanjangan"));
+        assert!(konst(0x41, &[0x80, 0x80, 0x80, 0x80, 0x80, 0x01]).err().unwrap().contains("kepanjangan"));
+        assert!(konst(0x41, &[0xff, 0xff, 0xff, 0xff, 0x0f]).err().unwrap().contains("kepanjangan"));
+        for b in [&[0xff, 0xff, 0xff, 0xff, 0x7f][..], &[0x80, 0x80, 0x80, 0x80, 0x78], &[0xff, 0xff, 0xff, 0xff, 0x07]] {
+            assert!(konst(0x41, b).is_ok(), "{:?}", b);
+        }
+        let mut min64 = vec![0x80u8; 9];
+        min64.push(0x7f);
+        assert!(konst(0x42, &min64).is_ok());
     }
 }

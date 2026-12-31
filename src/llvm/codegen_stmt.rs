@@ -16,8 +16,16 @@ impl Codegen {
     /// Pembungkus statement — pasangan dari `codegen_expr`.
     pub fn codegen_stmt(&mut self, stmt: &Stmt) -> Result<(), String> {
         let lama = self.masuk_span(stmt.span());
-        let hasil = self.codegen_stmt_dalam(stmt)
+        // Pernyataan bukan nilai kembalian (`return` memasangnya sendiri).
+        let kembali = std::mem::replace(&mut self.di_kembali, false);
+        let isi = std::mem::replace(&mut self.isi_kembali, false);
+        let diam = self.mulai_diam(stmt);
+        let hasil = self.codegen_stmt_dalam(stmt);
+        if let Some(t) = diam { if !self.is_terminated() { self.selesai_diam(t); } }
+        let hasil = hasil
             .map_err(|e| crate::llvm::galat::beri_span_bila_kosong(e, stmt.span()));
+        self.di_kembali = kembali;
+        self.isi_kembali = isi;
         self.pulih_span(lama);
         hasil
     }
@@ -26,7 +34,8 @@ impl Codegen {
         match stmt {
             Stmt::Let(l) => self.codegen_let(l),
             Stmt::Var(v) => self.codegen_var(v),
-            Stmt::Const(_) => Ok(()), // module-level consts folded at use; local consts: treat as let
+            // `const` lokal sudah jadi `let` di `modul::muat` (`Ruang::const_lokal_jadi_let`).
+            Stmt::Const(c) => Err(super::galat::tandai(c.span, "bug di jrgc: `const` lokal tidak ditulis ulang jadi `let`")),
             // An `if` in statement position keeps the original statement lowering: no
             // result slot and no cross-branch type unification, so `if c { 1 } else { …
             Stmt::Expr(e) => self.codegen_expr_discarding(e),
@@ -35,21 +44,31 @@ impl Codegen {
                 // Penanda pemindahan argumen tidak boleh bertahan melewati pernyataannya.
                 self.arg_pindah = None;
                 self.elemen_pindah = None;
+                self.ktor_pindah = None;
+                self.ktor_terpakai = false;
                 self.lit_milik = false;
                 self.hasil_pindah_milik = false;
                 hasil
             }
             Stmt::ShortDecl(s) => self.codegen_short_decl(s),
             Stmt::If(i) => self.codegen_if(i),
-            Stmt::While(w) => self.codegen_while(w),
-            Stmt::Loop(l) => self.codegen_loop(l),
-            Stmt::For(f) => self.codegen_for(f),
+            Stmt::While(_) | Stmt::Loop(_) | Stmt::For(_) => {
+                self.siapkan_putaran_jinak(stmt);
+                let hasil = match stmt {
+                    Stmt::While(w) => self.codegen_while(w),
+                    Stmt::Loop(l) => self.codegen_loop(l),
+                    Stmt::For(f) => { self.catat_blok(f.span()); self.codegen_for(f) }
+                    _ => unreachable!("cabang loop"),
+                };
+                self.buang_calon_jinak();
+                hasil
+            }
             Stmt::Match(m) => { self.codegen_match_stmt(m)?; Ok(()) }
             Stmt::Return(r) => self.codegen_return(r),
             Stmt::Break(b) => self.codegen_break(b),
             Stmt::Continue(c) => self.codegen_continue(c),
             Stmt::Block(b) => { self.push_scope(); self.codegen_stmt_block(b)?; self.pop_scope(); Ok(()) }
-            // Fungsi bersarang bernama: didukung interpreter, belum di backend LLVM.
+            // Fungsi bersarang bernama sudah diangkat `hoist_fn_bersarang` di awal bloknya.
             Stmt::Fn(_) => Ok(()),
             Stmt::Spawn(s) => self.codegen_spawn(s),
             Stmt::Select(s) => self.codegen_select(s),
@@ -59,17 +78,21 @@ impl Codegen {
     }
 
     pub fn codegen_stmt_block(&mut self, block: &Block) -> Result<(), String> {
+        self.catat_blok(block.span);
         self.hoist_fn_bersarang(block);
         let r = (|cg: &mut Self| {
             let mut lepas = Vec::new();
             for (i, s) in block.stmts.iter().enumerate() {
                 let calon = super::codegen_lepas::calon_lepas(s, &block.stmts[i + 1..], block.tail.as_deref());
+                cg.tandai_pop_pindah(&block.stmts, i, block.tail.as_deref());
                 cg.codegen_stmt(s)?;
                 if cg.terminated { return Ok(()); }
                 cg.catat_lepas(calon, &mut lepas);
             }
             if let Some(tail) = &block.tail {
+                let diam = cg.mulai_diam_ekspr(tail);
                 cg.codegen_expr_discarding(tail)?;
+                if let Some(t) = diam { if !cg.is_terminated() { cg.selesai_diam(t); } }
             }
             cg.lepas_titipan(&lepas);
             Ok(())
@@ -117,6 +140,10 @@ impl Codegen {
         if let Expr::If(ifs) = e {
             return self.codegen_if(ifs).map(|_| None);
         }
+        // `match` sebagai pernyataan: nilai lengannya dibuang, jadi jenisnya tidak disatukan (#1672).
+        if let Expr::Match { scrutinee, arms, span } = e {
+            return self.codegen_match_buang(scrutinee, arms, *span).map(|_| None);
+        }
         // Nama telanjang yang ternyata sebuah FUNGSI: tidak mengerjakan apa
         // pun. Dua mesin acuan menolaknya sejak Fase KURUNG; di sini tipenya
         // sudah diketahui saat kompilasi, jadi penolakannya di situ.
@@ -135,6 +162,10 @@ impl Codegen {
     }
 
     pub(crate) fn codegen_let(&mut self, l: &LetStmt) -> Result<(), String> {
+        if let Some(a) = self.pop_pindah.take() {
+            self.pastikan_milik(&a);
+            if self.coba_pop_berbagi(l, &a)? { return Ok(()); }
+        }
         let expected = match &l.ty {
             Some(te) => Some(self.resolve_type_pub(te)?),
             // Tabel yang sama yang membawa tipe `var a = []` juga membawa
@@ -148,53 +179,98 @@ impl Codegen {
         // `let byparam = |p| p` bisa membaca tipe `p` dari `byparam(5)`.
         let nama_lama = std::mem::replace(
             &mut self.nama_diikat, pattern_simple_name(&l.pattern));
-        let v = self.codegen_expr(&l.init, expected.as_ref());
+        let lebih = expected.as_ref().and_then(|t| self.harapan_lebih(t, &l.init));
+        let v = self.codegen_expr(&l.init, lebih.as_ref().or(expected.as_ref()));
         self.nama_diikat = nama_lama;
         let v = v?;
+        let typeof_pasti = match (&*l.init, l.is_mut) {
+            (Expr::Call { args, .. }, false) if self.nama_typeof_statis_kini(&l.init).is_some() => match args.first() {
+                Some(Expr::Ident(x, _)) => self.lookup_local(x).map(|(_, t)| t),
+                _ => None,
+            },
+            _ => None,
+        };
+        // `let b = a` atas lokal berbendera: berbagi penyangga sampai salah satunya menulis (`codegen_bagi.rs`).
+        let bagi = pattern_simple_name(&l.pattern).filter(|n| self.akan_berbendera(n, &v.ty)
+            && expected.as_ref().map_or(true, |t| *t == v.ty))
+            .and_then(|n| self.sumber_bagi_nilai(&l.init, &v.ty).map(|b| (n, b)));
         // Nama baru = pemilik baru. Lihat `ambil_milik`.
-        let v = self.ambil_milik(&l.init, v)?;
+        let v = if bagi.is_some() { v } else { self.milik_sebagai(&l.init, v, lebih.as_ref().or(expected.as_ref()))? };
+        // Anotasi struct induk atas nilai struct turunan tidak memotongnya: acuan menyimpan nilai aslinya (AGI-20261120-22).
+        let expected = if lebih.is_some() { lebih } else { expected.filter(|t| !self.turunan_dari(&v.ty, t)) };
         let final_ty = expected.unwrap_or(v.ty.clone());
         // Span dipersempit ke INISIALISASINYA sebelum koersi.
         let lama = self.masuk_span(l.init.span());
+        let v = self.isi_anotasi(v, l.ty.as_ref(), &final_ty);
         let v = self.coerce(&v, &final_ty);
         self.pulih_span(lama);
-        self.bind_pattern(&l.pattern, &v, &final_ty)
+        self.bind_pattern(&l.pattern, &v, &final_ty)?;
+        if let (Some(_), Some((ptr, _))) = (&l.ty, pattern_simple_name(&l.pattern).and_then(|n| self.lookup_local(&n))) {
+            self.slot_beranotasi.insert(ptr);
+        }
+        if let Some((n, sumber)) = bagi { self.tandai_berbagi(&n, &sumber); }
+        if let (false, Expr::Closure { params, .. }, Some(n)) = (l.is_mut, &*l.init, pattern_simple_name(&l.pattern)) {
+            if let Some((ptr, _)) = self.lookup_local(&n) { self.param_closure.insert(ptr, params.clone()); }
+        }
+        self.catat_closure_penulis(l);
+        if let (Some(t), Some(n)) = (typeof_pasti, pattern_simple_name(&l.pattern)) {
+            if let Some((ptr, _)) = self.lookup_local(&n) { self.typeof_lokal.insert(ptr, t); }
+        }
+        Ok(())
     }
 
     pub(crate) fn codegen_var(&mut self, v: &VarStmt) -> Result<(), String> {
+        let mut bendera: Option<String> = None;
+        let warisan = matches!(v.init.as_deref(), Some(Expr::Ident(n, _)) if !self.pinjaman.contains(n)
+            && self.alias_pindah.iter().any(|(a, sp)| a == n && *sp == v.span));
         let expected = match &v.ty {
             Some(te) => Some(self.resolve_type_pub(te)?),
             // Lokal yang nanti ditumbuhkan diberi tipe `array<T>` sejak awal, supaya
             // panjangnya tidak ikut jadi bagian tipenya.
             None => self.lokal_tumbuh.get(&v.name).cloned(),
         };
+        let lebih = match (&expected, &v.init) { (Some(t), Some(e)) => self.harapan_lebih(t, e), _ => None };
         let val = match &v.init {
             Some(e) => {
                 let nama_lama = std::mem::replace(&mut self.nama_diikat, Some(v.name.clone()));
-                let hasil = self.codegen_expr(e, expected.as_ref());
+                let hasil = self.codegen_expr(e, lebih.as_ref().or(expected.as_ref()));
                 self.nama_diikat = nama_lama;
                 let hasil = hasil?;
-                self.ambil_milik(e, hasil)?
+                // `var b = a` atas lokal berbendera: berbagi, seperti `let`.
+                let sama_tipe = expected.as_ref().map_or(true, |t| *t == hasil.ty);
+                if warisan { hasil } else if sama_tipe && self.akan_berbendera(&v.name, &hasil.ty) && self.sumber_bagi_nilai(e, &hasil.ty).is_some() {
+                    hasil
+                } else {
+                    self.milik_sebagai(e, hasil, lebih.as_ref().or(expected.as_ref()))?
+                }
             }
             None => {
                 // Tipe tanpa nilai nol yang jelas (struct, Option, enum, …) bernilai `nil` di
                 // acuan; LLVM tidak punya `nil` untuknya dan dulu mengarang nilai.
                 if let Some(te) = &v.ty {
-                    if crate::parser::nilai_nol(te, v.span).is_none() {
-                        return Err(super::galat::tandai(v.span, format!(
-                            "`var {}` tanpa nilai awal bertipe yang tidak punya nilai nol — acuan \
-                             mengisinya `nil`, yang belum bisa diwakili backend LLVM v1. Beri nilai \
-                             awal, atau jalankan tanpa `--emit-llvm`", v.name)));
+                    // Terbukti diisi sebelum disebut: tempatnya tidak pernah terbaca, nol apa pun boleh. Selain itu
+                    // tempatnya berbendera: dibaca sebelum diisi gagal SAAT JALAN dengan kalimat acuan (BELUM-ISI).
+                    if crate::parser::nilai_nol(te, v.span).is_none() && !std::mem::take(&mut self.var_isi_terbukti) {
+                        bendera = Some(crate::parser::nama_tipe(te));
                     }
                 }
-                let t = expected.clone().unwrap_or(JrgType::I64);
+                let t = expected.clone().unwrap_or(JrgType::int_bawaan());
                 self.zero_value(&t)
             }
         };
         // `var x = nil` tanpa anotasi: yang nanti mengisinya bertipe lain, jadi tempatnya
         // nilai bertag (lapis B). Dulu tempatnya bertipe `nil` dan pengisian pertama ditolak.
+        // Literal larik struct lebih di tempat `[]P`: tempatnya slice struct lebih (`harapan_lebih`), bukan tipe literalnya.
+        let expected = if lebih.is_some() { lebih } else { expected.filter(|t| !self.turunan_dari(&val.ty, t)) };
         let nil_polos = v.ty.is_none() && expected.is_none() && val.ty == JrgType::Nil;
         let final_ty = if nil_polos { JrgType::Any } else { expected.unwrap_or(val.ty.clone()) };
+        // Array berukuran tetap di dalam tuple `var` diluruhkan: elemennya boleh ditulis array lain panjang
+        // (`t.0 = t.0 + [5]`, `u.1 = [0]`) — dulu ditolak `[2]int` sebagai `[1]int`.
+        let final_ty = match final_ty {
+            JrgType::Tuple(ts) if v.ty.is_none() && ts.iter().any(|t| matches!(t, JrgType::Array(..))) =>
+                JrgType::Tuple(ts.iter().map(super::codegen_any::luruh).collect()),
+            t => t,
+        };
         // Sama seperti `codegen_let`: tunjuk inisialisasinya, bukan seluruh
         // statement. `None` kalau tidak ada inisialisasi — di situ statement
         // memang satu-satunya tempat yang bisa ditunjuk.
@@ -202,11 +278,24 @@ impl Codegen {
             Some(e) => Some(self.masuk_span(e.span())),
             None => None,
         };
+        let val = self.isi_anotasi(val, v.ty.as_ref(), &final_ty);
         let val = self.coerce(&val, &final_ty);
         if let Some(l) = lama { self.pulih_span(l); }
+        // Sumber berbagi dicari SEBELUM nama baru dideklarasikan: `var a = a` menandai `a` luar, bukan bayangannya
+        // (AGI-20261202-06).
+        let sumber_awal = v.init.as_ref().filter(|_| !warisan).and_then(|e| self.sumber_bagi_nilai(e, &final_ty));
         let slot = self.alloca_local(&v.name, final_ty.clone());
-        if final_ty != JrgType::Unit {
+        if v.ty.is_some() { self.slot_beranotasi.insert(slot.clone()); }
+        if final_ty != JrgType::Unit && !self.nol_lewat_memset(&slot, &final_ty, &val) {
             self.emit(format!("store {} {}, ptr {}", final_ty.llvm_ty(), val.text, slot));
+        }
+        if let Some(tipe) = bendera {
+            let b = self.alloca_raw("isi.", "i1", Some(1));
+            self.emit(format!("store i1 0, ptr {}", b));
+            self.bendera_isi.insert(slot.clone(), (b, v.name.clone(), tipe));
+        }
+        if let Some(sumber) = sumber_awal.filter(|_| self.milik_lokal.contains_key(&slot)) {
+            self.tandai_berbagi(&v.name, &sumber);
         }
         Ok(())
     }
@@ -235,11 +324,13 @@ impl Codegen {
                 if *ty != JrgType::Unit {
                     self.emit(format!("store {} {}, ptr {}", ty.llvm_ty(), v.text, slot));
                 }
+                self.naikkan_ganti(name);
                 Ok(())
             }
             // Tuple yang memuat pola yang bisa gagal (`let (a, 5) = ..`) diuji UTUH: kalimat acuan
             // menyebut tipe nilai seluruhnya, bukan elemen yang gagal.
-            Pattern::Tuple { elems, .. } if elems.iter().any(Self::pola_bisa_gagal) => self.ikat_lewat_pencocok(pat, v, ty),
+            Pattern::Tuple { elems, .. } if elems.iter().any(Self::pola_bisa_gagal) || *ty == JrgType::Any =>
+                self.ikat_lewat_pencocok(pat, v, ty),
             Pattern::Tuple { elems, .. } => {
                 let field_tys: Vec<JrgType> = match ty {
                     JrgType::Tuple(ts) => ts.clone(),
@@ -287,6 +378,12 @@ impl Codegen {
         self.ensure_extern(
             "declare void @jrg_panic(ptr, i64) cold nounwind noreturn",
             "jrg_panic");
+        // Nilai bertag: kalimatnya menyebut tipe isinya saat jalan, seperti acuan.
+        if *ty == JrgType::Any && !matches!(pat, Pattern::Array { .. }) {
+            self.panik_tipe_any(v, |t| crate::interpreter::pesan_let_tak_cocok(0, t));
+            self.start_block(lanjut);
+            return Ok(());
+        }
         let teks = match pat {
             Pattern::Array { .. } =>
                 "destructure array: nilainya tidak cocok dengan pola di sisi kiri `let`".to_string(),
@@ -307,13 +404,23 @@ impl Codegen {
 
     pub(crate) fn codegen_short_decl(&mut self, s: &ShortDeclStmt) -> Result<(), String> {
         if s.names.len() == s.values.len() {
+            // Semua sisi kanan dulu, baru nama diikat: `x, y := 10, x` membaca `x` lama (AGI-20261201-22).
+            let mut siap = Vec::with_capacity(s.names.len());
             for (n, e) in s.names.iter().zip(s.values.iter()) {
                 let v = self.codegen_expr(e, None)?;
                 if n == "_" { continue; }
+                // `b := a` berbagi kalau dua-duanya berbendera; selain itu nama baru = pemilik baru.
+                let sumber = self.sumber_bagi_nilai(e, &v.ty).filter(|_| self.akan_berbendera(n, &v.ty) && !super::codegen_ganti::tercatat(n));
+                let v = if sumber.is_some() { v } else { self.ambil_milik(e, v)? };
+                siap.push((n, v, sumber));
+            }
+            for (n, v, sumber) in siap {
                 let slot = self.alloca_local(n, v.ty.clone());
                 if v.ty != JrgType::Unit {
                     self.emit(format!("store {} {}, ptr {}", v.ty.llvm_ty(), v.text, slot));
                 }
+                if let Some(s) = sumber { self.tandai_berbagi(n, &s); }
+                self.naikkan_ganti(n);
             }
             Ok(())
         } else if s.values.len() == 1 {
@@ -331,6 +438,7 @@ impl Codegen {
                 self.emit(format!("{} = extractvalue {} {}, {}", reg, v.ty.llvm_ty(), v.text, i));
                 let slot = self.alloca_local(n, fty.clone());
                 self.emit(format!("store {} {}, ptr {}", fty.llvm_ty(), reg, slot));
+                self.naikkan_ganti(n);
             }
             Ok(())
         } else {
@@ -357,46 +465,125 @@ impl Codegen {
 
     /// Tipe tempat sasaran `a[i]`/`p.x`/`d[k]`, tanpa memancarkan apa pun.
     fn tipe_tempat(&self, e: &Expr) -> Option<JrgType> {
-        if let Expr::Index { obj, .. } = e {
-            if let Some(JrgType::Dict(v)) = self.tipe_jalur(obj) { return Some(*v); }
+        if let Expr::Field { obj, .. } | Expr::Index { obj, .. } = e {
+            if self.handle_di_jalur(obj).is_some() { return None; }
+        }
+        self.tipe_jalur_isi(e)
+    }
+
+    /// `tipe_jalur` yang juga menembus dict, di kedalaman mana pun. Tempat di dalam dict WAJIB dicari sesudah sisi kanan:
+    /// membaca dict bisa menggeser pasangannya, jadi `z["c"] = z` dulu menulis ke kunci lain tanpa suara (#1564).
+    pub(crate) fn tipe_jalur_isi(&self, e: &Expr) -> Option<JrgType> {
+        if let Expr::Index { obj, .. } | Expr::Field { obj, .. } = e {
+            match self.tipe_jalur_isi(obj) {
+                Some(JrgType::Dict(v)) => return Some(*v),
+                Some(JrgType::DictCampur(_)) => return Some(JrgType::Any),
+                Some(JrgType::Slice(v) | JrgType::Array(v, _)) if matches!(e, Expr::Index { .. }) => return Some(*v),
+                Some(JrgType::Struct(n)) => if let Expr::Field { field, .. } = e {
+                    return self.types.structs.get(&n)?.field_type(field).map(|t| t.tanpa_kotak());
+                },
+                _ => {}
+            }
         }
         self.tipe_jalur(e)
     }
 
+    /// Penugasan utuh ke `var` berbendera (`a = ..`) tidak memeriksa benderanya, dan menyalakannya SESUDAH nilainya
+    /// tertulis — sisi kanan yang membaca `a` tetap diperiksa.
     pub(crate) fn codegen_assign(&mut self, a: &AssignStmt) -> Result<(), String> {
+        let mut nyalakan = Vec::new();
+        if matches!(a.op, AssignOp::Eq) && !self.bendera_isi.is_empty() {
+            for t in &a.targets {
+                if let Expr::Ident(n, _) = t {
+                    if let Some((ptr, _)) = self.lookup_local(n) {
+                        if let Some((b, _, _)) = self.bendera_isi.get(&ptr) {
+                            nyalakan.push(b.clone());
+                            self.tulis_utuh.push(t as *const Expr as usize);
+                        }
+                    }
+                }
+            }
+        }
+        let tanda = self.tulis_utuh.len() - nyalakan.len();
+        let galat = self.errors.len();
+        let r = self.codegen_assign_inti(a);
+        if r.is_err() || self.errors.len() > galat { self.catat_ditolak(&a.targets, a.span); }
+        self.tulis_utuh.truncate(tanda);
+        if r.is_ok() && !self.is_terminated() {
+            for b in nyalakan { self.emit(format!("store i1 1, ptr {}", b)); }
+        }
+        r
+    }
+
+    fn codegen_assign_inti(&mut self, a: &AssignStmt) -> Result<(), String> {
         if a.targets.len() != a.values.len() {
             if a.targets.len() == 1 && a.values.len() > 1 {
                 return Err("assignment: satu target tidak bisa menerima banyak nilai".into());
             }
         }
+        // `xs = v.store(xs, i)`: lajur ditulis ke `xs` di tempat (bentuk yang memindah, linear seperti `arr::push`).
+        if let ([Expr::Ident(x, _)], [Expr::Method { obj, method, args, span }], AssignOp::Eq)
+            = (a.targets.as_slice(), a.values.as_slice(), &a.op) {
+            if method == "store" && args.len() == 2 && matches!(&args[0], Expr::Ident(y, _) if y == x) {
+                if let Some(JrgType::Vektor(n)) = self.peek_expr_type(obj) {
+                    let v = self.codegen_expr(obj, None)?;
+                    let xs = self.codegen_expr(&args[0], None)?;
+                    let i = self.codegen_expr(&args[1], None)?;
+                    let lama = self.span_kini.replace(*span);
+                    let r = self.simpan_vektor(&v, n, &a.targets[0], &xs, &i, *span);
+                    self.span_kini = lama;
+                    r?;
+                    return Ok(());
+                }
+            }
+        }
+        if let Some(b) = self.tugas_di_tempat(a).or_else(|| self.angkat_jalur(a)).or_else(|| self.kelompokkan(a)) {
+            self.push_scope();
+            let r = self.codegen_stmt_block(&b);
+            self.pop_scope();
+            return r;
+        }
         // `a = a + [x]`, `a = arr::push(a, x)`, `a += [x]`: ditumbuhkan DI TEMPAT (kapasitas
         // per variabel) — dulu tiap putaran menyalin seluruh array ke alokasi baru.
+        // Salin-saat-tulis lokal polos (`codegen_bagi.rs`): sasaran yang masih berbagi penyangga disalin dulu.
+        let tanpa_salin = self.milik_sebelum_tugas(a);
         if a.targets.len() > 1 && a.values.len() == 1 && matches!(a.op, AssignOp::Eq) {
             return self.codegen_bongkar(a);
         }
-        if let ([Expr::Field { obj, field, span }], [nilai], AssignOp::Eq) = (a.targets.as_slice(), a.values.as_slice(), &a.op) {
-            if matches!(**obj, Expr::Ident(..)) && self.peek_expr_type(obj) == Some(JrgType::Any) {
-                return self.tulis_field_titipan(obj, field, nilai, *span);
-            }
-        }
-        if let ([Expr::Index { obj, idx: index, span }], [nilai], AssignOp::Eq) = (a.targets.as_slice(), a.values.as_slice(), &a.op) {
-            if let Expr::Ident(nama, _) = &**obj {
-                if self.lookup_local(nama).is_some_and(|(_, t)| t == JrgType::Any) && !self.tangkapan.contains(nama) {
-                    return self.tulis_indeks_bertag(obj, index, nilai, *span);
+        if self.coba_tumbuh_bertag(a)? || self.coba_pop_bertag(a)? { return Ok(()); }
+        if let Some(r) = self.tumbuh_isi_bertag(a) { return r; }
+        if let Some(r) = self.tugas_lewat_bertag(a).or_else(|| self.banyak_lewat_bertag(a)) { return r; }
+        // Tulis lajur vektor (`v[i] = x`, `xs[0][1] op= x`): `op=` jadi `v[i] = v[i] op x` kalau indeksnya tidak berefek.
+        if let ([Expr::Index { obj, idx, span }], [nilai]) = (a.targets.as_slice(), a.values.as_slice()) {
+            if let Some(JrgType::Vektor(n)) = self.tipe_jalur(obj) {
+                if matches!(a.op, AssignOp::Eq) { return self.tulis_lajur(obj, idx, nilai, n, *span); }
+                let murni = match &**idx {
+                    Expr::Unary { op: crate::parser::UnaryOp::Neg, expr, .. } => matches!(**expr, Expr::Literal(..) | Expr::Ident(..)),
+                    e => matches!(e, Expr::Literal(..) | Expr::Ident(..)),
+                };
+                if !murni {
+                    return Err(super::galat::tandai(*span,
+                        "`v[i] op= x` dengan indeks berefek atas vektor belum didukung backend LLVM — tulis `let k = ..` dulu".to_string()));
                 }
-            } else if matches!(**obj, Expr::Index { .. } | Expr::Field { .. })
-                && self.akar_lokal_polos(obj) && self.tempat_bertag(obj) {
-                return self.tulis_indeks_bertag(obj, index, nilai, *span);
+                let baca = Expr::Index { obj: obj.clone(), idx: idx.clone(), span: *span };
+                let baru = Expr::biner(super::codegen::compound_to_binop(&a.op), Box::new(baca), Box::new(nilai.clone()), a.span);
+                return self.tulis_lajur(obj, idx, &baru, n, *span);
             }
         }
+        if let Some(r) = self.tulis_struct_kunci(a) { return r; }
+        if let Some(rantai) = self.tambah_str_sebagai_rantai(a) { return self.codegen_assign(&rantai); }
+        if let Some(arr) = self.push_metode_sebagai_arr(a) { return self.codegen_assign(&arr); }
         if self.coba_tumbuh_di_tempat(a)? { return Ok(()); }
-        if self.coba_pop_di_tempat(a)? { return Ok(()); }
+        if self.coba_pop_di_tempat(a)? || self.coba_geser(a)? { return Ok(()); }
+        if self.coba_tugas_pop_pindah(a)? { return Ok(()); }
         if self.coba_tumbuh_jalur(a)? { return Ok(()); }
         if self.coba_panggil_milik(a)? { return Ok(()); }
         self.arg_pindah = self.argumen_dipindahkan(a);
         self.elemen_pindah = self.elemen_dipindahkan(a);
+        self.ktor_pindah = self.ktor_dipindahkan(a);
         // `d = dict::set(d, k, v)` adalah `d[k] = v`: disisipkan di tempat, tanpa menyalin dict.
-        if let Some(langsung) = Self::pasang_di_tempat(a) { return self.codegen_assign(&langsung); }
+        if let Some(langsung) = self.pasang_di_tempat(a) { return self.codegen_assign(&langsung); }
+        if self.hapus_di_tempat(a)? { return Ok(()); }
         // Semua sisi kanan dulu, baru ditulis (`a, b = b, a`). Sasaran tunggal `a[i]`/`p.x` juga
         // mencari tempatnya SESUDAH sisi kanan, seperti dua mesin acuan (#750).
         let tunda = match (a.targets.as_slice(), a.values.len()) {
@@ -406,20 +593,42 @@ impl Codegen {
         // Sasaran `.f` atas nilai tanpa field, dan `[...]` atas yang tak bisa ditulis, juga dicari
         // sesudah sisi kanan: gagalnya saat jalan.
         let tunda_ya = tunda.is_some() || matches!((a.targets.as_slice(), a.values.len()),
+            ([Expr::Field { obj, .. } | Expr::Index { obj, .. }], 1)
+                if self.handle_di_jalur(obj).is_some())
+            || matches!((a.targets.as_slice(), a.values.len()),
             ([Expr::Field { obj, .. }], 1) if self.tipe_jalur(obj).is_some_and(|t| Self::bukan_pemilik_field(&t)))
             || matches!((a.targets.as_slice(), a.values.len()),
             ([Expr::Index { obj, .. }], 1) if self.tipe_jalur(obj).is_some_and(|t| !Self::bisa_ditulis_index(&t)));
+        // Banyak sasaran (`a[i], b.x = r1, r2`): tempat `[..]`/`.f` dicari SESUDAH semua sisi kanan,
+        // satu per satu tepat sebelum ditulis — urutan dua mesin acuan (`exec_assign`).
+        let banyak = a.targets.len() > 1 && a.targets.len() == a.values.len();
+        let tunda_per: Vec<Option<Option<JrgType>>> = a.targets.iter().map(|t| match t {
+            Expr::Index { .. } | Expr::Field { .. } if banyak => Some(self.tipe_tempat(t)),
+            _ => None,
+        }).collect();
+        // Struct hasil `json::merge` (isinya dict) dan indeks yang memanggil fungsi: sesudah sisi kanan juga.
+        let tunda_ya = tunda_ya || matches!((a.targets.as_slice(), a.values.len()),
+            ([Expr::Field { obj, .. } | Expr::Index { obj, .. }], 1)
+                if self.tipe_jalur_isi(obj).is_some_and(|t| self.asal_lebih(&t).is_some()))
+            || matches!((a.targets.as_slice(), a.values.len()),
+                ([t], 1) if Self::indeks_jalur(t).iter().any(|i| crate::interpreter::capture::ada_panggilan(i)));
+        if !tunda_ya && std::env::var_os("JRGC_LOG_TEMPAT").is_some() {
+            if let [t @ (Expr::Index { .. } | Expr::Field { .. })] = a.targets.as_slice() {
+                eprintln!("[tempat] dicari sebelum sisi kanan: {:?}", t.span());
+            }
+        }
         let mut place_ptrs: Vec<Option<(String, JrgType)>> = Vec::with_capacity(a.targets.len());
-        for t in &a.targets {
+        for (t, tunda_t) in a.targets.iter().zip(&tunda_per) {
             // `_` membuang nilainya: tidak ada tempat untuk ditulis (membacanya ditolak parser).
             let buang = matches!(t, Expr::Ident(n, _) if n == "_");
-            place_ptrs.push(if buang || tunda_ya { None } else { Some(self.get_place(t)?) });
+            place_ptrs.push(if buang || tunda_ya || tunda_t.is_some() { None } else { Some(self.tempat_tugas(t, &a.op)?) });
         }
         let mut new_vals = Vec::with_capacity(a.values.len());
         for (i, val_expr) in a.values.iter().enumerate() {
             let tempat = &place_ptrs[i.min(place_ptrs.len() - 1)];
             let expected = tempat.as_ref().filter(|_| a.targets.len() == a.values.len())
-                .map(|(_, ty)| ty.clone()).or_else(|| tunda.clone());
+                .map(|(_, ty)| ty.clone()).or_else(|| tunda.clone())
+                .or_else(|| tunda_per.get(i).cloned().flatten().flatten());
             // Nama targetnya dititipkan, supaya closure di sisi kanan tahu ia akan
             // dipanggil dengan nama apa — itu yang membuat `rec = |n| ...
             let nama_lama = std::mem::replace(
@@ -437,16 +646,42 @@ impl Codegen {
                     expected.as_ref(),
                 ),
             );
+            self.ret_closure_bebas = matches!(val_expr, Expr::Closure { ret: None, .. }) && matches!(a.op, AssignOp::Eq)
+                && !self.mode_duga && a.targets.len() == a.values.len() && self.boleh_ganti(&a.targets[i]);
+            self.petunjuk_lunak = matches!(val_expr, Expr::Tuple { .. }) && matches!(a.op, AssignOp::Eq)
+                && !self.mode_duga && a.targets.len() == a.values.len() && self.boleh_ganti(&a.targets[i]);
             let v = self.codegen_expr(val_expr, expected.as_ref());
+            self.petunjuk_lunak = false;
+            self.ret_closure_bebas = false;
+            self.ktor_pindah = None;
             self.catatan_koersi = catatan_lama;
             self.nama_diikat = nama_lama;
             let v = v?;
-            let milik = std::mem::take(&mut self.lit_milik) | std::mem::take(&mut self.hasil_pindah_milik);
-            let v = if milik { v } else { self.ambil_milik(val_expr, v)? };
+            // Dicatat sebelum nilainya dibuka: `milik_sebagai` sudah membawanya ke jenis tempatnya (`d = pilih(..)` atas dict, #1721).
+            if let (AssignOp::Eq, Some(t), true) = (&a.op, &expected, a.targets.len() == a.values.len()) {
+                self.catat_bila_ganti(&a.targets[i], a.span, t, &v.ty);
+            }
+            let milik = std::mem::take(&mut self.lit_milik) | std::mem::take(&mut self.hasil_pindah_milik)
+                | matches!(val_expr, Expr::Ident(n, _) if self.pola_pindah.as_deref() == Some(n.as_str()));
+            let v = if milik || tanpa_salin { v }
+                else { self.milik_sebagai(val_expr, v, expected.as_ref().filter(|_| matches!(a.op, AssignOp::Eq)))? };
+            // Dikotakkan SEBELUM tempatnya dibuat: `d["c"] = (d, 1)` dulu menyalin `d` yang sudah berisi kunci baru yang belum
+            // terurut, lalu menandainya terurut (#1619).
+            let v = if matches!(a.op, AssignOp::Eq) && expected == Some(JrgType::Any)
+                && super::codegen_any::tag_untuk(&v.ty) == Some(super::codegen_any::TAG_BURAM) {
+                let lama = self.masuk_span(val_expr.span());
+                let k = self.coerce(&v, &JrgType::Any);
+                self.pulih_span(lama);
+                k
+            } else { v };
             new_vals.push(v);
         }
-        if tunda_ya { place_ptrs[0] = Some(self.get_place(&a.targets[0])?); }
+        if tunda_ya { place_ptrs[0] = Some(self.tempat_tugas(&a.targets[0], &a.op)?); }
         for (i, (tempat, rhs)) in place_ptrs.into_iter().zip(new_vals.into_iter()).enumerate() {
+            let tempat = match tempat {
+                None if tunda_per.get(i).is_some_and(|x| x.is_some()) => Some(self.tempat_tugas(&a.targets[i], &a.op)?),
+                t => t,
+            };
             let Some((ptr, ty)) = tempat else { continue };
             let rhs_final = if matches!(a.op, AssignOp::Eq) {
                 // JRG bertipe DINAMIS: `var x = 1; x = "teks"` sah, dan `typeof(x)` berubah
@@ -458,6 +693,11 @@ impl Codegen {
                         Some(&ty),
                     ),
                 );
+                self.catat_bila_ganti(&a.targets[i], a.span, &ty, &rhs.ty);
+                // Cabang `if`/`match`/ternary sudah dipaksa ke jenis tempatnya satu per satu.
+                if let Some(e @ (Expr::If(_) | Expr::Match { .. } | Expr::Ternary { .. } | Expr::Block(_))) = a.values.get(i).filter(|_| ty != JrgType::Any) {
+                    if let Some(t) = self.tipe_tanpa_kode(e) { self.catat_bila_ganti(&a.targets[i], a.span, &ty, &t); }
+                }
                 let hasil = self.coerce(&rhs, &ty);
                 self.catatan_koersi = catatan_lama;
                 hasil
@@ -469,8 +709,14 @@ impl Codegen {
                 // Operator milik pemakai didahulukan, urutan yang sama dengan `a + b`.
                 let hasil = match self.operator_pengguna_biner(&op, &cur, &rhs, a.span)? {
                     Some(h) => h,
-                    None => self.gabung_nilai(&op, cur, rhs, a.span)?,
+                    // Bulat lawan pecahan naik jadi pecahan seperti `a = a op b` (`c *= 2` atas `float`/`f32`; dulu
+                    // ditolak "tidak bisa `*` antara `float` dan `int`").
+                    None => {
+                        let (cur, rhs) = self.naikkan_campuran(cur, rhs);
+                        match self.biner_bertag(&op, &cur, &rhs, a.span)? { Some(h) => h, None => self.gabung_nilai(&op, cur, rhs, a.span)? }
+                    }
                 };
+                self.catat_bila_ganti(&a.targets[i], a.span, &ty, &hasil.ty);
                 // Dikoersi ke tipe target, sama seperti cabang `=` di atas.
                 self.coerce(&hasil, &ty)
             };
@@ -504,8 +750,19 @@ impl Codegen {
             self.push_scope();
             self.codegen_stmt_block(&ifs.then)?;
             self.pop_scope();
-            // `panik` meninggalkan blok mati yang masih terbuka: diakhiri di sini, sisa blok tidak tercapai.
-            if super::codegen_statis::blok_menyimpang(&ifs.then) { self.terminate("unreachable".to_string()); }
+            // `panik` bawaan meninggalkan blok mati yang terbuka; milik program kembali normal (AGI-20261120-14), juga
+            // `fn panik` DI blok ini, yang ruangnya sudah keluar di sini (AGI-20261202-10).
+            let panik_sendiri = ifs.then.stmts.iter().any(|st| match st {
+                Stmt::Fn(f) => f.name == "panik",
+                Stmt::Var(v) => v.name == "panik",
+                Stmt::ShortDecl(d) => d.names.iter().any(|n| n == "panik"),
+                Stmt::Let(l) => format!("{:?}", l.pattern).contains("\"panik\""),
+                _ => false,
+            });
+            if super::codegen_statis::blok_menyimpang(&ifs.then) && !panik_sendiri
+                && self.panik_bawaan(&|n| self.lookup_local(n).is_some()) {
+                self.terminate("unreachable".to_string());
+            }
             if self.terminated { self.pop_scope(); return Ok(()); }
             self.terminate(format!("br label %{}", merge));
             self.start_block(merge);
@@ -530,27 +787,39 @@ impl Codegen {
             return Ok(Val::unit());
         }
 
+        // Kondisi pasti (`typeof(d) == ".."`): cuma cabang yang diambil yang menentukan jenisnya — cabang mati
+        // berjenis lain (`d: int`) dulu memaksa slot `int` atas nilai `None`/`panik` lengan lain.
+        if s.init.is_none() {
+            let pilih = match self.kondisi_statis_kini(&s.cond) {
+                Some(true) => Some(&s.then),
+                Some(false) if s.else_ifs.is_empty() => s.else_.as_ref(),
+                _ => None,
+            };
+            if let Some(b) = pilih { return self.codegen_expr(&Expr::Block(b.clone()), expected); }
+        }
         self.push_scope();
         if let Some(init) = &s.init {
             self.codegen_stmt(init)?;
         }
         let merge = self.fresh_label("ifx.end.");
+        let situs = super::codegen_ganti::jenis_situs(s.span);
         // Cabang yang jenisnya berbeda (`if c { 1 } else { "a" }`) berbagi satu slot bertag.
         let campur = match expected {
-            None => {
+            None if situs.is_none() => {
                 let mut cs = vec![super::codegen_any::Cabang::Blok(&s.then)];
                 cs.extend(s.else_ifs.iter().map(|(_, _, b)| super::codegen_any::Cabang::Blok(b)));
                 cs.extend(s.else_.iter().map(super::codegen_any::Cabang::Blok));
                 self.jenis_cabang(&cs)
             }
-            Some(_) => None,
+            _ => None,
         };
-        let expected = campur.as_ref().or(expected);
+        let expected = situs.as_ref().or(campur.as_ref()).or(expected);
         let mut acc = IfExprValue {
             slot: expected
                 .filter(|t| **t != JrgType::Unit)
                 .map(|t| (self.alloca_typed("ifx.slot.", t), t.clone())),
             saw_valueless_branch: false,
+            situs: s.span,
         };
         self.codegen_if_expr_chain(&s.cond, &s.then, &s.else_ifs, 0, &s.else_, &merge, &mut acc)?;
         self.start_block(merge);
@@ -655,10 +924,11 @@ impl Codegen {
             acc.slot = Some((ptr, ty));
         }
         let (ptr, ty) = acc.slot.clone().expect("slot just ensured");
-        if v.ty == JrgType::Unit {
+        if v.ty == JrgType::Unit && ty != JrgType::Any {
             acc.saw_valueless_branch = true;
             return;
         }
+        self.catat_cabang(acc.situs, &ty, &v.ty);
         let cv = self.coerce(&v, &ty);
         self.emit(format!("store {} {}, ptr {}", ty.llvm_ty(), cv.text, ptr));
     }
@@ -725,6 +995,9 @@ impl Codegen {
     }
 
     pub(crate) fn codegen_while(&mut self, w: &WhileStmt) -> Result<(), String> {
+        if let Some(body) = self.badan_bersyarat(&w.cond, &w.body) {
+            return self.codegen_loop(&LoopStmt { body, label: w.label.clone(), span: w.span });
+        }
         let cond_lbl = self.fresh_label("while.cond.");
         let body_lbl = self.fresh_label("while.body.");
         let end_lbl = self.fresh_label("while.end.");
@@ -736,15 +1009,22 @@ impl Codegen {
         self.terminate(format!("br i1 {}, label %{}, label %{}", ci1, body_lbl, end_lbl));
 
         self.start_block(body_lbl);
-        self.loop_stack.push(LoopCtx { label: w.label.clone(), continue_bb: cond_lbl.clone(), break_bb: end_lbl.clone() });
+        self.loop_stack.push(LoopCtx { label: w.label.clone(), continue_bb: cond_lbl.clone(), break_bb: end_lbl.clone(), langkah: None });
         self.push_scope();
-        self.codegen_stmt_block(&w.body)?;
+        self.badan_loop(&w.body)?;
         self.pop_scope();
         self.loop_stack.pop();
         if !self.terminated { self.terminate(format!("br label %{}", cond_lbl)); }
 
         self.start_block(end_lbl);
+        if matches!(*w.cond, Expr::Literal(LitKind::Bool(true), _)) { self.tak_terjangkau_tanpa_break(&w.body); }
         Ok(())
+    }
+
+    /// Loop tanpa syarat keluar (`while true`, `loop`) yang badannya tidak memuat `break` sama sekali: blok sesudahnya
+    /// tak terjangkau, jadi `while true { .. return .. }` di ujung fungsi bukan jalur yang tidak kembali (std/acak).
+    fn tak_terjangkau_tanpa_break(&mut self, badan: &Block) {
+        if !format!("{:?}", badan).contains("Break(") { self.terminate("unreachable".to_string()); }
     }
 
     pub(crate) fn codegen_loop(&mut self, l: &LoopStmt) -> Result<(), String> {
@@ -753,14 +1033,15 @@ impl Codegen {
         self.terminate(format!("br label %{}", body_lbl));
 
         self.start_block(body_lbl.clone());
-        self.loop_stack.push(LoopCtx { label: l.label.clone(), continue_bb: body_lbl.clone(), break_bb: end_lbl.clone() });
+        self.loop_stack.push(LoopCtx { label: l.label.clone(), continue_bb: body_lbl.clone(), break_bb: end_lbl.clone(), langkah: None });
         self.push_scope();
-        self.codegen_stmt_block(&l.body)?;
+        self.badan_loop(&l.body)?;
         self.pop_scope();
         self.loop_stack.pop();
         if !self.terminated { self.terminate(format!("br label %{}", body_lbl)); }
 
         self.start_block(end_lbl);
+        self.tak_terjangkau_tanpa_break(&l.body);
         Ok(())
     }
 
@@ -769,6 +1050,11 @@ impl Codegen {
             ForStmt::Classic { init, cond, post, body, label, .. } => {
                 self.push_scope();
                 if let Some(i) = init { self.codegen_stmt(i)?; }
+                let berlangkah = post.as_ref().and_then(|p| self.badan_berlangkah(p, body));
+                let langkah = berlangkah.as_ref().and(post.as_deref().cloned());
+                let (post, body) = match &berlangkah { Some(b) => (&None, b), None => (post, body) };
+                let gabung = cond.as_ref().and_then(|c| self.badan_bersyarat(c, body));
+                let (cond, body) = match &gabung { Some(b) => (&None, b), None => (cond, body) };
                 let cond_lbl = self.fresh_label("for.cond.");
                 let body_lbl = self.fresh_label("for.body.");
                 let post_lbl = self.fresh_label("for.post.");
@@ -785,9 +1071,9 @@ impl Codegen {
                 }
 
                 self.start_block(body_lbl);
-                self.loop_stack.push(LoopCtx { label: label.clone(), continue_bb: post_lbl.clone(), break_bb: end_lbl.clone() });
+                self.loop_stack.push(LoopCtx { label: label.clone(), continue_bb: post_lbl.clone(), break_bb: end_lbl.clone(), langkah });
                 self.push_scope();
-                self.codegen_stmt_block(body)?;
+                self.badan_loop(body)?;
                 self.pop_scope();
                 self.loop_stack.pop();
                 if !self.terminated { self.terminate(format!("br label %{}", post_lbl)); }
@@ -815,7 +1101,16 @@ impl Codegen {
             // Tipe kembalian TEBAKAN `()`: nilainya diturunkan tanpa harapan, supaya penjaga
             // melihat tipe aslinya — dengan harapan `()` ternary dan `match` sudah jadi `()`.
             let harapan = if self.ret_ditebak { None } else { Some(&ret_ty) };
-            let v = self.codegen_expr(&r.values[0], harapan)?;
+            let lama = std::mem::replace(&mut self.di_kembali, true);
+            if let Some(n) = self.kembali_dipindahkan(&r.values[0]) {
+                self.pastikan_milik(&n);
+                self.arg_pindah = Some(n);
+            }
+            let v = self.codegen_expr(&r.values[0], harapan);
+            self.arg_pindah = None;
+            self.hasil_pindah_milik = false;
+            self.di_kembali = lama;
+            let v = v?;
             let v = self.lepas_dari_self(&r.values[0], v);
             self.emit_return(&v, &ret_ty);
             return Ok(());
@@ -823,6 +1118,13 @@ impl Codegen {
         // multiple return values -> build the tuple aggregate then return it
         let field_tys: Vec<JrgType> = match &ret_ty {
             JrgType::Tuple(ts) => ts.clone(),
+            // Kembalian TEBAKAN (method tanpa anotasi yang `self`-nya tak terbaca penyimpul): tuple-nya dari nilainya,
+            // seperti `return x` tunggal — dulu galat, padahal fungsi bebas berbentuk sama jalan (golongan I).
+            _ if self.ret_ditebak => {
+                let v = self.codegen_tuple_lit(&r.values, None, r.span)?;
+                self.emit_return(&v, &ret_ty);
+                return Ok(());
+            }
             _ => return Err("return: banyak nilai dikembalikan tapi tipe return fungsi bukan tuple".into()),
         };
         if field_tys.len() != r.values.len() {
@@ -844,7 +1146,18 @@ impl Codegen {
         Ok(())
     }
 
+    /// Loop pembawa yang DILOMPATI `break`/`continue` berlabel (lebih dalam dari sasarannya): titiknya tidak sah lagi.
+    fn reset_pembawa_dilompati(&mut self, label: &Option<String>) {
+        let Some(l) = label else { return };
+        let Some(i) = self.loop_stack.iter().rposition(|c| c.label.as_deref() == Some(l.as_str())) else { return };
+        self.tutup_wilayah_dilompati(i);
+        let mut slot: Vec<String> = self.pembawa_aktif.iter().filter(|(d, _)| **d > i).map(|(_, s)| s.clone()).collect();
+        slot.sort();
+        for s in slot { self.emit(format!("store i64 0, ptr {}", s)); }
+    }
+
     pub(crate) fn codegen_break(&mut self, b: &BreakStmt) -> Result<(), String> {
+        self.reset_pembawa_dilompati(&b.label);
         let target = self.find_loop(&b.label).map(|c| c.break_bb.clone());
         match target {
             Some(bb) => { self.terminate(format!("br label %{}", bb)); Ok(()) }
@@ -853,6 +1166,12 @@ impl Codegen {
     }
 
     pub(crate) fn codegen_continue(&mut self, c: &ContinueStmt) -> Result<(), String> {
+        // Wilayah loop dalam yang dilompati ditutup DULU, supaya hasil langkah `for` luar tidak lahir di sana (#1604).
+        self.reset_pembawa_dilompati(&c.label);
+        if let Some(p) = self.find_loop(&c.label).and_then(|ctx| ctx.langkah.clone()) {
+            self.codegen_stmt(&p)?;
+            if self.terminated { return Ok(()); }
+        }
         let target = self.find_loop(&c.label).map(|ctx| ctx.continue_bb.clone());
         match target {
             Some(bb) => { self.terminate(format!("br label %{}", bb)); Ok(()) }
@@ -894,5 +1213,71 @@ impl Codegen {
 
     pub fn pop_loop(&mut self) {
         self.loop_stack.pop();
+    }
+
+    /// `nilai` struct turunan dari struct `anotasi` (`struct Anak: Induk`)? Anotasi tidak ditegakkan acuan, jadi
+    /// nilai seperti itu tetap bertipe aslinya, bukan dipotong ke induknya.
+    /// `turunan_dari` di dalam larik: cuma struct lebih (struct turunan di larik tetap aturan lamanya).
+    fn lebih_di_dalam(&self, nilai: &JrgType, anotasi: &JrgType) -> bool {
+        match (nilai, anotasi) {
+            (y @ JrgType::Struct(_), JrgType::Struct(x)) => self.asal_lebih(y).as_deref() == Some(super::generik::dasar(x)),
+            (JrgType::Slice(a) | JrgType::Array(a, _), JrgType::Slice(b) | JrgType::Array(b, _)) => self.lebih_di_dalam(a, b),
+            _ => false,
+        }
+    }
+
+    /// Literal larik yang elemennya struct lebih di tempat beranotasi `[]P`: harapannya larik struct lebih, supaya
+    /// elemennya tidak dipaksa jadi `P` (field tambahannya hilang) sebelum `turunan_dari` sempat melihatnya.
+    pub(crate) fn harapan_lebih(&mut self, anotasi: &JrgType, init: &Expr) -> Option<JrgType> {
+        let (JrgType::Slice(b) | JrgType::Array(b, _)) = anotasi else { return None };
+        let Expr::Array { elems, .. } = init else { return None };
+        let mut t = None;
+        for e in elems {
+            let et = self.peek_expr_type(e).or_else(|| self.duga_gabung_struct(e))?;
+            if !self.lebih_di_dalam(&et, b) { return None; }
+            t = Some(et);
+        }
+        Some(JrgType::Slice(Box::new(t?)))
+    }
+
+    pub(crate) fn turunan_dari(&self, nilai: &JrgType, anotasi: &JrgType) -> bool {
+        match (nilai, anotasi) {
+            // Struct lebih (`json::merge`) membawa field tambahan: tempat bertipe struct asalnya memakai tipe aslinya,
+            // juga larik yang elemennya struct lebih.
+            (y @ JrgType::Struct(_), JrgType::Struct(x)) if self.asal_lebih(y).as_deref() == Some(super::generik::dasar(x)) => true,
+            (JrgType::Slice(a) | JrgType::Array(a, _), JrgType::Slice(b) | JrgType::Array(b, _))
+                if matches!(&**a, JrgType::Struct(_) | JrgType::Slice(_) | JrgType::Array(..)) =>
+                self.lebih_di_dalam(a, b),
+            (JrgType::Struct(y), JrgType::Struct(x)) if y != x =>
+                self.tables.silsilah(y).iter().skip(1).any(|t| t == super::generik::dasar(x)),
+            _ => false,
+        }
+    }
+
+    /// Tipe tempat beranotasi yang menerima nilai BERLAINAN golongan (`b: bool` diisi `0`, `xs: []int` diisi
+    /// `[1.5]`): acuan tidak menegakkan anotasi, jadi tempatnya jadi bertag — `[]any` untuk larik, `any` untuk
+    /// sisanya. Bulat ke pecahan tetap ditolak (Fase KEPUTUSAN-1); golongan yang tak dikenal tidak dibuka.
+    pub(crate) fn tempat_dibuka(nilai: &JrgType, anotasi: &JrgType) -> Option<JrgType> {
+        fn gol(t: &JrgType) -> Option<&'static str> {
+            Some(match t {
+                JrgType::Bool => "bool",
+                t if t.is_int() => "int",
+                JrgType::F32 | JrgType::F64 => "float",
+                JrgType::Str => "str",
+                JrgType::Rune => "rune",
+                JrgType::Array(..) | JrgType::Slice(_) => "larik",
+                JrgType::Alamat => "alamat",
+                _ => return None,
+            })
+        }
+        fn elem(t: &JrgType) -> Option<&JrgType> {
+            match t { JrgType::Array(e, _) | JrgType::Slice(e) => Some(e), _ => None }
+        }
+        let (a, b) = (gol(nilai)?, gol(anotasi)?);
+        if a == "larik" && b == "larik" {
+            let (x, y) = (elem(nilai)?, elem(anotasi)?);
+            return Self::tempat_dibuka(x, y).map(|_| JrgType::Slice(Box::new(JrgType::Any)));
+        }
+        (a != b && !(a == "int" && b == "float")).then_some(JrgType::Any)
     }
 }

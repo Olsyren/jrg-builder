@@ -6,7 +6,371 @@ mungkin terjadi; semuanya dicatat di bagian **Memutus**.
 
 ## [Belum dirilis]
 
+### Diperbaiki
+
+- **HTTPS dan SQLite jalan lagi di Termux.** Biner rilis Android tidak menemukan OpenSSL dan SQLite milik Termux: tiap
+  `https://` menjawab `libssl tanpa simbol SSL_ctrl`, dan `dok::db_open` selalu gagal.
+- **Dua `jrgc program.jrg --emit-llvm` di satu folder tidak lagi bertukar program**, dan `a.out` milikmu tidak tertimpa. Tanpa
+  `-o` hasilnya dibangun di folder sementara dan dihapus sesudah programnya selesai; untuk menyimpannya, tulis `-o nama`.
+- **Pegangan `Ptr` tidak bisa dibelokkan ke data lain** di `--emit-llvm`: menulis `h.id` ditolak, seperti di mesin lain.
+
+## [0.7.0] — 2026-12-27
+
+`f32` dan `f128` sungguhan, vektor SIMD, biner `--release` dan `-g`, 21 modul `std/` baru, dan `--emit-llvm` yang tidak lagi
+menumpuk memori.
+
 ### Memutus
+
+- **`f32` sekarang pecahan 32 bit sungguhan** di semua mesin; dulu cuma nama lain `float`. `let x: f32 = 0.1` dibulatkan
+  ke 32 bit, `f32` lawan `float` menghasilkan `float`, dan bilangan bulat yang tidak tepat di 32 bit ditolak.
+- **`let POLA = e else { .. }` mengikat semua nama di polanya.** Dulu nama berhuruf kapital dan pola `|` dilewati tanpa
+  pesan, jadi nilai lama yang terbaca.
+
+### Ditambah
+
+- **`f128`**, pecahan 128 bit, di semua mesin kecuali `--jit`.
+- **Vektor SIMD** (`f32x4`, `f64x2`, `i32x8`, ..): aritmetika per lajur, `load`/`store`, `shuffle`, dan reduksi. Luapan lajur
+  bulat diperiksa seperti `int`.
+- **`jrgc --release`**, juga `jrgm build --release`: biner native dengan optimasi penuh. `jrgm run`, `build` dan `test`
+  menerima `--emit-llvm`.
+- **`-g`**: info debug, jadi `gdb` dan `perf` menyebut nama fungsi, baris, dan isi variabel JRG.
+- **21 modul `std/` baru**: `acak`, `bitset`, `cek_digit`, `desimal`, `durasi`, `ejaan`, `geo`, `hari_kerja`, `matriks`, `nik`,
+  `pecahan`, `relatif`, `rentang`, `romawi`, `statistik`, `terbilang`, `trie`, `ukuran`, `urut_alami`, `validasi`, `yaml`.
+- **`jrgm lint` memperingatkan `s[0] == "-"`**: isi teks per indeks adalah `rune`, jadi pembandingannya selalu `false`. Tulis `'-'`.
+- **`jrgc --version` menyebut tanggal bangunnya** di biner rilis.
+- **Ikon berkas.** Pemasang ikut mendaftarkan logo JRG untuk berkas `.jrg` di pengelola berkas Linux, macOS, dan
+  Windows, dan untuk `jrgm.toml` di Linux. Dicabut dengan `ikon/pasang.sh --copot` atau `ikon\pasang.ps1 -Copot` dari
+  arsip rilis.
+- **Pemasang Windows**: `irm https://raw.githubusercontent.com/Olsyren/jrg/main/rilis/pasang.ps1 | iex` memeriksa
+  checksum, memasang untuk satu pemakai tanpa hak administrator, dan menambah `PATH`.
+
+### Diperbaiki
+
+- **Memori program `--emit-llvm` tidak lagi menumpuk** di loop panjang, closure yang menulis tangkapannya, goroutine, channel,
+  dan `dok::serve`. Beberapa pemakaian memori yang sudah dilepas ikut ditutup.
+- **Jawaban salah tanpa pesan di `--emit-llvm`**: membaca kunci dict yang tidak ada tidak lagi menyisipkannya, `d["z"] += 2` atas
+  kunci yang belum ada ditolak, dan argumen dihitung tepat sekali.
+- **`--emit-llvm` di macOS** gagal untuk program yang memakai pustaka bawaan `jrgc`, karena paketnya menunjuk ke folder mesin
+  pembangunnya.
+- **Tulisan lewat indeks hilang di `--vm`, `--jit`, dan `--emit-llvm`** kalau indeksnya sendiri mengganti wadahnya (`a[f()] = 42` dengan `f`
+  mengisi ulang `a`).
+- **Nilai bawaan field dihitung di berkas struct-nya.** Dulu `struct K { a: int = N }` membaca `N` milik tempat `K {}` ditulis,
+  dan modul yang nilai bawaannya memakai nama privat tidak bisa dipakai dari luar.
+- **`str(x)` memakai `to_string` milik tipenya**, seperti `wok(x)`.
+- **`--jit`**: baca dan tulis ke memori larik yang sudah dilepas.
+- **`dok::serve`** tidak memutar CPU penuh atau memutus klien saat jatah berkas habis.
+- Semua halaman `--help` lengkap dalam bahasa Inggris.
+
+### Keamanan
+
+- `jrgm update` memeriksa dependensi dengan aturan yang sama dengan `build`: paket git tidak bisa menarik folder di luar salinannya.
+- Arsip `tar` jahat tidak lagi mematikan program.
+
+### Platform
+
+- Biner Linux jalan di glibc 2.35 ke atas (Ubuntu 22.04, Debian 12), dan biner Windows tidak butuh paket Visual C++. Rilis
+  dibatalkan kalau salah satunya berubah.
+
+### Batas yang diketahui
+
+- Di interpreter dan `--vm`, `u128` mulai dari 2^127 tampil sebagai bilangan negatif. `--emit-llvm` benar.
+- `--emit-llvm` di Windows belum diuji.
+
+## [0.6.5] — 2026-12-02
+
+Rilis perawatan. Perilaku program tidak berubah: IR LLVM yang dihasilkan untuk 667 program uji sama persis byte demi
+byte dengan 0.6.4.
+
+### Diubah
+
+- **Backend `--emit-llvm` menjadi mesin utama JRG.** Pengembangan berikutnya dipusatkan di sana; interpreter, VM, JIT
+  dan WebAssembly tetap didukung dan diuji, tapi untuk sementara tidak mendapat fitur baru.
+- **Langkah pertama menuju bilangan bulat berlebar pilihan di `--emit-llvm`.** Lebar `int` milik program (anotasi
+  `int` dan literal bulat) sekarang diputuskan di satu tempat di dalam kompilator. Ini persiapan untuk `i32` dan
+  `i128` di samping `int` 64 bit; untuk sekarang `int` tetap 64 bit di backend itu.
+
+### Diperbaiki
+
+- Repo sumber: tes di salinan publik membaca pesan dalam bahasa sumbernya, jadi `cargo test` di sana tidak lagi gagal
+  karena pesan bawaan berbahasa Inggris.
+
+## [0.6.4] — 2026-12-02
+
+### Memutus
+
+- **`json::stringify`, `json::pretty` dan `dok::json_encode` menolak struct yang punya field privat.** Dulu field
+  privat ikut tertulis ke JSON (mis. hash sandi), padahal `json::get`/`keys` menyembunyikannya. Sekarang tidak ada
+  yang bocor dan tidak ada yang dibuang diam-diam: pesannya menyebut field-nya dan jalan keluarnya (beri `pub`, atau
+  susun dict berisi field yang boleh keluar).
+- **`int` lawan `float` dibandingkan tepat.** `9007199254740993 == 9007199254740992.0` dulu `true` (bilangan bulat
+  dibulatkan dulu ke `float`), jadi `==` tidak transitif dan `sort` atas angka campur bisa salah urut. Berlaku di
+  `==`, `<`/`>`, pola `match`, dan pengurutan.
+- **`a |> f(x)` berarti `f(a, x)` di semua mesin, dan `a` dievaluasi lebih dulu.** `--vm`/`--jit` dulu menjalankannya
+  sebagai `(f(x))(a)`; argumen bernama dan sebar (`a |> f(b: 1)`, `a |> f(...xs)`) sekarang juga benar.
+- **`spawn |x| { .. }` menolak nama yang belum ada**, dan `spawn { .. }` selalu membawa SALINAN variabel, juga
+  variabel yang kebetulan ditangkap closure (dulu interpreter berbagi isinya dengan pemanggil).
+- **Lebar, panjang dan jumlah negatif disebut apa adanya** (`str::center: lebar tidak boleh negatif`), bukan
+  "index tidak boleh negatif".
+
+### Baru
+
+- **`--bebas`: program JRG jadi kernel x86_64 tanpa sistem operasi** (multiboot di QEMU, `--img` untuk image UEFI di
+  flashdisk, `--layar` untuk konsol framebuffer, `--berkas` untuk sistem berkas RAM). `asli::` menyentuh port,
+  memori, MSR, interupsi, tabel halaman dan layar; papan ketik PS/2 dan USB (xHCI).
+- **Urutan atas `Option`**: `None < Some(..)`, dua `Some` dibanding isinya — `<`, `sort`, `min`/`max` jalan.
+- **`jrgm lint` memperingatkan SQL yang disusun dari data** (`"SELECT .. " + nama`, templat) **dan perintah lewat
+  `sh -c`**, dengan lokasi dan jalan keluarnya (`?` dan argumen terpisah).
+- **LSP**: `references`, `documentHighlight`, `prepareRename`, `rename`.
+- **Pesan menuntun untuk kebiasaan bahasa lain** (`elif`, `def`, `function`, `for (;;)`, ternary `?:`): satu galat
+  yang menyebut padanan JRG.
+- Situs: mesin Praktik memakai VM bytecode di WebAssembly, jadi rekursi dalam jalan di peramban.
+
+### Diperbaiki
+
+- **`--emit-llvm` jauh lebih dekat ke dua mesin lain**: sapuan 690 program uji menjawab sama di 651 (dulu 629);
+  sisanya ditolak keras dengan alasan yang disebut (terutama `int` 64 bit di sana). Di antaranya `a.fill(v)` yang dulu
+  menjawab salah tanpa pesan, `s.parse_int()`, sebar varian ke struct, `defer` dengan argumen bernama, `fn` bersarang
+  di `defer`, `~x` atas tak bertanda, dan banyak lagi.
+- **`--jit` lebih cepat**: tujuh dari sembilan kernel acuan dalam 1,3x waktu `--emit-llvm`.
+
+### Keamanan
+
+- **Sekitar seratus temuan audit ditutup** sejak 0.6.1, di antaranya:
+  - `--emit-llvm` dan `--bebas`: beberapa use-after-free (arena yang dipulihkan di loop, pola alternasi yang
+    ditangkap closure, pelepasan handle FFI), nilai `let` yang ikut berubah lewat salinan dangkal, field privat yang
+    terbaca lewat wadah campur, dan `var f: fn` belum diisi yang dipanggil.
+  - `--bebas`: `asli::` tidak bisa lagi melepas atau memetakan ulang bingkai yang masih dipakai atau halaman penjaga;
+    sistem berkas RAM tidak lagi menyimpan penunjuk basi; `--berkas` tidak mengikuti tautan simbolik keluar folder.
+  - `dok::serve`/WebSocket: satu koneksi tidak bisa lagi menghabiskan anggaran badan server; `HEAD`/`204` tanpa badan.
+  - `dok::render`: tidak bisa diputari lewat `<!-- <script>` di dalam `<script>` atau entitas angka (`&#58`).
+  - `re::` tidak lagi beku pada pengulangan bersarang atas pola kosong; `jwt::verify` tidak lagi kuadratik.
+  - `wasm::batas_langkah` tidak bisa diputari; LEB128 kepanjangan ditolak.
+  - Field privat tidak lagi bisa disalin lewat sebar ke struct atau varian lain, atau lewat `json::stringify`.
+  - `let`/`const` tidak bisa lagi ditulis ulang di dalam `select ... default`, kapasitas `make_chan` atau nilai bawaan
+    field.
+
+## [0.6.1] — 2026-11-18
+
+### Memutus
+
+- **Pesan JRG tampil dalam bahasa Inggris secara bawaan** (galat, peringatan, laporan uji, REPL, `jrgm`, `--help`).
+  Bahasa Indonesia tetap ada: `jrgm language id` (untuk semua jalan berikutnya), `jrgc --bahasa id`, atau
+  `JRG_BAHASA=id`. Keluaran program tidak berubah; skrip yang membandingkan teks galat perlu memasang bahasanya.
+  Biner `--emit-llvm` memilih bahasa galatnya sendiri saat jalan dengan aturan yang sama, dan `jrgm new` menulis
+  kerangka proyek dalam bahasa pesan.
+- **`proses::jalankan` dan `proses::keluaran` menghentikan program yang keluarannya melewati 256 MiB** dan menjawab
+  `Err` (dulu `jrgc` mati kehabisan memori); penampung `proses::mulai` yang penuh menunggu dibaca.
+- **`jrgm new` menolak folder yang sudah ada** (dulu `src/main.jrg` di dalamnya ditimpa templat) **dan nama di luar
+  huruf, angka, `_`, `-`** (dengan jalur folder di depannya).
+- **Dependensi git `jrgm` cuma lewat https, http, ssh, git dan berkas lokal**: URL `<nama>::...` dulu memanggil
+  `git-remote-<nama>` dari PATH.
+- **`tok()` gagal berkalimat untuk baris masukan di atas 256 MiB** (dulu `jrgc` mati kehabisan memori), dan di
+  `--emit-llvm` menolak masukan bukan UTF-8 seperti dua mesin lain (dulu teks kosong).
+- **`dok::tcp_recv_all` berhenti di 256 MiB** dan menjawab `Err` (dulu menampung sampai memori habis).
+- **Klien `http::` menolak jawaban yang terpotong** (badan lebih pendek dari `Content-Length`) dan `Content-Length`
+  yang tidak sah atau berbeda-beda; byte sesudah badan dibuang. HTTPS menuntut paling sedikit TLS 1.2.
+- **`?` tidak lagi mengubah `None` menjadi `Err` (atau sebaliknya) diam-diam.** Di fungsi yang kembalian beranotasi
+  `Result`, `x?` atas `Option` kosong dulu pulang dengan `None` apa adanya; sekarang gagal dengan pesan yang menyebut
+  kedua jenisnya. Tulis `x.ok_or("alasan")?` untuk mengubahnya.
+- **`var x: T` tanpa nilai awal untuk struct, enum atau `Option` gagal kalau dibaca sebelum diisi** (dulu `nil` diam-diam).
+  Jenis yang punya nol jelas (`int`, `float`, `bool`, teks, larik, tuple) tetap berawal dari nolnya.
+
+### Baru
+
+- **`tangkap(f)` menangkap galat saat jalan** di tiga mesin: `Ok(nilai)`, atau `Err(Galat)` berisi `pesan`, `berkas`,
+  `baris`, `kolom`. Semua galat ditangkap (juga stack habis) kecuali `exit()` dan memori habis; `defer` jalan dulu;
+  `panik(g)` melempar ulang dengan tempat asalnya.
+
+- **Pembaca berkas bertahap `fs::open`, `fs::read_line`, `fs::read_chunk`, `fs::close`**: untuk berkas di atas 256 MiB
+  yang ditolak `fs::read`.
+- **`http::tenggat(detik)`**: tenggat total tiap permintaan klien HTTP (bawaan mati), supaya server yang menetes
+  jawabannya tidak bisa menahan pemanggil tanpa batas.
+- **`wasm::batas_langkah(h, n)`**: `wasm::panggil` berhenti dengan `Err` sesudah `n` instruksi (bawaan tanpa batas),
+  supaya modul yang tidak dipercaya tidak bisa menggantung pemanggilnya.
+- **`dok::password_needs_rehash(hash, putaran?)`**: `true` kalau hash sandi dibuat dengan putaran lain dari bawaan
+  (600000), supaya hash lama diringkas ulang sesudah login berhasil.
+- **Situs dokumentasi dua bahasa**: bahasa Inggris jadi bawaan, versi Indonesia di `/id/`, dengan tombol EN/ID di
+  tiap halaman. Halaman mesin menjelaskan mesin kelima (WebAssembly) yang sedang dibuat.
+- **Saluran WhatsApp resmi "JRG — Official Channel"** untuk kabar rilis dan komunitas, ditautkan dari tiap halaman
+  situs.
+- **Tiga puluh method baru atas `Option` dan `Result`**, jalan di semua mesin: `unwrap_or_else`, `ok_or`, `ok_or_else`,
+  `filter`, `or`, `or_else`, `and`, `xor`, `map_or`, `map_or_else`, `zip`, `flatten`, `transpose`, `is_some_and`,
+  `is_none_or`, `inspect`, `contains` dan kawan-kawannya.
+- **Kebuntuan dilaporkan, tidak lagi menggantung selamanya.** Kalau semua goroutine menunggu channel dan tidak ada yang
+  bisa maju, programnya berhenti dengan pesan di interpreter, `--vm`, `--jit` dan `--emit-llvm`. Program yang cuma
+  lambat (tidur, kerja lama) tidak dituduh buntu.
+- **Pesan untuk kebiasaan dari bahasa lain**: `elif`, `def`/`function`, `for (;;)` gaya C, `a ? b : c`, `if (x = 5)`,
+  `class`/`interface`, `public`/`private`, `===`/`!==` dan badan bergaya titik dua kini dijawab padanan JRG-nya, dan
+  satu salah tulis tetap satu galat (dulu bisa beruntun sampai lima).
+- **`--emit-llvm`**: potongan tuple dengan batas dari variabel (`t[i:]`), `len()` atas tuple, argumen bernama dan `...`
+  ke nilai fungsi yang baru diketahui saat jalan (`var f = ..`, parameter, `T::m`), dan `json::merge` antara struct
+  dan dict kini jalan; dulu ditolak saat kompilasi.
+- **`--emit-wasm` membawa builtin `jrgc`** (`crypto::`, `re::`, `url::` dan kawan-kawannya) ke WebAssembly.
+
+### Kinerja
+
+- **`--jit` lebih cepat lagi**: IR milik JRGJIT jadi bawaan, callee yang berhasil disisipkan ke pemanggilnya, dan
+  payload tuple serta struct dilipat tanpa dibangun. Jawabannya tetap sama persis dengan `--vm`.
+- **Biner `--emit-llvm` membebaskan memori sementara tiap putaran loop** yang tidak menyimpan nilainya ke luar putaran
+  (teks yang dirakit lalu cuma dibaca): `string_ops` 24 MB → 1,5 MB dan `mixed_report` 7,2 → 1,6 MB, setara C, tanpa
+  melambat. Sambil itu `let t = [a]` dan
+  `var n = m` atas larik bersarang juga tidak lagi menyalin sampai ada yang menulis.
+
+- **`var b = a` di biner `--emit-llvm` tidak lagi menyalin array**: dua nama berbagi isinya sampai salah satunya
+  menulis (16 ribu salinan 16 ribu elemen: 1,2 detik dan 1,9 GB, sekarang 4 ms).
+
+- **`--emit-llvm`: `match` atas bilangan bulat berlengan literal dan rentang jadi satu lompatan bertabel**, bukan
+  perbandingan berurutan — `match_dispatch` 710 → 580 ms, setara C.
+- **`--emit-llvm`: `str::char_at` di dalam loop tidak lagi memeriksa ulang jumlah karakter tiap putaran** —
+  `string_ops` 123 → 109 ms (C 100).
+- **`--emit-llvm`: `let r = arr::pop(a)` lalu `a = r[0]` tidak lagi menyalin larik** — 160 ribu pop 9 ms (dulu kehabisan
+  memori di 20 ribu).
+
+### Diperbaiki
+
+- **`--emit-llvm`: `str::join` atas larik bukan teks jalan** seperti `arr::join` (dulu ditolak saat kompilasi).
+- **Berkas statis `dok::serve` dialirkan dari disk**, tidak lagi dimuat utuh per permintaan. Dengan middleware
+  `sesudah` berkasnya tetap dimuat, di bawah anggaran 256 MiB (lewat: 503).
+
+### Keamanan
+
+- **`zip::extract` dan `tar::extract` tidak lagi bisa menulis ke luar folder tujuan lewat race tautan simbolik.** Pihak
+  lain yang bisa menulis ke folder tujuan dulu dapat mengganti direktori yang sudah diperiksa menjadi tautan di sela
+  pemeriksaan dan penulisan, lalu isi arsip ditulis mengikuti tautan itu ke luar. Di Linux dan macOS tiap bagian jalur
+  sekarang dibuka relatif ke folder tujuan tanpa mengikuti tautan, jadi tautan yang disisipkan kemudian ditolak.
+- **`--emit-llvm` tidak lagi membocorkan isi memori saat kunci dict campur tipe ditimpa nilai berjenis lain.** Dulu
+  `d["a"]`, `d.a` dan `dict::get` atas kunci yang tadinya angka lalu ditimpa teks atau larik membaca alamat memori atau
+  byte mentah sebagai nilai. Sekarang jenisnya diperiksa: jenis yang sama tetap terbaca, jenis lain gagal dengan pesan
+  yang menyebut jenis sebenarnya.
+- **Anotasi tipe dan pola yang bersarang sangat dalam ditolak, tidak lagi mematikan `jrgc`.** `[][]...int`,
+  `Option<Option<...>>` dan pola `(((...)))` puluhan ribu tingkat dulu menghabiskan stack pengurai; sekarang ditolak di
+  256 tingkat dengan pesan yang sama di semua mesin, seperti ekspresi.
+- **`wasm::muat` menolak berkas `.wasm` rusak dengan pesan**, tidak lagi berhenti mendadak.
+- **`wokwok::` tidak lagi berhenti mendadak pada beberapa bentuk array.** `where` dengan kondisi yang di-broadcast
+  membaca tiap operand di posisi yang benar (dulu berhenti, atau membaca posisi yang salah), `reverse` dan reduksi per
+  sumbu atas sumbu berukuran 0 menjawab array kosong, dan `reshape` menolak bentuk yang hasil kalinya meluap atau lebih
+  dari 32 dimensi.
+- **`jvm::` memeriksa kelas objek sebelum diserahkan ke Java.** Objek kelas lain ditolak dengan pesan, bukan jawaban
+  karangan atau JVM yang mati; objek yang dilepas `jvm::lepas` dari goroutine lain tidak lagi bisa terhapus selagi
+  sebuah panggilan memakainya.
+- **`jrgm lsp` tidak lagi mati oleh pesan rusak**: JSON yang bersarang sangat dalam ditolak, pratinjau galat tidak
+  memotong karakter UTF-8, dan literal seperti `true` diperiksa hurufnya.
+- **`http::hanya_publik(true)` menolak lebih banyak bentuk alamat internal IPv6**: alamat yang membawa IPv4 lewat SIIT
+  (`::ffff:0:a.b.c.d`), NAT64 lokal (`64:ff9b:1::/48`), Teredo (`2001::/32`), `2001:db8::/32` dan `100::/64`.
+
+## [0.6.0] — 2026-11-16
+
+### Memutus
+
+- **`json::stringify`, `json::pretty` dan `dok::json_encode` menolak pegangan pustaka** (`Ptr`, `Future`, `DokDb`, …),
+  seperti `Mutex` — dulu tertulis `{"id":1}`.
+- **WebSocket `dok::serve` melepas klien yang diam dan tidak menjawab `ping`** (60 + 30 detik), menutup pesan yang
+  tidak utuh dalam 30 detik ditambah 1 detik per 16 KiB, dan menghitung pesan setengah jadi di anggaran 256 MiB yang
+  sama dengan badan HTTP.
+- **`wokwok::` menolak hasil broadcast dan `matmul` di atas 256 MiB**, seperti pembangun lariknya — dulu dua larik
+  kecil bisa meminta puluhan GB dan mematikan prosesnya.
+
+### Baru
+
+- **`jrgm run --jit`, `jrgm exec --jit` dan `jrgm test --jit`**: proyek bisa dijalankan dan diuji lewat mesin keempat
+  (VM yang mengompilasi bagian panas jadi kode mesin), sama dengan `jrgc --jit`; `--watch` ikut meneruskannya.
+
+### Kinerja
+
+- **`--jit` menghitung method berumus di tempat**: `x = x.m(dt)` dengan `m` yang membangun `Self` dari rumus pecahan
+  atas field-nya tidak lagi memanggil method dan membangun struct baru — field dibaca, dihitung di register, lalu
+  ditulis ke struct yang sama; method yang cuma mengembalikan rumus pecahan atas field-nya (`rec.score()`) juga
+  dihitung di tempat. `struct_particles` 12,9 → 3,3 s, `mixed_report` 2,2 → 1,4 s.
+- **`--jit` memanggil callback `map`/`filter`/`reduce` dan kawan-kawannya langsung**: bingkai callback disiapkan sekali
+  untuk seluruh larik, bukan per elemen. `hof_closure` 0,66 → 0,44 s.
+- **`--jit` tidak lagi jatuh ke nilai VM di loop sesudah titik masuknya**: panggilan di loop yang belum pernah dijalankan
+  saat fungsi pemanggilnya dikompilasi meminjam jenis hasil panggilan lain ke fungsi yang sama. `string_scan`
+  0,44 → 0,32 s.
+
+### Diperbaiki
+
+- **`jrgm siapkan android` melewati entri katalog yang nama berkas atau foldernya bukan nama polos** (`..`, `/`).
+
+## [0.5.0] — 2026-11-16
+
+### Memutus
+
+- **`dok::serve` menjawab 400 untuk permintaan HTTP/1.1 tanpa kepala `Host`** (RFC 9112); HTTP/1.0 tetap boleh.
+- **`dok::serve` melepas klien yang tidak membaca jawabannya**: tenggat tulis 30 detik ditambah 1 detik per 16 KiB.
+
+### Baru
+
+- **`jrgc --periksa` (dan `jrgm lint`) melaporkan method dan field yang tidak ada** atas `let x = T { .. }`, dengan
+  kalimat yang sama seperti saat baris itu dijalankan.
+
+### Kinerja
+
+- **`--jit` lebih cepat di teks, bilangan di atas 64 bit, dan closure** (jam penuh lawan 0.4.0):
+  `numeric_kernel` 0,62 → 0,47 s, `string_ops` 0,66 → 0,61 s, `mixed_report` 2,18 → 2,10 s. `teks + teks`,
+  `str(n)`, geser konstan atas bilangan 128 bit, dan closure pendek yang membaca tangkapan tidak lagi lewat jalur umum.
+
+### Diperbaiki
+
+- **`--emit-llvm`: sebar `...x` di literal varian enum generik jalan** kalau basisnya varian enum yang sama.
+- **`--emit-llvm`: `arr::insert` dengan nilai berjenis lain membuat larik campur** seperti interpreter (dulu ditolak).
+
+## [0.4.0] — 2026-11-15
+
+### Memutus
+
+- **`json::parse` dan `dok::json_decode` menolak kunci kembar di satu objek** (juga yang kembar lewat escape,
+  `"adm\u0069n"` lawan `"admin"`). Dulu yang terakhir menang diam-diam, padahal pengurai lain memilih yang pertama.
+- **Bacaan berkas utuh berbatas 256 MiB** (`fs::read` dan kawan-kawannya, `file::read`, `zip::`/`tar::` dari jalur,
+  `wasm::muat`, berkas statis `dok::serve`): yang lebih besar, atau perangkat tanpa ujung seperti `/dev/zero`, jadi
+  galat berkalimat alih-alih menghabiskan memori mesin.
+- **`jrgm build` tidak memasang paket Python lagi** — cuma melaporkan modul yang belum ada; `jrgm run` tetap
+  memasangnya. Memeriksa modul tidak lagi menjalankan `__init__.py` milik proyek.
+- **Sesi `dok::session_*` punya masa berlaku**: cap waktunya ikut ditandatangani, dan `dok::session_decode` menolak
+  sesi yang lebih tua dari 14 hari (atau dari argumen ketiga, dalam detik). Cookie sesi lama perlu masuk ulang sekali.
+- **Kanvas mode `web` cuma melayani halamannya sendiri**: `Host` lain (DNS rebinding) dan permintaan dari situs lain
+  ditolak 403, jadi halaman web lain tidak bisa membaca layar program atau mengirim tombol ke sana.
+- **`dok::router_static` tidak menyajikan berkas atau folder bertitik** (`.env`, `.git/`, `.htpasswd`) — dijawab
+  seperti tidak ada; `.well-known/` tetap disajikan.
+- **`dok::log_*` menulis satu baris per panggilan**: baris baru, ESC dan pengubah arah di pesan dan field ditulis
+  sebagai `\u{..}`, dan `"` di nilai field teks di-escape — teks dari luar tidak bisa lagi memalsukan baris log.
+- **`str::replace`, `re::replace`/`re::replace_all` dan `str::join`/`arr::join` menolak hasil di atas 256 MiB**,
+  seperti `str::repeat`: dulu teks 1 MB dengan pengganti 10 KB mematikan prosesnya.
+
+### Kinerja
+
+- **`--jit` lebih cepat di kode yang memegang enum, struct, larik, dan panggilan fungsi kecil** (jam penuh lawan
+  0.3.0): `match_dispatch` 9,9 → 7,0 s, `call_recursion` 1,01 → 0,87 s, `array_sort` 2,5 → 2,2 s,
+  `struct_particles` 13,6 → 13,1 s. Lengan `match` atas varian berfield banyak, konstanta varian tanpa payload,
+  konversi `int`/`uint` atas bilangan di atas 64 bit, dan fungsi bulat kecil yang dipanggil kode mesin tidak lagi
+  lewat jalur umum.
+
+### Diperbaiki
+
+- **Respons `dok::serve` membawa `X-Content-Type-Options: nosniff`** (kecuali aplikasi memasangnya sendiri).
+- **Runner `py::`/`js::`/`php::` pindah ke `~/.cache/jrgc/runner`**, dan berkas kerja `--emit-llvm`, `jrgm exec`
+  dan `--apk` di folder sementara baru bermode 0700 — dulu nama tebakan di `/tmp` bisa disiapkan pemakai lain.
+- **`dok::password_hash` bawaannya 600 000 putaran** (dulu 210 000, angka OWASP untuk SHA-512, bukan SHA-256), dan
+  HMAC-SHA256 jauh lebih cepat (SHA-NI bila ada). Hash lama tetap bisa diperiksa.
+- **AES (`crypto::seal`, `crypto::aes_*`) tidak lagi membocorkan kunci lewat waktu**: AES-NI di x86_64, dan hitungan
+  waktu-tetap tanpa tabel di platform lain. `crypto::random_int` tanpa bias modulo.
+- **`--emit-llvm`: `==` atas dua fungsi gagal saat jalan seperti interpreter** (`arr::unique([f])` menjawab
+  `[<closure>]`), `f == 1`, `arr::index_of(["a"], 1)` dan `arr::contains(["a"], 1)` menjawab `false`/`None`, dan galat
+  saat kompilasi dari dalam pustaka bawaan menunjuk baris program, bukan `<lapis>:baris`.
+- **`--emit-llvm`: `f(...v)` dan `f(a: 1)` ke closure yang diikat `let` jalan**, seperti interpreter dan `--vm`
+  (dulu ditolak saat kompilasi). Spread berjumlah salah gagal saat jalan dengan kalimat yang sama dengan interpreter.
+
+## [0.3.0] — 2026-11-15
+
+### Memutus
+
+- **`dok::serve` mendengar di `127.0.0.1` kalau alamatnya tidak ditulis** (dulu `0.0.0.0`). Server di belakang
+  proxy di mesin yang sama tetap jalan; untuk membukanya ke jaringan tulis `dok::serve(r, port, "0.0.0.0")`.
+- **WebSocket dari peramban ditolak 403 kalau host `Origin`-nya lain dari `Host`** (port boleh beda), supaya halaman
+  dari situs lain tidak bisa membuka koneksi atas nama pengunjung. Klien tanpa `Origin` tetap diterima.
+- **`select` dengan beberapa lengan yang siap sekaligus memilih secara acak** di semua mesin (dulu `--vm` dan
+  `--emit-llvm` selalu memilih yang pertama).
+- **`let`/`const` lokal yang bernama sama dengan varian enum milik berkasnya ditolak**, dengan kalimat yang sama
+  seperti di tingkat atas — nama telanjangnya selalu berarti varian.
 
 - **Klien HTTP (`http::`, `dok::http_request`) menolak kepala `Content-Length`, `Transfer-Encoding` dan
   `Connection` dari pemakai**, dan `Host` yang ditulis dua kali — keduanya dulu terkirim di samping milik klien
@@ -170,6 +534,14 @@ mungkin terjadi; semuanya dicatat di bagian **Memutus**.
 
 ### Kinerja
 
+- **`--jit` sekarang juga mengompilasi kode yang memegang struct, enum, larik dan teks**, bukan cuma bilangan
+  bulat: field dibaca lewat tembolok bentuk, `match` atas enum diputuskan sekali per rantai lengan, fungsi kecil
+  dipanggil tanpa bingkai VM, dan `len`/`str::char_at` atas teks lokal tanpa salinan. `string_ops` penuh
+  `--vm` 9,3 s, `--jit` 0,70 s.
+- **`let r = arr::pop(a)` lalu `a = r[0]`, dan `a, x = a.pop()`, sekarang linear** di interpreter dan `--vm`
+  (dulu menyalin seluruh larik tiap langkah: 16 000 pop 2,2 s → 38 ms).
+- `xml::parse` linear dalam jumlah atribut (160 ribu atribut 34 s → 0,24 s).
+
 - **`--vm` 2–28% lebih cepat** di kernel acuan: membaca dan menulis `a[i]` atas larik yang dimiliki satu variabel
   tidak lagi mengunci, `x + 1`/`i % k`/`a * b` atas bilangan bulat dan langkah maju `for` dikerjakan sebagai satu
   instruksi, dan memanggil fungsi tanpa `defer` tidak lagi membayar pemeriksaannya.
@@ -181,6 +553,24 @@ mungkin terjadi; semuanya dicatat di bagian **Memutus**.
 
 ### Diperbaiki
 
+- `wasm::muat`/`wasm::panggil` atas modul yang menyebut jumlah parameter, lokal atau cabang `br_table` raksasa
+  menjawab `Err`; dulu berkas 17 byte mematikan proses (alokasi 4 GB). Batasnya sama dengan Wasmtime.
+- Biner `--emit-llvm`: `json::merge` atas struct ditolak di baris panggilannya dengan jalan keluarnya
+  (`dict { ...p }`); dulu kalimatnya salah alamat.
+- Biner `--emit-llvm`: `const` lokal dan `fn` di dalam blok polos tidak lagi dibuang atau salah dibaca.
+- Pesan galat klien HTTP dan `url::parse` tidak lagi memuat sandi dari URL (`user:sandi@host` jadi `***@host`).
+
+- `struct Ptr`, `struct Task`, `struct DokRouter` (dan nama handle pustaka lain) yang dideklarasikan program sendiri
+  tidak lagi bisa memalsukan handle pustaka atau membuka tulis `.id` pada handle asli; `Task::spawn` dan `Future::new`
+  tetap bisa dipanggil dari berkas yang mendeklarasikan struct bernama sama.
+- Biner `--emit-llvm`: `var` modul array yang didorong elemen berjenis lain (`A = A.push(ubah())`), variabel `Result`
+  yang berganti jenis muatan (`r = Ok(1)` lalu `r = Ok("s")` atau `r = Ok(r)`), dan kunci dict bertipe `nil`, `array`,
+  `tuple`, `struct`, `enum`, atau `dict` sekarang berjalan sama dengan interpreter dan `--vm`; penerima method array
+  dan dict (`f().push(x)`, `A.push(ubah())`) dievaluasi tepat sekali di atas salinan yang aman dari mutasi argumen.
+- Keamanan jaringan dan pelayan HTTP: `dok::router_static` menolak tautan simbolik yang keluar dari folder dasar
+  (`fs::safe_join`, 403); `http::unduh` membatasi panjang dan jumlah baris kepala jawaban serta memeriksa penutup CRLF
+  tiap potongan `Transfer-Encoding: chunked`; `dok::ws_recv` menolak frame klien tanpa mask dan urutan fragmen yang
+  melanggar RFC 6455 (kode 1002).
 - `--vm`: `f.floor` atas bilangan (tanpa `()`) menjawab nilainya seperti interpreter, dulu `<native fn>`; method
   yang tidak ada (`x.uper(f())`) ditolak SESUDAH argumennya dievaluasi; memanggil field yang bukan fungsi
   (`p.x(2)`) menyebut field yang ada, dulu "`int` bukan fungsi".

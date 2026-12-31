@@ -47,15 +47,9 @@ impl Interpreter {
                 // `make_chan(int)`.
                 let kapasitas = match args.first() {
                     None => 0,
-                    Some(Value::Int(n)) if *n >= 0 => {
-                        crate::interpreter::cek_batas_elemen("Chan::new", *n)
-                            .map_err(|e| Signal::RuntimeError(RuntimeError::new(e)))?;
-                        *n as usize
-                    }
-                    Some(Value::Int(n)) => return runtime_err!("{}",
-                        crate::interpreter::pesan_kapasitas_chan(Some(*n), "int")),
-                    Some(v) => return runtime_err!("{}",
-                        crate::interpreter::pesan_kapasitas_chan(None, &v.type_name())),
+                    Some(v) => crate::interpreter::kapasitas_chan(
+                        if let Value::Int(n) = v { Some(*n) } else { None }, &v.type_name(), true)
+                        .map_err(|e| Signal::RuntimeError(RuntimeError::new(e)))?,
                 };
                 Ok(Value::Channel(crate::interpreter::value::channel_new(kapasitas)))
             }
@@ -187,6 +181,7 @@ impl Interpreter {
             }
             ArrUnique => {
                 let arr = match fst(args) { Value::Array(a) => a, o => return runtime_err!("{}", crate::interpreter::pesan_arg_harus_array("arr::unique", 1, &o.type_name())) };
+                if let Some(r) = Interpreter::himpunan(arr.iter(), None) { return Ok(r); }
                 let mut seen: Vec<Value> = Vec::new();
                 for v in arr { if !self.ada_eq(seen.iter(), &v)? { seen.push(v); } }
                 Ok(Value::Array(seen.into()))
@@ -219,7 +214,7 @@ impl Interpreter {
                 // mengembalikan `f64`, dan memakainya di sini akan
                 // membuat `arr::sum([1,2,3])` menjawab `6.0` alih-alih `6`.
                 for v in arr.iter() {
-                    if !matches!(v, Value::Int(_) | Value::Float(_)) {
+                    if !matches!(v, Value::Int(_) | Value::Float(_) | Value::F32(_) | Value::F128(_)) {
                         return runtime_err!("{}",
                             crate::interpreter::pesan_elemen_bukan_angka(
                                 "arr::sum", &v.type_name()));

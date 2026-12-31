@@ -1,7 +1,7 @@
 // src/llvm/codegen_dict.rs — llvm/codegen_dict.rs — namespace `dict::` dan literal `{ "k": v }`.
 
 use crate::lexer::Span;
-use crate::parser::{Block, Expr, Ident};
+use crate::parser::{Block, Expr, Ident, LitKind, UnaryOp};
 
 use super::codegen::{Codegen, LoopCtx, Val};
 use super::types::JrgType;
@@ -57,24 +57,18 @@ impl Codegen {
     pub fn kunci_dict(&mut self, e: &Expr, span: Span) -> Result<Val, String> {
         let k = self.codegen_expr(e, Some(&JrgType::Str))?;
         if k.ty == JrgType::Str { return Ok(k); }
-        if !(k.ty.is_int() || k.ty.is_float() || matches!(k.ty, JrgType::Bool | JrgType::Rune | JrgType::Any)) {
-            return Err(super::galat::tandai(span, format!(
-                "kunci dict bertipe `{}` belum didukung backend `--emit-llvm` — baru teks, angka, bool dan rune\n  \
-                 bantuan: ubah jadi teks dulu dengan `str(x)`", k.ty.nama_typeof())));
-        }
-        self.do_cast(&k, &JrgType::Str, span)
+        self.val_to_str(&k).map_err(|m| super::galat::tandai(span, m))
     }
 
     /// `dict::get_or(d, k, bawaan)` — nilainya, atau `bawaan` kalau kuncinya tidak ada.
     fn dict_ambil_atau(&mut self, args: &[Expr], span: Span) -> Result<Val, String> {
         let (d, vty) = self.arg_dict(&args[0], "get_or", span)?;
         let k = self.kunci_dict(&args[1], span)?;
-        let bawaan = self.codegen_expr(&args[2], Some(&vty))?;
-        let bawaan = self.coerce(&bawaan, &vty);
+        let (bawaan, ke) = self.cadangan(&vty, &args[2])?;
         let (idx, p, _) = self.cari_kunci(&d, &vty, &k);
-        let slot = self.alloca_typed("dgor.", &vty);
+        let slot = self.alloca_typed("dgor.", &ke);
         if vty != JrgType::Unit {
-            self.emit(format!("store {} {}, ptr {}", vty.llvm_ty(), bawaan.text, slot));
+            self.emit(format!("store {} {}, ptr {}", ke.llvm_ty(), bawaan.text, slot));
         }
         let ada = self.fresh("dgoa.");
         self.emit(format!("{} = icmp sge i64 {}, 0", ada, idx));
@@ -86,12 +80,13 @@ impl Codegen {
         let vp = self.fresh("dgov.");
         self.emit(format!("{} = getelementptr {}, ptr {}, i64 {}, i32 1", vp, pty, p, idx));
         let v = self.load_place(&vp, &vty);
+        let v = self.coerce(&v, &ke);
         if vty != JrgType::Unit {
-            self.emit(format!("store {} {}, ptr {}", vty.llvm_ty(), v.text, slot));
+            self.emit(format!("store {} {}, ptr {}", ke.llvm_ty(), v.text, slot));
         }
         self.terminate(format!("br label %{}", l_end));
         self.start_block(l_end);
-        Ok(self.load_place(&slot, &vty))
+        Ok(self.load_place(&slot, &ke))
     }
 
     /// `dict<T>` ke `dict` bernilai bertag: tiap nilainya dikotak ke penyangga baru.
@@ -110,7 +105,7 @@ impl Codegen {
         let (cek, badan, usai) = (self.fresh_label("dktcek."), self.fresh_label("dktbadan."), self.fresh_label("dktusai."));
         self.terminate(format!("br label %{}", cek));
         self.start_block(cek.clone());
-        let iv = self.load_place(&i, &JrgType::I64);
+        let iv = self.load_place(&i, &JrgType::lebar_mesin());
         let c = self.fresh("dktc.");
         self.emit(format!("{} = icmp slt i64 {}, {}", c, iv.text, n));
         self.terminate(format!("br i1 {}, label %{}, label %{}", c, badan, usai));
@@ -121,7 +116,10 @@ impl Codegen {
         let vp = self.fresh("dktv.");
         self.emit(format!("{} = getelementptr {}, ptr {}, i64 {}, i32 1", vp, pl, data, iv.text));
         let v = self.load_place(&vp, vty);
-        let kotak = self.coerce(&v, ke);
+        // Nilai bertag menuju tipe agregat ber-isi buram dibuka sampai ke dalam (`buka_any`).
+        let kotak = if v.ty == JrgType::Any && *ke != JrgType::Any {
+            self.buka_any(&v, ke, crate::lexer::Span { lo: crate::lexer::BytePos(0), hi: crate::lexer::BytePos(0), file_id: 0 }).ok()?
+        } else { self.coerce(&v, ke) };
         if kotak.ty != *ke { return None; }
         let dk = self.fresh("dktdk.");
         self.emit(format!("{} = getelementptr {}, ptr {}, i64 {}, i32 0", dk, pb, buf, iv.text));
@@ -144,10 +142,10 @@ impl Codegen {
         // Nilai berjenis lain dari isinya (`{"a": 1}` lalu teks): dict-nya jadi bernilai bertag,
         // seperti di dua mesin acuan — bukan ditolak.
         let jenis_v = self.peek_expr_type(&args[2]).or_else(|| super::codegen_expr::tipe_bawaan_ekspresi(&args[2]));
-        let petunjuk = match &jenis_v { Some(t) if !super::codegen_any::ganti_jenis_isi(&vty, t) => Some(vty.clone()), _ => None };
+        let petunjuk = match &jenis_v { Some(t) if !super::codegen_any::ganti_jenis_bebas(&vty, t) => Some(vty.clone()), _ => None };
         let v = self.codegen_expr(&args[2], petunjuk.as_ref())?;
         let v = self.ambil_milik(&args[2], v)?;
-        let (d, vty) = if super::codegen_any::ganti_jenis_isi(&vty, &v.ty) {
+        let (d, vty) = if super::codegen_any::ganti_jenis_bebas(&vty, &v.ty) {
             let any = JrgType::Dict(Box::new(JrgType::Any));
             (self.coerce(&d, &any), JrgType::Any)
         } else { (d, vty) };
@@ -186,7 +184,11 @@ impl Codegen {
     }
 
     /// Turunkan sebuah argumen dan pastikan ia dict.
-    fn arg_dict(&mut self, e: &Expr, fungsi: &str, span: Span)
+    fn arg_dict(&mut self, e: &Expr, fungsi: &str, span: Span) -> Result<(Val, JrgType), String> {
+        self.arg_dict_ke(e, fungsi, 1, span)
+    }
+
+    fn arg_dict_ke(&mut self, e: &Expr, fungsi: &str, ke: usize, span: Span)
         -> Result<(Val, JrgType), String>
     {
         // Gerbang: `DictCampur` masuk ke sini sebagai dict biasa bernilai `Any`.
@@ -199,6 +201,18 @@ impl Codegen {
         };
         match &d.ty {
             JrgType::Dict(v) => { let v = (**v).clone(); Ok((d, v)) }
+            // Fungsi, teks, angka, larik: gagal SAAT JALAN dengan kalimat acuan, seperti acuan — cabang yang tak pernah
+            // jalan untuk instans ini (`if tx == "dict" && len(dict::keys(x))`, std/yaml) dulu menggagalkan kompilasi.
+            t if matches!(t, JrgType::Fn(..) | JrgType::Str | JrgType::Bool | JrgType::Slice(_) | JrgType::Array(..))
+                || t.is_int() || t.is_float() => {
+                let k = self.kotak_any(&d, span)?;
+                let nama = format!("dict::{}", fungsi);
+                self.panik_tipe_any(&k, |t| crate::interpreter::pesan_arg_harus_dict(&nama, ke, t));
+                let lanjut = self.fresh_label("sesudah_panik.");
+                self.start_block(lanjut);
+                let t = JrgType::Dict(Box::new(JrgType::Any));
+                Ok((self.zero_value(&t), JrgType::Any))
+            }
             other => Err(super::galat::tandai(span, format!(
                 "`dict::{}` butuh dict, diberi `{}`", fungsi, other.display_name()))),
         }
@@ -244,26 +258,67 @@ impl Codegen {
         p
     }
 
+    /// `dict::from_pairs(p)` atas daftar yang bukan literal (`dict::items(d)`, `arr::zip(a, b)`): badannya di lapis,
+    /// dipilih dari bentuk elemennya (#1577).
+    fn dict_dari_nilai(&mut self, arg: &Expr, harap: Option<&JrgType>, span: Span) -> Result<Val, String> {
+        const NAMA: &str = "dict::from_pairs";
+        let mut v = self.codegen_expr(arg, None)?;
+        if v.ty == JrgType::Any {
+            let tag = self.tag_any(&v);
+            let bukan = self.fresh("dfp.");
+            self.emit(format!("{} = icmp ne i32 {}, {}", bukan, tag.text, super::codegen_any::TAG_SLICE));
+            let kotak = v.clone();
+            self.gagal_bila(&bukan, |cg| cg.panik_tipe_any(&kotak, |t| crate::interpreter::pesan_arg_harus_array(NAMA, 1, t)));
+            v = self.buka_any(&v, &JrgType::Slice(Box::new(JrgType::Any)), span)?;
+        }
+        let varian = match &v.ty {
+            JrgType::Array(e, _) | JrgType::Slice(e) => match &**e {
+                JrgType::Tuple(ts) if ts.len() == 2 => "tuple",
+                JrgType::Array(..) | JrgType::Slice(_) => "larik",
+                JrgType::Any => "campur",
+                _ => "bukan",
+            },
+            lain => {
+                let pesan = crate::interpreter::pesan_arg_harus_array(NAMA, 1, &lain.nama_typeof());
+                self.gagal_sesudah_argumen(&pesan, &[])?;
+                let t = harap.cloned().unwrap_or(JrgType::Dict(Box::new(JrgType::Any)));
+                return Ok(self.zero_value(&t));
+            }
+        };
+        let u = self.unit_lapis.ok_or("lapis pustaka tidak dimuat")?;
+        let kunci = super::modul::kunci(u, &format!("dict_from_pairs__{}", varian));
+        let ty = v.ty.clone();
+        let tempat = self.spill_to_place(&v);
+        let isi = self.lokal_sementara(tempat, ty, span);
+        self.call_named_function(&kunci, &[isi], harap, span)
+    }
+
     /// `{ "a": 1, "b": 2 }` — diturunkan parser jadi `dict::from_pairs([[k, v],
     /// …])`.
     pub(crate) fn dict_dari_pasangan(&mut self, arg: &Expr, harap: Option<&JrgType>, span: Span) -> Result<Val, String> {
-        let Expr::Array { elems, .. } = arg else {
-            return Err(super::galat::tandai(span,
-                "`dict::from_pairs` butuh daftar pasangan `[[kunci, nilai], …]`"
-                    .to_string()));
-        };
+        let Expr::Array { elems, .. } = arg else { return self.dict_dari_nilai(arg, harap, span) };
 
         // Kumpulkan (kunci, ekspresi nilai) tanpa menurunkan apa pun dulu —
         // tipe nilainya baru bisa disatukan sesudah semuanya terlihat.
         let mut pasangan: Vec<(&Expr, &Expr)> = Vec::with_capacity(elems.len());
-        for e in elems {
-            let Expr::Array { elems: kv, .. } = e else {
-                return Err(super::galat::tandai(span,
-                    "tiap pasangan dict harus berbentuk `[kunci, nilai]`".to_string()));
+        for (i, e) in elems.iter().enumerate() {
+            // Pasangan boleh array ATAU tuple, seperti acuan; bentuk salah yang terlihat di literal gagal SAAT JALAN
+            // dengan kalimat acuan (dulu ditolak saat kompilasi dengan kalimat sendiri).
+            let kv = match e {
+                Expr::Array { elems: kv, .. } | Expr::Tuple { elems: kv, .. } => kv,
+                Expr::Literal(lit, _) => {
+                    let t = match lit { LitKind::Int(_, _) => "int", LitKind::Float(_, _) => "float", LitKind::Bool(_) => "bool",
+                                        LitKind::Rune(_) => "rune", _ => "string" };
+                    return self.gagal_sesudah_argumen(
+                        &crate::interpreter::pesan_bukan_pasangan("dict::from_pairs", i, t), elems)
+                    .map(|_| { let t = harap.cloned().unwrap_or(JrgType::Dict(Box::new(JrgType::Any))); self.zero_value(&t) });
+                }
+                _ => return self.dict_dari_nilai(arg, harap, span),
             };
             if kv.len() != 2 {
-                return Err(super::galat::tandai(span,
-                    "tiap pasangan dict harus punya tepat 2 unsur".to_string()));
+                return self.gagal_sesudah_argumen(
+                    &crate::interpreter::pesan_pasangan_bukan_dua("dict::from_pairs", i, kv.len()), elems)
+                    .map(|_| { let t = harap.cloned().unwrap_or(JrgType::Dict(Box::new(JrgType::Any))); self.zero_value(&t) });
             }
             pasangan.push((&kv[0], &kv[1]));
         }
@@ -277,39 +332,33 @@ impl Codegen {
         // Semua kunci dan nilai diturunkan TEPAT SEKALI, lalu tipenya disatukan.
         let mut kunci = Vec::with_capacity(pasangan.len());
         let mut nilai = Vec::with_capacity(pasangan.len());
-        for (ke, ve) in &pasangan {
+        let pecahan = matches!(harap, Some(JrgType::Dict(t)) if matches!(**t, JrgType::F32 | JrgType::F128))
+            && pasangan.iter().all(|(_, v)| pecahan_tertulis(v));
+        for (j, (ke, ve)) in pasangan.iter().enumerate() {
             let k = self.kunci_dict(ke, span)?;
             kunci.push(k);
-            nilai.push(self.codegen_expr(ve, None)?);
+            // Bilangan tertulis mengikuti tipe tempatnya, seperti `let a: []u8 = [1]` dan `let b: f128 = 0.1`.
+            let petunjuk = match harap { Some(JrgType::Dict(t)) if bulat_tertulis(ve, t) || pecahan => Some(&**t), _ => None };
+            let v = self.codegen_expr(ve, petunjuk)?;
+            // Pasangan sesudahnya yang bisa menulis sumber nilai ini: nilainya disalin dulu (AGI-20261203-07).
+            let sesudah = pasangan[j + 1..].iter().flat_map(|(k, v)| [*k, *v]);
+            nilai.push(self.salin_bila_ditulis_sesudahnya(ve, v, sesudah));
         }
-        // Array literal dengan panjang berbeda punya TIPE berbeda di sini (`[2]i64`
-        // vs `[1]i64`) sementara acuan semantiknya menganggapnya satu tipe.
-        let vty = {
-            let t0 = nilai[0].ty.clone();
-            let beda = nilai.iter().any(|v| v.ty != t0);
-            let elem = match &t0 { JrgType::Array(e, _) => Some((**e).clone()), _ => None };
-            match (beda, elem) {
-                // Juga kalau panjangnya SAMA: nilai dict boleh diganti array berpanjang lain belakangan.
-                (_, Some(e)) if nilai.iter().all(|v| matches!(&v.ty, JrgType::Array(x, _) if **x == e)) => {
-                    let target = JrgType::Slice(Box::new(e));
-                    for v in nilai.iter_mut() {
-                        let luruh = self.coerce(v, &target);
-                        *v = self.salin_slice(&luruh);
-                    }
-                    target
-                }
-                // Semuanya dict, berlainan tipe isinya (`{"a": {"k": "x"}, "b": {"p": 1}}`): dict bernilai
-                // bertag, bukan nilai bertag — `for k, v in d["b"]` lalu tetap perulangan dict.
-                (true, _) if nilai.iter().all(|v| matches!(v.ty, JrgType::Dict(_) | JrgType::DictCampur(_))) => {
-                    let target = JrgType::Dict(Box::new(JrgType::Any));
-                    for v in nilai.iter_mut() { *v = self.coerce(v, &target); }
-                    target
-                }
-                // Tipe nilainya benar-benar campur.
-                (true, _) => JrgType::Any,
-                _ => t0,
+        // Tipe nilainya diputuskan `tipe_nilai_literal`; larik disalin ke slice miliknya, yang lain dibawa `coerce`.
+        let ts: Vec<JrgType> = nilai.iter().map(|v| v.ty.clone()).collect();
+        let vty = tipe_nilai_literal(&ts).expect("pasangannya tidak kosong");
+        if vty != JrgType::Any {
+            let larik = matches!((&ts[0], &vty), (JrgType::Array(e, _), JrgType::Slice(x)) if e == x)
+                && ts.iter().all(|t| matches!((t, &vty), (JrgType::Array(e, _), JrgType::Slice(x)) if e == x));
+            for v in nilai.iter_mut() {
+                if v.ty == vty { continue; }
+                *v = match &v.ty {
+                    _ if larik => { let l = self.coerce(v, &vty); self.salin_slice(&l) }
+                    JrgType::Array(_, 0) => self.zero_value(&vty),
+                    _ => self.coerce(v, &vty),
+                };
             }
-        };
+        }
 
         // Tabel per-kunci, cuma untuk kunci yang tertulis sebagai literal.
         let tabel_kunci: Vec<(String, JrgType)> = if vty == JrgType::Any {
@@ -322,6 +371,17 @@ impl Codegen {
                 }
             }).collect()
         } else { Vec::new() };
+        // Kunci kembar: yang TERAKHIR menang, seperti `jrg_dict_build` saat jalan; kunci bukan literal bisa menimpa apa
+        // pun, jadi tabelnya tidak dipakai (bacaan lewat tag) — AGI-20261120-14.
+        let semua_literal = pasangan.iter().all(|(ke, _)| matches!(ke,
+            Expr::Literal(crate::parser::LitKind::Str(_), _) | Expr::Literal(crate::parser::LitKind::RawStr(_), _)));
+        let tabel_kunci: Vec<(String, JrgType)> = if !semua_literal { Vec::new() } else {
+            let mut t: Vec<(String, JrgType)> = Vec::new();
+            for (k, ty) in tabel_kunci {
+                match t.iter_mut().find(|(n, _)| *n == k) { Some(x) => x.1 = ty, None => t.push((k, ty)) }
+            }
+            t
+        };
 
         let jumlah = pasangan.len();
         let buf = self.buffer_pasangan(&jumlah.to_string(), &vty);
@@ -366,7 +426,7 @@ impl Codegen {
     }
 
     /// Cari kunci; kembalikan (indeks, penunjuk pasangan, panjang, ptr buf).
-    fn cari_kunci(&mut self, d: &Val, vty: &JrgType, k: &Val) -> (String, String, String) {
+    pub(crate) fn cari_kunci(&mut self, d: &Val, vty: &JrgType, k: &Val) -> (String, String, String) {
         self.ensure_extern(
             "declare i64 @jrg_dict_find(ptr, i64, i64, ptr, i64)", "jrg_dict_find");
         let (p, n) = self.bagian_dict_mentah(d);
@@ -381,6 +441,12 @@ impl Codegen {
 
     /// `d["k"]` — nilai untuk sebuah kunci. Kunci yang tidak ada memanikkan.
     pub fn dict_baca(&mut self, d: &Val, k: &Val, span: Span) -> Result<Val, String> {
+        let (p, t) = self.dict_tempat_baca(d, k, span)?;
+        Ok(self.load_place(&p, &t))
+    }
+
+    /// Tempat nilai sebuah kunci yang harus SUDAH ada; yang tidak ada memanikkan, tidak pernah disisipkan.
+    pub(crate) fn dict_tempat_baca(&mut self, d: &Val, k: &Val, span: Span) -> Result<(String, JrgType), String> {
         let JrgType::Dict(vty) = &d.ty else {
             return Err(super::galat::tandai(span, "bukan dict".to_string()));
         };
@@ -398,7 +464,12 @@ impl Codegen {
         self.ensure_extern("declare void @jrg_panic_kunci_hilang(ptr, i64, i64, ptr, i64) cold nounwind noreturn",
                            "jrg_panic_kunci_hilang");
         let uk = self.ukuran_pasangan(&vty);
-        if let Some((a, b)) = self.pesan_field_dict.get(&(span.lo.0, span.hi.0)).cloned() {
+        // `d.len` tanpa `()`: nama method dict disebut methodnya, seperti acuan.
+        let metode = self.pesan_field_dict.get(&(span.lo.0, span.hi.0)).and_then(|(a, _)| crate::interpreter::builtin::dict::METODE_DICT.iter()
+            .find(|m| a.contains(&format!("bernama `{}`", m))));
+        if let Some(m) = metode {
+            self.panik(&crate::interpreter::galat_index::metode_tanpa_kurung("dict", m));
+        } else if let Some((a, b)) = self.pesan_field_dict.get(&(span.lo.0, span.hi.0)).cloned() {
             self.ensure_extern("declare void @jrg_panic_field_dict(ptr, i64, i64, ptr, i64, ptr, i64) cold nounwind noreturn",
                                "jrg_panic_field_dict");
             let (a, b) = (self.intern_string(&a), self.intern_string(&b));
@@ -417,7 +488,7 @@ impl Codegen {
         self.emit(format!("{} = getelementptr {}, ptr {}, i64 {}", slot, pty, p, idx));
         let vp = self.fresh("dbv.");
         self.emit(format!("{} = getelementptr {}, ptr {}, i32 0, i32 1", vp, pty, slot));
-        Ok(self.load_place(&vp, &vty))
+        Ok((vp, vty))
     }
 
     /// TEMPAT nilai untuk sebuah kunci, menyisipkannya kalau belum ada.
@@ -478,7 +549,7 @@ impl Codegen {
     fn dict_panjang(&mut self, e: &Expr, span: Span) -> Result<Val, String> {
         let (d, _) = self.arg_dict(e, "len", span)?;
         let (_, n) = self.bagian_dict_mentah(&d);
-        Ok(Val { text: n, ty: JrgType::I64 })
+        Ok(Val { text: n, ty: JrgType::lebar_mesin() })
     }
 
     fn dict_kosong(&mut self, e: &Expr, span: Span) -> Result<Val, String> {
@@ -505,7 +576,7 @@ impl Codegen {
             | Expr::Literal(crate::parser::LitKind::RawStr(t), _) => t.clone(),
             _ => return None,
         };
-        let t = self.peek_expr_type(d).or_else(|| self.get_place(d).ok().map(|(_, t)| t))?;
+        let t = self.tipe_tanpa_kode(d)?;
         let JrgType::DictCampur(tabel) = t else { return None };
         tabel.iter().find(|(n, _)| *n == nama).map(|(_, t)| t.clone())
     }
@@ -539,8 +610,13 @@ impl Codegen {
         let vp = self.fresh("dgv.");
         self.emit(format!("{} = getelementptr {}, ptr {}, i32 0, i32 1", vp, pty, s));
         let v = self.load_place(&vp, &vty);
+        // Tipe kunci DictCampur cuma petunjuk; nilai yang ditimpa tipe lain diperiksa tagnya, bukan dibuka buta
+        // (AGI-20261118-02) — beda = gagal keras bernama tipe asli, bukan pointer mentah dibaca sebagai skalar.
         let v = match &vbaca {
-            Some(t) => self.buka_any(&v, t, span)?,
+            Some(t) => match self.buka_terperiksa(&v, t) {
+                Some(v) => v,
+                None => self.buka_any(&v, t, span)?,
+            },
             None => v,
         };
         let vsome = layout.variant("Some").cloned()
@@ -629,7 +705,14 @@ impl Codegen {
         self.emit(format!("{} = icmp sge i64 {}, 0", ada, idx));
         let l_ada = self.fresh_label("drada.");
         let l_end = self.fresh_label("drend.");
-        self.terminate(format!("br i1 {}, label %{}, label %{}", ada, l_ada, l_end));
+        // Kunci yang tidak ada: hasilnya tetap dict BARU — dulu penyangga `d` dijawab apa adanya, dan menulis ke
+        // hasilnya mengubah `let d` pemanggil (AGI-20261120-04).
+        let l_tidak = self.fresh_label("drtidak.");
+        self.terminate(format!("br i1 {}, label %{}, label %{}", ada, l_ada, l_tidak));
+        self.start_block(l_tidak);
+        let salinan = self.salin_dalam(&d);
+        self.emit(format!("store %JrgDict {}, ptr {}", salinan.text, slot));
+        self.terminate(format!("br label %{}", l_end));
 
         self.start_block(l_ada);
         self.ensure_extern(
@@ -667,12 +750,20 @@ impl Codegen {
     /// `dict::merge(a, b)` — dict BARU; isi `b` menimpa isi `a`.
     fn dict_gabung(&mut self, args: &[Expr], span: Span) -> Result<Val, String> {
         let (a, vty) = self.arg_dict(&args[0], "merge", span)?;
-        let (b, vty2) = self.arg_dict(&args[1], "merge", span)?;
+        let (b, vty2) = self.arg_dict_ke(&args[1], "merge", 2, span)?;
         // Jenis isi yang berbeda: hasilnya dict bernilai bertag, seperti `dict::set` (dulu ditolak).
-        let (a, b, vty, vty2) = if vty != vty2 && (super::codegen_any::ganti_jenis_isi(&vty, &vty2)
-            || super::codegen_any::ganti_jenis_isi(&vty2, &vty)) {
+        let (a, b, vty, vty2) = if vty != vty2 && (super::codegen_any::ganti_jenis_bebas(&vty, &vty2)
+            || super::codegen_any::ganti_jenis_bebas(&vty2, &vty)) {
             let any = JrgType::Dict(Box::new(JrgType::Any));
             (self.coerce(&a, &any), self.coerce(&b, &any), JrgType::Any, JrgType::Any)
+        } else if let Some(t) = Self::int_bersama(&vty, &vty2) {
+            let d = JrgType::Dict(Box::new(t.clone()));
+            (self.coerce(&a, &d), self.coerce(&b, &d), t.clone(), t)
+        } else if vty != vty2 && [&vty, &vty2].iter().all(|t| matches!(t, JrgType::Array(..) | JrgType::Slice(_) | JrgType::Dict(_) | JrgType::Never)) {
+            // `{}` atau larik di dalam isinya: bentuk bersamanya, kalau kedua sisi benar-benar sampai ke sana.
+            let t = super::codegen_any::satukan_jenis(&vty, &vty2);
+            let d = JrgType::Dict(Box::new(t.clone()));
+            (self.coerce(&a, &d), self.coerce(&b, &d), t.clone(), t)
         } else { (a, b, vty, vty2) };
         if vty != vty2 {
             return Err(super::galat::tandai(span, format!(
@@ -736,7 +827,7 @@ impl Codegen {
             let (cek, badan, usai) = (self.fresh_label("ds.cek."), self.fresh_label("ds.badan."), self.fresh_label("ds.usai."));
             self.terminate(format!("br label %{}", cek));
             self.start_block(cek.clone());
-            let iv = self.load_place(&i, &JrgType::I64);
+            let iv = self.load_place(&i, &JrgType::lebar_mesin());
             let c = self.fresh("dsc.");
             self.emit(format!("{} = icmp slt i64 {}, {}", c, iv.text, n));
             self.terminate(format!("br i1 {}, label %{}, label %{}", c, badan, usai));
@@ -746,7 +837,7 @@ impl Codegen {
             let ev = self.load_place(&ep, &vty);
             let baru = self.salin_dalam(&ev);
             self.emit(format!("store {} {}, ptr {}", vty.llvm_ty(), baru.text, ep));
-            let iv2 = self.load_place(&i, &JrgType::I64);
+            let iv2 = self.load_place(&i, &JrgType::lebar_mesin());
             let inc = self.fresh("dsn.");
             self.emit(format!("{} = add i64 {}, 1", inc, iv2.text));
             self.emit(format!("store i64 {}, ptr {}", inc, i));
@@ -761,11 +852,16 @@ impl Codegen {
 impl Codegen {
     /// `dict {a: 1, b: 2}` — sama persis dengan yang dicetak interpreter dan VM.
     pub fn tampilan_dict(&mut self, d: &Val, vty: &JrgType) -> Result<Val, String> {
+        self.tampilan_dict_awal(d, vty, "dict {")
+    }
+
+    /// Sama, dengan pembuka lain (`P {` untuk struct hasil `json::merge`).
+    pub(crate) fn tampilan_dict_awal(&mut self, d: &Val, vty: &JrgType, pembuka: &str) -> Result<Val, String> {
         let (data, n) = self.bagian_dict(d);
         let pty = self.tipe_pasangan(vty);
 
         let acc = self.alloca_raw("ddacc.", "%JrgStr", Some(8));
-        let awal = self.intern_string("dict {");
+        let awal = self.intern_string(pembuka);
         self.emit(format!("store %JrgStr {}, ptr {}", awal.text, acc));
         let sep = self.alloca_raw("ddsep.", "%JrgStr", Some(8));
         let kosong = self.intern_string("");
@@ -777,7 +873,7 @@ impl Codegen {
         self.terminate(format!("br label %{}", cek));
 
         self.start_block(cek.clone());
-        let iv = self.load_place(&i, &JrgType::I64);
+        let iv = self.load_place(&i, &JrgType::lebar_mesin());
         let c = self.fresh("ddc.");
         self.emit(format!("{} = icmp slt i64 {}, {}", c, iv.text, n));
         self.terminate(format!("br i1 {}, label %{}, label %{}", c, badan, usai));
@@ -849,7 +945,7 @@ impl Codegen {
         // berbatas, jadi tanpa ini dua dict besar yang beda di pasangan
         // pertama tetap dibaca habis.
         self.start_block(cek.clone());
-        let iv = self.load_place(&i, &JrgType::I64);
+        let iv = self.load_place(&i, &JrgType::lebar_mesin());
         let blm = self.fresh("dqblm.");
         self.emit(format!("{} = icmp slt i64 {}, {}", blm, iv.text, na));
         let acc = self.fresh("dqacc.");
@@ -903,14 +999,14 @@ impl Codegen {
         self.terminate(format!("br label %{}", cek));
 
         self.start_block(cek.clone());
-        let iv = self.load_place(&i, &JrgType::I64);
+        let iv = self.load_place(&i, &JrgType::lebar_mesin());
         let c = self.fresh("fdc.");
         self.emit(format!("{} = icmp slt i64 {}, {}", c, iv.text, n));
         self.terminate(format!("br i1 {}, label %{}, label %{}", c, badan, usai));
 
         self.start_block(badan);
         self.push_scope();
-        let iv2 = self.load_place(&i, &JrgType::I64);
+        let iv2 = self.load_place(&i, &JrgType::lebar_mesin());
         let kp = self.fresh("fdkp.");
         self.emit(format!("{} = getelementptr {}, ptr {}, i64 {}, i32 0", kp, pty, data, iv2.text));
         let kv = self.load_place(&kp, &JrgType::Str);
@@ -932,14 +1028,15 @@ impl Codegen {
                 self.emit(format!("store {} {}, ptr {}", vty.llvm_ty(), vv.text, s));
             }
         }
-        self.push_loop(LoopCtx { label: label.clone(), continue_bb: pasca.clone(), break_bb: usai.clone() });
-        self.codegen_stmt_block(body)?;
+        for v in vars { self.naikkan_ganti(v); }
+        self.push_loop(LoopCtx { label: label.clone(), continue_bb: pasca.clone(), break_bb: usai.clone(), langkah: None });
+        self.badan_loop(body)?;
         self.pop_loop();
         self.pop_scope();
         if !self.is_terminated() { self.terminate(format!("br label %{}", pasca)); }
 
         self.start_block(pasca);
-        let iv3 = self.load_place(&i, &JrgType::I64);
+        let iv3 = self.load_place(&i, &JrgType::lebar_mesin());
         let inc = self.fresh("fdn.");
         self.emit(format!("{} = add i64 {}, 1", inc, iv3.text));
         self.emit(format!("store i64 {}, ptr {}", inc, i));
@@ -947,5 +1044,37 @@ impl Codegen {
 
         self.start_block(usai);
         Ok(())
+    }
+}
+
+/// Tipe nilai sebuah literal dict dari tipe tiap nilainya; dipakai penurun dan penyimpul, jadi keduanya tidak bisa beda (#1699).
+/// Larik seisi jadi slice (boleh diganti larik berpanjang lain belakangan), dict berlainan isi jadi dict bertag.
+pub(crate) fn tipe_nilai_literal(ts: &[JrgType]) -> Option<JrgType> {
+    let t0 = ts.first()?;
+    if let JrgType::Array(e, _) = t0 {
+        if ts.iter().all(|t| matches!(t, JrgType::Array(x, _) if x == e)) { return Some(JrgType::Slice(e.clone())); }
+    }
+    if ts.iter().all(|t| t == t0) { return Some(t0.clone()); }
+    if let Some(l) = super::codegen_any::larik_seisi(ts.iter()) { return Some(l); }
+    let dict = |t: &JrgType| matches!(t, JrgType::Dict(_) | JrgType::DictCampur(_));
+    Some(if ts.iter().all(dict) { JrgType::Dict(Box::new(JrgType::Any)) } else { JrgType::Any })
+}
+
+/// `0.5` atau `-0.5` yang ditulis langsung.
+fn pecahan_tertulis(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(LitKind::Float(..), _) => true,
+        Expr::Unary { op: UnaryOp::Neg, expr, .. } => matches!(&**expr, Expr::Literal(LitKind::Float(..), _)),
+        _ => false,
+    }
+}
+
+/// Bilangan bulat tertulis (atau larik berisi itu saja) untuk tempat bertipe bilangan bulat `t`.
+fn bulat_tertulis(e: &Expr, t: &JrgType) -> bool {
+    match (e, t) {
+        (Expr::Literal(LitKind::Int(..), _), t) => t.is_int(),
+        (Expr::Unary { op: UnaryOp::Neg, expr, .. }, t) => t.is_int() && matches!(&**expr, Expr::Literal(LitKind::Int(..), _)),
+        (Expr::Array { elems, .. }, JrgType::Slice(t)) => elems.iter().all(|x| bulat_tertulis(x, t)),
+        _ => false,
     }
 }

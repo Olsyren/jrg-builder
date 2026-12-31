@@ -1,7 +1,6 @@
 // src/vm/value.rs — src/vm/value.rs  (Arc-based — thread-safe)
 
 use std::sync::{Arc, Mutex};
-use std::collections::HashMap;
 use std::fmt;
 
 use super::chunk::Chunk;
@@ -26,9 +25,9 @@ pub enum VmValue {
     /// Jendela/kanvas gambar.
     Canvas(crate::canvas::CanvasHandle),
     Str(Arc<String>),
-    Array(Arc<Mutex<Vec<VmValue>>>),
+    Array(Arc<Mutex<Larik>>),
     /// Penyimpanannya sama dengan array, supaya elemennya bisa ditulis lewat jalur `Pinjam*`.
-    Tuple(Arc<Mutex<Vec<VmValue>>>),
+    Tuple(Arc<Mutex<Larik>>),
     /// Dict, instance struct, dan enum — jenisnya di `Peta::label`, bukan di isinya.
     Map(Arc<Peta>),
     Function(Arc<VmFunction>),
@@ -52,11 +51,88 @@ pub enum VmValue {
     /// Konstruktor varian enum ber-payload sebagai NILAI (`Some`, `E::A`) —
     /// padanan `Value::EnumCtor`, jadi `arr::map(xs, Some)` jalan di dua mesin.
     Ktor(Arc<Ktor>),
+
+    /// Pecahan 32 bit (`f32` tertulis, rencana pecahan P2, hanya di bawah `JRG_F32=1`). Di ujung enum: tata letak
+    /// varian lain yang dibaca JIT tidak bergeser.
+    F32(f32),
+    /// Vektor SIMD (P3) — `Arc<Lajur>` yang sama dengan `Value::Vektor`.
+    Vektor(Arc<Mutex<crate::simd::Lajur>>),
+    /// Pecahan 128 bit (P4.4–P4.5): pola bit, tiap operasi lewat `crate::f128`, sama dengan interpreter.
+    F128(u128),
+}
+
+/// Penyimpanan larik dan tuple: isinya plus penanda jenis isi untuk JIT (`JENIS_*`). Pinjaman tulis lewat `DerefMut`
+/// menolkan penanda, jadi kode yang menulis lewat jalur umum tidak perlu tahu penanda ini ada; yang memasangnya cuma
+/// `tandai_jenis` (dipanggil JIT) dan tulisan sebaris JIT yang jenisnya sama. `repr(C)`: JIT membaca `jenis` langsung.
+#[repr(C)]
+#[derive(Default, Clone)]
+pub struct Larik {
+    isi: Vec<VmValue>,
+    pub(crate) jenis: u8,
+    /// Berapa kali `tandai_jenis` memindai larik ini; dibatasi supaya larik yang terus ditulis lewat jalur umum tidak
+    /// dipindai ulang tiap kali.
+    pub(crate) pindai: u8,
+}
+
+/// Penanda jenis isi `Larik`: tak diketahui, semua bulat yang muat 64 bit, semua pecahan.
+pub const JENIS_TAK_TAHU: u8 = 0;
+pub const JENIS_BULAT: u8 = 1;
+pub const JENIS_PECAHAN: u8 = 2;
+/// Batas pindaian per larik.
+pub const PINDAI_MAKS: u8 = 4;
+
+impl Larik {
+    pub fn into_vec(self) -> Vec<VmValue> { self.isi }
+
+    /// Pindai isinya lalu pasang penandanya (kosong = tak diketahui). Jawab penandanya.
+    pub fn tandai_jenis(&mut self) -> u8 {
+        if self.jenis != JENIS_TAK_TAHU || self.pindai >= PINDAI_MAKS { return self.jenis; }
+        self.pindai += 1;
+        let j = match self.isi.first() {
+            Some(VmValue::Int(_)) if self.isi.iter().all(|v| matches!(v, VmValue::Int(n) if i64::try_from(*n).is_ok())) => JENIS_BULAT,
+            Some(VmValue::Float(_)) if self.isi.iter().all(|v| matches!(v, VmValue::Float(_))) => JENIS_PECAHAN,
+            _ => JENIS_TAK_TAHU,
+        };
+        self.jenis = j;
+        j
+    }
+}
+
+impl fmt::Debug for Larik {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.isi.fmt(f) }
+}
+
+impl From<Vec<VmValue>> for Larik {
+    fn from(isi: Vec<VmValue>) -> Self { Larik { isi, jenis: JENIS_TAK_TAHU, pindai: 0 } }
+}
+
+impl FromIterator<VmValue> for Larik {
+    fn from_iter<I: IntoIterator<Item = VmValue>>(it: I) -> Self { Larik::from(it.into_iter().collect::<Vec<_>>()) }
+}
+
+impl IntoIterator for Larik {
+    type Item = VmValue;
+    type IntoIter = std::vec::IntoIter<VmValue>;
+    fn into_iter(self) -> Self::IntoIter { self.isi.into_iter() }
+}
+
+impl std::ops::Deref for Larik {
+    type Target = Vec<VmValue>;
+    #[inline]
+    fn deref(&self) -> &Vec<VmValue> { &self.isi }
+}
+
+impl std::ops::DerefMut for Larik {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Vec<VmValue> {
+        self.jenis = JENIS_TAK_TAHU;
+        &mut self.isi
+    }
 }
 
 /// Isi `VmValue::Ktor`: varian mana yang dibangun, dan berapa payload-nya.
 #[derive(Debug)]
-pub struct Ktor { pub tipe: Arc<str>, pub varian: Arc<str>, pub arity: usize }
+pub struct Ktor { pub nama: &'static NamaVarian, pub arity: usize }
 
 pub type VmNativeFn = fn(&[VmValue]) -> Result<VmValue, String>;
 
@@ -177,23 +253,200 @@ impl VmClosure {
 pub enum Label {
     Dict,
     Struct(Arc<str>),
-    Enum { tipe: Arc<str>, varian: Arc<str>, payload: Option<VmValue> },
+    Enum { nama: &'static NamaVarian, payload: Option<VmValue> },
 }
+
+/// Nama varian enum, diintern per proses: satu alamat per (tipe, varian), hidup selamanya. Menyalin atau
+/// melepas sebuah enum jadi tidak menyentuh hitungan referensi nama, dan dua nama sama cukup dibanding alamatnya.
+/// Terbatas oleh teks program (deklarasi, `Option`/`Result`, nama dari jembatan), jadi tidak tumbuh saat jalan.
+#[derive(Debug)]
+pub struct NamaVarian { pub tipe: Arc<str>, pub varian: Arc<str> }
+
+impl NamaVarian {
+    pub fn intern(tipe: &str, varian: &str) -> &'static NamaVarian {
+        type Tabel = std::collections::HashMap<Box<str>, std::collections::HashMap<Box<str>, &'static NamaVarian>>;
+        static TABEL: std::sync::OnceLock<Mutex<Tabel>> = std::sync::OnceLock::new();
+        let mut t = TABEL.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(n) = t.get(tipe).and_then(|m| m.get(varian)) { return n; }
+        let n: &'static NamaVarian = Box::leak(Box::new(NamaVarian { tipe: Arc::from(tipe), varian: Arc::from(varian) }));
+        t.entry(tipe.into()).or_default().insert(varian.into(), n);
+        n
+    }
+}
+
+/// `Option`/`Result`: diintern sekali, dipakai tiap `Some(..)`/`Ok(..)` yang dibangun pustaka.
+macro_rules! nama_tetap {
+    ($tipe:literal, $varian:literal) => {{
+        static N: std::sync::OnceLock<&'static NamaVarian> = std::sync::OnceLock::new();
+        *N.get_or_init(|| NamaVarian::intern($tipe, $varian))
+    }};
+}
+
+/// Hasher isi `Peta`: dict memakai SipHash berkunci acak (kuncinya bisa datang dari luar — HashDoS,
+/// Fase AMAN-7); struct dan enum hash cepat, tapi cuma sampai `KUNCI_CEPAT` kunci (`json::merge` bisa
+/// memberi struct kunci dari dict) — tabrakan sebanyak itu tidak berarti apa-apa.
+#[derive(Clone, Debug)]
+pub struct HashPeta(pub(crate) Option<std::collections::hash_map::RandomState>);
+
+pub enum PengacakPeta {
+    Sip(std::collections::hash_map::DefaultHasher),
+    Cepat(u64),
+}
+
+impl std::hash::Hasher for PengacakPeta {
+    #[inline(always)]
+    fn write_u8(&mut self, x: u8) {
+        match self { PengacakPeta::Sip(h) => h.write_u8(x), PengacakPeta::Cepat(s) => *s = (s.rotate_left(5) ^ x as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95) }
+    }
+    #[inline(always)]
+    fn write(&mut self, b: &[u8]) {
+        match self {
+            PengacakPeta::Sip(h) => h.write(b),
+            // FxHash: dua instruksi per 8 byte.
+            PengacakPeta::Cepat(s) => {
+                let mut c = b.chunks_exact(8);
+                for k in &mut c { *s = (s.rotate_left(5) ^ u64::from_le_bytes(k.try_into().unwrap())).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95); }
+                for &x in c.remainder() { *s = (s.rotate_left(5) ^ x as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95); }
+            }
+        }
+    }
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        match self { PengacakPeta::Sip(h) => h.finish(), PengacakPeta::Cepat(s) => *s }
+    }
+}
+
+impl std::hash::BuildHasher for HashPeta {
+    type Hasher = PengacakPeta;
+    #[inline(always)]
+    fn build_hasher(&self) -> PengacakPeta {
+        match &self.0 { Some(r) => PengacakPeta::Sip(r.build_hasher()), None => PengacakPeta::Cepat(0) }
+    }
+}
+
+
+/// Kunci `Peta`: teks bersama, jadi struct baru tidak menyalin nama field-nya (dibagi dengan konstanta chunk).
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct Kunci(pub Arc<String>);
+
+impl std::borrow::Borrow<str> for Kunci { fn borrow(&self) -> &str { self.0.as_str() } }
+impl std::borrow::Borrow<String> for Kunci { fn borrow(&self) -> &String { &self.0 } }
+impl std::ops::Deref for Kunci { type Target = String; fn deref(&self) -> &String { &self.0 } }
+impl std::fmt::Display for Kunci { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) } }
+impl From<String> for Kunci { fn from(s: String) -> Self { Kunci(Arc::new(s)) } }
+impl From<&str> for Kunci { fn from(s: &str) -> Self { Kunci(Arc::new(s.to_string())) } }
+impl From<&String> for Kunci { fn from(s: &String) -> Self { Kunci(Arc::new(s.clone())) } }
+impl From<Kunci> for String { fn from(k: Kunci) -> String { Arc::try_unwrap(k.0).unwrap_or_else(|a| (*a).clone()) } }
+impl Kunci {
+    /// Kunci dari nilai indeks: teks dipakai bersama, yang lain bentuk tampilnya (aturan kunci dict).
+    pub fn dari_nilai(v: &VmValue) -> Kunci {
+        match v { VmValue::Str(s) => Kunci(s.clone()), lain => format!("{}", lain).into() }
+    }
+}
+
+impl PartialEq<str> for Kunci { fn eq(&self, o: &str) -> bool { self.0.as_str() == o } }
+impl PartialEq<String> for Kunci { fn eq(&self, o: &String) -> bool { *self.0 == *o } }
+
+/// Isi sebuah `Peta`.
+pub use super::peta::IsiPeta;
+use super::peta::{Bentuk, RAPAT_MAKS};
 
 /// Isi sebuah `Map` plus labelnya. Isinya cuma field atau key milik program.
 #[derive(Debug)]
 pub struct Peta {
     pub label: Label,
-    isi: Mutex<HashMap<String, VmValue>>,
+    isi: Mutex<IsiPeta>,
 }
 
 impl Peta {
-    pub fn baru(label: Label, isi: HashMap<String, VmValue>) -> Self {
+    pub fn baru<K: Into<Kunci>>(label: Label, isi: impl IntoIterator<Item = (K, VmValue)>) -> Self {
+        let it = isi.into_iter();
+        let n = it.size_hint().0;
+        Self::baru_n(label, n, it)
+    }
+
+    /// Dict: tabel SipHash. Struct/enum sampai `RAPAT_MAKS` field tanpa nama kembar: bentuk rapat; selebihnya
+    /// tabel ber-hash cepat yang pindah ke SipHash di atas `KUNCI_CEPAT` (`IsiPeta::insert`).
+    pub fn baru_n<K: Into<Kunci>>(label: Label, n: usize, isi: impl IntoIterator<Item = (K, VmValue)>) -> Self {
+        let dict = matches!(label, Label::Dict);
+        let isi = isi.into_iter().map(|(k, v)| (k.into(), v));
+        if dict {
+            let mut peta = IsiPeta::tabel(n, true);
+            peta.extend(isi);
+            return Peta { label, isi: Mutex::new(peta) };
+        }
+        let (nama, nilai): (Vec<Kunci>, Vec<VmValue>) = isi.unzip();
+        // Isi kosong (varian enum, `S {}` tanpa field): tabel kosong tidak mengalokasi apa pun.
+        let peta = if !nama.is_empty() && nama.len() <= RAPAT_MAKS && Bentuk::unik(&nama) {
+            IsiPeta::rapat(Bentuk::baru(nama), nilai)
+        } else {
+            let mut t = IsiPeta::tabel(nama.len(), false);
+            t.extend(nama.into_iter().zip(nilai));
+            t
+        };
+        Peta { label, isi: Mutex::new(peta) }
+    }
+
+    /// Isi kosong sesuai label (dict: SipHash).
+    pub fn isi_untuk(label: &Label, n: usize) -> IsiPeta { IsiPeta::tabel(n, matches!(label, Label::Dict)) }
+
+    /// Dari isi yang sudah jadi (salinan peta lain); dict selalu ber-SipHash.
+    pub fn dari_isi(label: Label, isi: IsiPeta) -> Self {
+        if matches!(label, Label::Dict) && !isi.pakai_sip() {
+            let mut baru = IsiPeta::tabel(isi.len(), true);
+            baru.extend(isi);
+            return Peta { label, isi: Mutex::new(baru) };
+        }
         Peta { label, isi: Mutex::new(isi) }
     }
 
-    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, HashMap<String, VmValue>>> {
+    /// Prototipe literal: nama field berurutan (juga untuk dict — cuma pembawa urutan, tidak pernah dibaca).
+    pub fn prototipe(label: Label, nama: Vec<Kunci>) -> Self {
+        let n = nama.len();
+        Peta { label, isi: Mutex::new(IsiPeta::rapat(Bentuk::intern(nama), vec![VmValue::Nil; n])) }
+    }
+
+    /// Struct dari literal (`BuildStruct`): nilai field berurutan menurut bentuk prototipenya (`bentuk()`),
+    /// yang dibagi; dict dan nama kembar lewat jalur tabel.
+    pub fn struktur_dari(label: Label, bentuk: Arc<Bentuk>, nilai: Vec<VmValue>) -> Peta {
+        if bentuk.unik && !matches!(label, Label::Dict) {
+            Peta::dari_isi(label, IsiPeta::rapat(bentuk, nilai))
+        } else {
+            let n = nilai.len();
+            Peta::baru_n(label, n, bentuk.nama.iter().cloned().zip(nilai))
+        }
+    }
+
+    /// `struktur_dari` langsung di dalam `Arc`-nya: `Peta` (±150 byte) tidak dibangun di stack lalu disalin.
+    #[inline]
+    pub fn struktur_arc(label: Label, bentuk: Arc<Bentuk>, nilai: Vec<VmValue>) -> Arc<Peta> {
+        if bentuk.unik && !matches!(label, Label::Dict) {
+            Arc::new(Peta { label, isi: Mutex::new(IsiPeta::Rapat { bentuk, nilai }) })
+        } else {
+            Arc::new(Peta::struktur_dari(label, bentuk, nilai))
+        }
+    }
+
+    /// Bentuk rapat isi ini, kalau rapat.
+    pub fn bentuk(&self) -> Option<Arc<Bentuk>> {
+        match &*self.isi.lock().unwrap_or_else(|p| p.into_inner()) {
+            IsiPeta::Rapat { bentuk, .. } => Some(bentuk.clone()),
+            IsiPeta::Hash(_) => None,
+        }
+    }
+
+    pub fn sisip(&self, k: impl Into<Kunci>, v: VmValue) {
+        self.isi.lock().unwrap_or_else(|p| p.into_inner()).insert(k.into(), v);
+    }
+
+    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, IsiPeta>> {
         self.isi.lock()
+    }
+
+    /// Isi peta milik tunggal pemegang ini, tanpa kunci (`tunggal`).
+    #[inline]
+    pub fn isi_tunggal(m: &mut Arc<Peta>) -> Option<&mut IsiPeta> {
+        tunggal(m).map(|p| p.isi.get_mut().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Nama tipe untuk mencari method (`P::m`, `Option::m`); `None` untuk dict.
@@ -201,18 +454,54 @@ impl Peta {
         match &self.label {
             Label::Dict => None,
             Label::Struct(n) => Some(n.as_ref()),
-            Label::Enum { tipe, .. } => Some(tipe.as_ref()),
+            Label::Enum { nama, .. } => Some(nama.tipe.as_ref()),
         }
     }
+}
+
+/// Isi penyimpanan yang tidak dipegang `Arc` lain (kuat maupun lemah), tanpa operasi atomik tulis-baca:
+/// pemegang `&mut` ini satu-satunya jalan ke sana, jadi thread lain tidak bisa menjangkaunya. Pagar Acquire
+/// menyusul pelepasan pemegang terakhir sebelumnya. Satu definisi untuk larik dan peta.
+#[inline]
+pub fn tunggal<T>(a: &mut Arc<T>) -> Option<&mut T> {
+    if Arc::strong_count(a) != 1 || Arc::weak_count(a) != 0 { return None; }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+    // SAFETY: tidak ada `Arc` lain ke isinya dan `a` dipinjam eksklusif selama hasil ini hidup.
+    Some(unsafe { &mut *(Arc::as_ptr(a) as *mut T) })
 }
 
 // ─── Constructors ─────────────────────────────────────────────────────────
 
 /// Potret isi sebuah tuple. Kuncinya dilepas sebelum isinya dipakai, jadi dua tuple yang
 /// berbagi penyimpanan tidak pernah saling menunggu (kelas `x < x` di Fase URUT).
-pub fn isi_tuple(t: &Arc<Mutex<Vec<VmValue>>>) -> Vec<VmValue> {
-    t.lock().unwrap_or_else(|p| p.into_inner()).clone()
+pub fn isi_tuple(t: &Arc<Mutex<Larik>>) -> Vec<VmValue> {
+    Vec::clone(&t.lock().unwrap_or_else(|p| p.into_inner()))
 }
+
+/// Isi dua penyimpanan untuk pembanding (`==`, urutan, `arr::sort`). Kunci tidak dipegang selama isi agregat
+/// dibandingkan, karena isi itu bisa berbagi penyimpanan dengan yang sedang dikunci. Dua kunci diambil urut alamat,
+/// jadi `a == b` dan `b == a` di dua thread tidak saling menunggu (AGI-20261119-35).
+pub(crate) fn dengan_dua<T: Clone, R>(a: &Mutex<T>, b: &Mutex<T>, skalar: impl Fn(&T) -> bool,
+    f: impl FnOnce(&T, &T) -> R) -> R {
+    fn kunci<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|p| p.into_inner()) }
+    if std::ptr::eq(a, b) {
+        let g = kunci(a);
+        if skalar(&g) { return f(&g, &g); }
+        let s = g.clone();
+        drop(g);
+        return f(&s, &s);
+    }
+    let (ga, gb) = if (a as *const Mutex<T>) < (b as *const Mutex<T>) { let x = kunci(a); (x, kunci(b)) }
+        else { let y = kunci(b); (kunci(a), y) };
+    if skalar(&ga) && skalar(&gb) { return f(&ga, &gb); }
+    let (sa, sb) = (ga.clone(), gb.clone());
+    drop((ga, gb));
+    f(&sa, &sb)
+}
+
+/// Larik tanpa isi yang bisa beralias: aman dibandingkan sambil dikunci.
+pub(crate) fn larik_skalar(v: &Larik) -> bool { v.iter().all(|e| !e.bisa_beralias()) }
+fn peta_skalar(p: &IsiPeta) -> bool { p.values().all(|e| !e.bisa_beralias()) }
 
 impl VmValue {
     /// Salinan yang benar-benar TERPISAH dari aslinya.
@@ -223,18 +512,18 @@ impl VmValue {
                 VmValue::array(isi.iter().map(|v| v.deep_copy()).collect())
             }
             VmValue::Map(m) => {
-                let isi: HashMap<String, VmValue> = m.lock().unwrap_or_else(|p| p.into_inner())
+                let isi: Vec<(Kunci, VmValue)> = m.lock().unwrap_or_else(|p| p.into_inner())
                     .iter().map(|(k, v)| (k.clone(), v.deep_copy())).collect();
                 let label = match &m.label {
-                    Label::Enum { tipe, varian, payload } => Label::Enum {
-                        tipe: tipe.clone(), varian: varian.clone(),
-                        payload: payload.as_ref().map(|p| p.deep_copy()),
+                    Label::Enum { nama, payload } => Label::Enum {
+                        nama, payload: payload.as_ref().map(|p| p.deep_copy()),
                     },
                     lain => lain.clone(),
                 };
                 VmValue::Map(Arc::new(Peta::baru(label, isi)))
             }
             VmValue::Tuple(t) => VmValue::tuple(isi_tuple(t).iter().map(|v| v.deep_copy()).collect()),
+            VmValue::Vektor(v) => VmValue::Vektor(Arc::new(Mutex::new(v.lock().unwrap_or_else(|p| p.into_inner()).clone()))),
             // Sel binding tidak pernah sampai ke sini lewat jalur normal (`LoadLocal`
             // sudah men-deref-nya).
             VmValue::Cell(c) => c.lock().unwrap_or_else(|p| p.into_inner()).deep_copy(),
@@ -244,7 +533,7 @@ impl VmValue {
 
     /// Apakah nilai ini punya penyimpanan yang bisa beralias?
     pub fn bisa_beralias(&self) -> bool {
-        matches!(self, VmValue::Array(_) | VmValue::Map(_) | VmValue::Tuple(_) | VmValue::Cell(_))
+        matches!(self, VmValue::Array(_) | VmValue::Map(_) | VmValue::Tuple(_) | VmValue::Cell(_) | VmValue::Vektor(_))
     }
 
     /// Pastikan penyimpanan nilai ini cuma dimiliki DIA SENDIRI, dengan
@@ -252,7 +541,7 @@ impl VmValue {
     pub fn pisahkan(&mut self) {
         match self {
             VmValue::Array(a) if Arc::strong_count(a) > 1 => {
-                let isi = a.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let isi = a.lock().unwrap_or_else(|p| p.into_inner()).to_vec();
                 *self = VmValue::array(isi);
             }
             VmValue::Map(m) if Arc::strong_count(m) > 1 => {
@@ -264,37 +553,75 @@ impl VmValue {
                 let isi = isi_tuple(t);
                 *self = VmValue::tuple(isi);
             }
+            VmValue::Vektor(v) if Arc::strong_count(v) > 1 => {
+                let isi = v.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                *self = VmValue::Vektor(Arc::new(Mutex::new(isi)));
+            }
             // Skalar/teks/fungsi tidak punya penyimpanan yang bisa ditulis di tempat;
             // `Cell` justru HARUS tetap dibagi — ia satu-satunya alias yang disengaja …
             _ => {}
         }
     }
 
-    pub fn str(s: impl Into<String>) -> Self { VmValue::Str(Arc::new(s.into())) }
-    pub fn array(v: Vec<VmValue>)    -> Self { VmValue::Array(Arc::new(Mutex::new(v))) }
-    pub fn tuple(v: Vec<VmValue>)    -> Self { VmValue::Tuple(Arc::new(Mutex::new(v))) }
+    /// Kotak `Arc` teks dipakai ulang dari `CADANGAN_TEKS` kalau ada (diisi `jit::lambat::buang`).
+    pub fn str(s: impl Into<String>) -> Self {
+        let s = s.into();
+        match CADANGAN_TEKS.with(|c| c.borrow_mut().pop()) {
+            Some(mut a) => {
+                *tunggal(&mut a).expect("cadangan teks milik tunggal") = s;
+                VmValue::Str(a)
+            }
+            None => VmValue::Str(Arc::new(s)),
+        }
+    }
+    /// Teks yang ditulis `f` ke kotak dan penyangga cadangan (`CADANGAN_TEKS`, dikosongkan dulu) kalau ada:
+    /// hasil `str_ops::inti::*_ke` tanpa alokasi baru. Galat `f` melepas kotaknya biasa.
+    pub fn str_tulis<E>(f: impl FnOnce(&mut String) -> Result<(), E>) -> Result<Self, E> {
+        let mut a = CADANGAN_TEKS.with(|c| c.borrow_mut().pop()).unwrap_or_default();
+        let s = tunggal(&mut a).expect("cadangan teks milik tunggal");
+        s.clear();
+        f(s)?;
+        Ok(VmValue::Str(a))
+    }
+    pub fn array(v: Vec<VmValue>)    -> Self { VmValue::Array(Arc::new(Mutex::new(v.into()))) }
+    pub fn tuple(v: Vec<VmValue>)    -> Self { VmValue::Tuple(Arc::new(Mutex::new(v.into()))) }
     pub fn function(f: VmFunction)   -> Self { VmValue::Function(Arc::new(f)) }
     /// Dict biasa.
-    pub fn map(m: HashMap<String, VmValue>) -> Self {
+    pub fn map<K: Into<Kunci>>(m: impl IntoIterator<Item = (K, VmValue)>) -> Self {
         VmValue::Map(Arc::new(Peta::baru(Label::Dict, m)))
     }
+    /// Nama struct milik program, diintern per proses saat kompilasi: semua prototipe tipe yang sama (lintas
+    /// fungsi dan modul) berbagi satu `Arc`, jadi label dua nilai sebentuk sama menurut `Arc::ptr_eq`.
+    pub fn intern_nama_struct(nama: &str) -> Arc<str> {
+        static TABEL: std::sync::OnceLock<Mutex<std::collections::HashMap<Box<str>, Arc<str>>>> = std::sync::OnceLock::new();
+        let mut t = TABEL.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
+        t.entry(nama.into()).or_insert_with(|| Arc::from(nama)).clone()
+    }
     /// Instance struct `nama`, termasuk handle bawaan (`Ptr`, `Future`, `Regex`, …).
-    pub fn struktur(nama: &str, isi: HashMap<String, VmValue>) -> Self {
+    pub fn struktur<K: Into<Kunci>>(nama: &str, isi: impl IntoIterator<Item = (K, VmValue)>) -> Self {
         VmValue::Map(Arc::new(Peta::baru(Label::Struct(Arc::from(nama)), isi)))
     }
     /// Varian enum `tipe::varian`, dengan payload kalau ada.
     pub fn varian(tipe: &str, varian: &str, payload: Option<VmValue>) -> Self {
-        VmValue::Map(Arc::new(Peta::baru(
-            Label::Enum { tipe: Arc::from(tipe), varian: Arc::from(varian), payload },
-            HashMap::new(),
-        )))
+        VmValue::varian_nama(NamaVarian::intern(tipe, varian), payload)
+    }
+    /// Varian dari nama yang sudah diintern (prototipe konstanta, `Option`/`Result` tetap).
+    #[inline(always)]
+    pub fn varian_nama(nama: &'static NamaVarian, payload: Option<VmValue>) -> Self {
+        // Dibangun langsung di dalam `Arc`-nya (isi kosong = tabel tanpa alokasi), tanpa `Peta` antara yang disalin.
+        VmValue::Map(Arc::new(Peta { label: Label::Enum { nama, payload }, isi: Mutex::new(IsiPeta::tabel(0, false)) }))
+    }
+    /// Varian berpayload dari nama milik prototipenya (`BuildEnum`, juga dipakai JIT).
+    #[inline(always)]
+    pub fn varian_berisi(nama: &'static NamaVarian, payload: VmValue) -> Self {
+        VmValue::varian_nama(nama, Some(payload))
     }
     /// `(tipe, varian, payload)` kalau nilai ini enum.
     pub fn bagian_enum(&self) -> Option<(&str, &str, Option<&VmValue>)> {
         match self {
             VmValue::Map(m) => match &m.label {
-                Label::Enum { tipe, varian, payload } =>
-                    Some((tipe.as_ref(), varian.as_ref(), payload.as_ref())),
+                Label::Enum { nama, payload } =>
+                    Some((nama.tipe.as_ref(), nama.varian.as_ref(), payload.as_ref())),
                 _ => None,
             },
             _ => None,
@@ -315,6 +642,164 @@ impl VmValue {
 
 // ─── Truthiness / type_name ───────────────────────────────────────────────
 
+/// `f32` sebagai `float` bernilai tepat; nilai lain apa adanya (padanan `konversi::f32_ke_float`).
+pub fn f32_ke_float(v: &VmValue) -> VmValue {
+    match v { VmValue::F32(f) => VmValue::Float(*f as f64), lain => lain.clone() }
+}
+
+/// Aturan A pecahan (padanan `konversi::lebarkan_f32`, tabel yang sama): pasangan bilangan berisi `f32` sebagai `float`
+/// tepat, dan apakah hasil aritmetikanya disempitkan lagi.
+pub fn lebarkan_f32(a: &VmValue, b: &VmValue) -> Option<(VmValue, VmValue, bool)> {
+    use VmValue::{F32, Float, Int};
+    use crate::interpreter::konversi::bulat_ke_f32;
+    Some(match (a, b) {
+        (F32(x), F32(y)) => (Float(*x as f64), Float(*y as f64), true),
+        (F32(x), Int(n)) => (Float(*x as f64), Float(bulat_ke_f32(*n) as f64), true),
+        (Int(n), F32(y)) => (Float(bulat_ke_f32(*n) as f64), Float(*y as f64), true),
+        (F32(x), Float(y)) => (Float(*x as f64), Float(*y), false),
+        (Float(x), F32(y)) => (Float(*x), Float(*y as f64), false),
+        _ => return None,
+    })
+}
+
+/// `+`/`*` dengan sedikitnya satu sisi `f32`/`f128` tanpa VM (lipatan `arr::sum`/`arr::product`): aturan yang sama
+/// dengan `Vm::op_biner` — `f128` lewat `crate::f128::biner`, `f32` lewat `float` tepat lalu disempitkan.
+pub fn pecahan_aritmetika(kali: bool, a: &VmValue, b: &VmValue) -> Option<Result<VmValue, String>> {
+    use crate::parser::BinaryOp as B;
+    if matches!(a, VmValue::F128(_)) || matches!(b, VmValue::F128(_)) {
+        let (x, y) = pasangan_f128(a, b)?;
+        return Some(match crate::f128::biner(if kali { &B::Mul } else { &B::Add }, x, y)? {
+            Ok(crate::f128::Hasil::F128(r)) => Ok(VmValue::F128(r)),
+            Ok(crate::f128::Hasil::Bool(r)) => Ok(VmValue::Bool(r)),
+            Err(m) => Err(m),
+        });
+    }
+    let (x, y, sempit) = lebarkan_f32(a, b)?;
+    Some((if kali { x.mul(&y) } else { x.add(&y) })
+        .map(|r| match r { VmValue::Float(f) if sempit => VmValue::F32(f as f32), lain => lain }))
+}
+
+/// Pasangan bilangan yang memuat `f128` sebagai dua pola bit (padanan `konversi::pasangan_f128`, aturan yang sama).
+pub fn pasangan_f128(a: &VmValue, b: &VmValue) -> Option<(u128, u128)> {
+    Some((crate::f128::naik(angka_f128(a)?), crate::f128::naik(angka_f128(b)?)))
+}
+
+fn angka_f128(v: &VmValue) -> Option<crate::f128::Angka> {
+    use crate::f128::Angka;
+    Some(match v {
+        VmValue::F128(x) => Angka::F128(*x),
+        VmValue::Float(f) => Angka::Pecahan(*f),
+        VmValue::F32(f) => Angka::F32(*f),
+        VmValue::Int(n) => Angka::Bulat(*n),
+        _ => return None,
+    })
+}
+
+/// Padanan `konversi::urutan_f128`: urutan TEPAT sepasang bilangan bersama `f128`.
+pub fn urutan_f128(a: &VmValue, b: &VmValue) -> Option<Option<std::cmp::Ordering>> {
+    Some(crate::f128::urutan_angka(angka_f128(a)?, angka_f128(b)?))
+}
+
+/// Vektor baru sebagai nilai VM.
+pub fn vektor_vm(l: crate::simd::Lajur) -> VmValue { VmValue::Vektor(Arc::new(Mutex::new(l))) }
+
+/// Satu sisi operasi vektor dari nilai VM (`None` = bukan angka/vektor). Isi vektor DISALIN di bawah kuncinya, jadi
+/// `v + v` atas satu penyimpanan tidak mengunci dua kali.
+fn operand_simd(v: &VmValue) -> Option<Result<crate::simd::Lajur, crate::simd::Skalar>> {
+    Some(match v {
+        VmValue::Vektor(x) => Ok(x.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+        VmValue::F32(f) => Err(crate::simd::Skalar::F32(*f)),
+        VmValue::Float(f) => Err(crate::simd::Skalar::F64(*f)),
+        VmValue::Int(n) => Err(crate::simd::Skalar::Bulat(*n)),
+        _ => return None,
+    })
+}
+
+/// `a op b` dengan vektor di salah satu sisi (P3b); `None` = bukan operator lajur (jatuh ke kalimat operator biasa).
+pub fn simd_biner(op: crate::vm::opcode::OpCode, a: &VmValue, b: &VmValue) -> Option<Result<VmValue, String>> {
+    use crate::vm::opcode::OpCode as O;
+    use crate::simd::OpBulat as B;
+    let op = match op { O::Add => B::Tambah, O::Sub => B::Kurang, O::Mul => B::Kali, O::Div => B::Bagi, O::Mod => B::Sisa,
+                        O::BitAnd => B::Dan, O::BitOr => B::Atau, O::BitXor => B::Xor, O::Shl => B::GeserKiri,
+                        O::Shr => B::GeserKanan, _ => return None };
+    let (x, y) = (operand_simd(a)?, operand_simd(b)?);
+    Some(crate::simd::biner_bulat(op, sisi_simd(&x), sisi_simd(&y)).map(vektor_vm))
+}
+
+fn sisi_simd(o: &Result<crate::simd::Lajur, crate::simd::Skalar>) -> crate::simd::Operand<'_> {
+    match o { Ok(l) => crate::simd::Operand::Vek(l), Err(s) => crate::simd::Operand::Skalar(*s) }
+}
+
+/// Satu lajur vektor sebagai nilai VM (P3): `f32` tetap `f32`, `f64` jadi `float`, penanda jadi `bool`.
+pub fn skalar_vm(s: crate::simd::Skalar) -> VmValue {
+    match s {
+        crate::simd::Skalar::F32(f) => VmValue::F32(f),
+        crate::simd::Skalar::F64(f) => VmValue::Float(f),
+        crate::simd::Skalar::Bulat(n) => VmValue::Int(n),
+        crate::simd::Skalar::Bool(b) => VmValue::Bool(b),
+    }
+}
+
+/// Padanan `konversi::sempitkan` atas nilai VM (titik N, rencana pecahan): per elemen, jenis lain tidak disentuh.
+/// Larik/tuple selalu penyimpanan BARU — penyimpanan lama bisa dipegang nama lain.
+pub fn sempitkan_vm(v: VmValue, ty: &crate::parser::TypeExpr) -> Result<VmValue, String> {
+    use crate::interpreter::konversi as k;
+    use crate::parser::TypeExpr;
+    if k::anotasi_float(ty) {
+        return match v {
+            VmValue::F32(f) => Ok(VmValue::Float(f as f64)),
+            VmValue::F128(_) => Err(k::pesan_f128_menyempit("float")),
+            lain => Ok(lain),
+        };
+    }
+    if k::anotasi_f128(ty) {
+        use crate::f128::{naik, Angka};
+        return Ok(match v {
+            VmValue::Float(f) => VmValue::F128(naik(Angka::Pecahan(f))),
+            VmValue::F32(f) => VmValue::F128(naik(Angka::F32(f))),
+            VmValue::Int(n) => VmValue::F128(crate::f128::bulat_tepat(n)?),
+            lain => lain,
+        });
+    }
+    if k::anotasi_f32(ty) {
+        return Ok(match v {
+            VmValue::F128(_) => return Err(k::pesan_f128_menyempit("f32")),
+            VmValue::Float(f) => VmValue::F32(f as f32),
+            VmValue::Int(n) => VmValue::F32(k::bulat_tepat_f32(n)?),
+            lain => lain,
+        });
+    }
+    let baru = |isi: &Arc<Mutex<Larik>>, ts: &[&TypeExpr]| -> Result<Arc<Mutex<Larik>>, String> {
+        let g = isi.lock().unwrap_or_else(|p| p.into_inner());
+        let isi = g.iter().enumerate()
+            .map(|(i, x)| match ts.get(i).or(ts.last().filter(|_| ts.len() == 1)) {
+                Some(t) => sempitkan_vm(x.clone(), t), None => Ok(x.clone()) })
+            .collect::<Result<Vec<VmValue>, String>>()?;
+        Ok(Arc::new(Mutex::new(Larik::from(isi))))
+    };
+    // `dict<K, f32>`: nilainya menyempit, di penyimpanan BARU.
+    if let (VmValue::Map(m), Some(e)) = (&v, k::nilai_dict(ty).filter(|e| k::memuat_f32(e))) {
+        if matches!(m.label, Label::Dict) {
+            let pasangan: Vec<(Kunci, VmValue)> = m.lock().unwrap_or_else(|p| p.into_inner()).iter()
+                .map(|(kk, x)| (kk.clone(), x.clone())).collect();
+            let isi = pasangan.into_iter().map(|(kk, x)| Ok((kk, sempitkan_vm(x, e)?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            return Ok(VmValue::Map(Arc::new(Peta::baru(Label::Dict, isi))));
+        }
+    }
+    Ok(match (&v, ty) {
+        (VmValue::Array(isi), _) if k::elemen_anotasi(ty).is_some_and(k::memuat_f32) =>
+            VmValue::Array(baru(isi, &[k::elemen_anotasi(ty).unwrap()])?),
+        (VmValue::Tuple(isi), TypeExpr::Tuple(ts)) =>
+            VmValue::Tuple(baru(isi, &ts.iter().collect::<Vec<_>>())?),
+        (_, TypeExpr::Named(n)) if n.name == "Option" && n.args.len() == 1 => match v.bagian_enum() {
+            Some(("Option", "Some", Some(p))) => VmValue::some(sempitkan_vm(p.clone(), &n.args[0])?),
+            _ => v,
+        },
+        _ => v,
+    })
+}
+
 impl VmValue {
     #[inline]
     pub fn is_truthy(&self) -> bool {
@@ -329,6 +814,9 @@ impl VmValue {
             VmValue::ExternFn(_) => true,
             // NaN itu FALSY.
             VmValue::Float(f)    => crate::interpreter::float_truthy(*f),
+            VmValue::F32(f)      => crate::interpreter::float_truthy(*f as f64),
+            VmValue::F128(f)     => crate::f128::benar(*f),
+            VmValue::Vektor(_)   => true,
             VmValue::Str(s)      => !s.is_empty(),
             VmValue::Array(a)    => !a.lock().unwrap().is_empty(),
             // Array numerik kosong itu falsy, sama seperti array biasa
@@ -358,14 +846,14 @@ impl VmValue {
 
     /// Konstruktor varian `tipe::varian` ber-payload `arity` sebagai nilai.
     pub fn ktor(tipe: &str, varian: &str, arity: usize) -> Self {
-        VmValue::Ktor(Arc::new(Ktor { tipe: Arc::from(tipe), varian: Arc::from(varian), arity }))
+        VmValue::Ktor(Arc::new(Ktor { nama: NamaVarian::intern(tipe, varian), arity }))
     }
 
     /// `Option::Some(v)` — SATU definisi; dulu ada lima salinan berkunci teks.
-    pub fn some(v: VmValue) -> VmValue { VmValue::varian("Option", "Some", Some(v)) }
+    pub fn some(v: VmValue) -> VmValue { VmValue::varian_nama(nama_tetap!("Option", "Some"), Some(v)) }
 
     /// `Option::None` sebagai `VmValue`.
-    pub fn none() -> VmValue { VmValue::varian("Option", "None", None) }
+    pub fn none() -> VmValue { VmValue::varian_nama(nama_tetap!("Option", "None"), None) }
 
     /// Nama tipe LENGKAP seperti yang dijawab `typeof` di interpreter.
     pub fn type_name_penuh(&self) -> String {
@@ -373,9 +861,9 @@ impl VmValue {
             VmValue::Map(m) => match &m.label {
                 Label::Dict => "dict".to_string(),
                 Label::Struct(n) => format!("struct:{}", n),
-                Label::Enum { tipe, .. } => format!("enum:{}", tipe),
+                Label::Enum { nama, .. } => format!("enum:{}", nama.tipe),
             },
-            VmValue::Ktor(k) => format!("enum_ctor:{}::{}", k.tipe, k.varian),
+            VmValue::Ktor(k) => format!("enum_ctor:{}::{}", k.nama.tipe, k.nama.varian),
             lain => lain.type_name().to_string(),
         }
     }
@@ -391,6 +879,9 @@ impl VmValue {
             VmValue::Ptr(_)      => "ptr",
             VmValue::ExternFn(_) => "extern_fn",
             VmValue::Float(_)    => "float",
+            VmValue::F32(_)      => "f32",
+            VmValue::F128(_)     => "f128",
+            VmValue::Vektor(v)   => v.lock().unwrap_or_else(|p| p.into_inner()).jenis.nama(),
             VmValue::Str(_)      => "string",
             // Tiga konstanta, bukan `format!`: fungsi ini menjawab `&'static str`.
             VmValue::Canvas(_) => "canvas",
@@ -440,7 +931,11 @@ impl VmValue {
         // tempat kalau Arc-nya unik — `make_mut` menyalin cuma kalau dipegang bersama.
         if let VmValue::Str(mut a) = self {
             use std::fmt::Write;
-            write!(Arc::make_mut(&mut a), "{}", rhs).expect("Display VmValue tidak boleh gagal");
+            // Tampilan teks adalah isinya sendiri: disalin langsung, tanpa mesin `fmt`.
+            match rhs {
+                VmValue::Str(r) => Arc::make_mut(&mut a).push_str(r),
+                _ => write!(Arc::make_mut(&mut a), "{}", rhs).expect("Display VmValue tidak boleh gagal"),
+            }
             return Ok(VmValue::Str(a));
         }
         self.add(rhs)
@@ -455,7 +950,7 @@ impl VmValue {
             (VmValue::Float(a), VmValue::Int(b))   => Ok(VmValue::Float(a + *b as f64)),
             // Array + array = gabung (fitur interpreter sejak Phase 5C).
             (VmValue::Array(a), VmValue::Array(b)) => {
-                let mut isi = a.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let mut isi = a.lock().unwrap_or_else(|p| p.into_inner()).to_vec();
                 isi.extend(b.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned());
                 Ok(VmValue::array(isi))
             }
@@ -545,6 +1040,9 @@ impl VmValue {
             VmValue::Int(n)   => n.checked_neg().map(VmValue::Int)
                 .ok_or_else(crate::interpreter::pesan_neg_min),
             VmValue::Float(f) => Ok(VmValue::Float(-f)),
+            VmValue::F32(f) => Ok(VmValue::F32(-f)),
+            VmValue::F128(f) => Ok(VmValue::F128(crate::f128::neg(*f))),
+            VmValue::Vektor(v) => { let x = v.lock().unwrap_or_else(|p| p.into_inner()).clone(); crate::simd::negasi(&x).map(vektor_vm) }
             _ => Err(crate::interpreter::pesan_op_unary("-", &self.type_name_penuh())),
         }
     }
@@ -604,6 +1102,12 @@ impl VmValue {
             return Err(crate::interpreter::pesan_banding(
                 &self.type_name_penuh(), &rhs.type_name_penuh()));
         }
+        if matches!(self, VmValue::F128(_)) || matches!(rhs, VmValue::F128(_)) {
+            return Ok(urutan_f128(self, rhs) == Some(Some(std::cmp::Ordering::Equal)));
+        }
+        if matches!(self, VmValue::F32(_)) || matches!(rhs, VmValue::F32(_)) {
+            return f32_ke_float(self).vm_eq(&f32_ke_float(rhs));
+        }
         Ok(match (self, rhs) {
             (VmValue::Nil,      VmValue::Nil)       => true,
             // `unit` bukan `nil`: pembandingannya cuma sama dengan unit.
@@ -615,27 +1119,23 @@ impl VmValue {
             (VmValue::Rune(a),  VmValue::Rune(b))   => a == b,
             (VmValue::Ptr(a),   VmValue::Ptr(b))    => a == b,
             (VmValue::Float(a), VmValue::Float(b))  => a == b,
-            (VmValue::Int(a),   VmValue::Float(b))  => (*a as f64) == *b,
-            (VmValue::Float(a), VmValue::Int(b))    => *a == (*b as f64),
+            (VmValue::Int(a),   VmValue::Float(b))  => crate::interpreter::banding_bulat_pecahan(*a, *b) == Some(std::cmp::Ordering::Equal),
+            (VmValue::Float(a), VmValue::Int(b))    => crate::interpreter::banding_bulat_pecahan(*b, *a) == Some(std::cmp::Ordering::Equal),
             (VmValue::Str(a),   VmValue::Str(b))    => a == b,
             // Dua array numerik sama kalau ISINYA sama — sama seperti `Value::Array`,
             // dan bukan sekadar kalau kebetulan berbagi penyimpanan.
             (VmValue::Nd(a),    VmValue::Nd(b))    => a == b,
+            // Satu penyimpanan: dikunci SEKALI (dua kunci = buntu) dan ISINYA dibandingkan — NaN tetap tidak sama.
+            (VmValue::Vektor(a), VmValue::Vektor(b)) if Arc::ptr_eq(a, b) => { let x = a.lock().unwrap_or_else(|p| p.into_inner()); x.sama(&x) }
+            (VmValue::Vektor(a), VmValue::Vektor(b)) => { let x = a.lock().unwrap_or_else(|p| p.into_inner()).clone(); x.sama(&b.lock().unwrap_or_else(|p| p.into_inner())) }
             // Handle dibandingkan lewat IDENTITASNYA, bukan isinya —
             // dua jendela berbeda yang kebetulan menampilkan hal yang sama
             // tetap dua jendela. Aturan yang sama dengan interpreter.
             (VmValue::Canvas(a), VmValue::Canvas(b)) => Arc::ptr_eq(a, b),
-            (VmValue::Array(a), VmValue::Array(b))  => {
-                // Penyimpanan yang SAMA dikunci sekali lalu dibandingkan dengan dirinya: siapa
-                // pemilik penyimpanannya tidak boleh terlihat — `[NaN] == [NaN]` itu `false`.
-                if Arc::ptr_eq(a, b) {
-                    let g = a.lock().unwrap();
-                    return semua_vm_eq(g.iter(), g.iter());
-                }
-                let a = a.lock().unwrap();
-                let b = b.lock().unwrap();
-                a.len() == b.len() && semua_vm_eq(a.iter(), b.iter())?
-            }
+            // Penyimpanan yang SAMA tetap dibandingkan isinya: siapa pemiliknya tidak boleh terlihat —
+            // `[NaN] == [NaN]` itu `false`.
+            (VmValue::Array(a), VmValue::Array(b))  => dengan_dua(a, b, larik_skalar,
+                |a, b| Ok::<_, String>(a.len() == b.len() && semua_vm_eq(a.iter(), b.iter())?))?,
             (VmValue::Tuple(a), VmValue::Tuple(b))  => {
                 let (a, b) = (isi_tuple(a), isi_tuple(b));
                 a.len() == b.len() && semua_vm_eq(a.iter(), b.iter())?
@@ -646,16 +1146,16 @@ impl VmValue {
                     if let Label::Enum { payload: Some(p), .. } = &a.label {
                         if !p.vm_eq(p)? { return Ok(false); }
                     }
-                    let g = a.lock().unwrap();
-                    for v in g.values() { if !v.vm_eq(v)? { return Ok(false); } }
-                    return Ok(true);
+                    return dengan_dua(&a.isi, &b.isi, peta_skalar, |g, _| {
+                        for v in g.values() { if !v.vm_eq(v)? { return Ok(false); } }
+                        Ok(true)
+                    });
                 }
                 let label_sama = match (&a.label, &b.label) {
                     (Label::Dict, Label::Dict) => true,
                     (Label::Struct(x), Label::Struct(y)) => x == y,
-                    (Label::Enum { tipe: t1, varian: v1, payload: p1 },
-                     Label::Enum { tipe: t2, varian: v2, payload: p2 }) =>
-                        t1 == t2 && v1 == v2 && match (p1, p2) {
+                    (Label::Enum { nama: n1, payload: p1 }, Label::Enum { nama: n2, payload: p2 }) =>
+                        std::ptr::eq(*n1, *n2) && match (p1, p2) {
                             (Some(x), Some(y)) => x.vm_eq(y)?,
                             (None, None) => true,
                             _ => false,
@@ -663,24 +1163,24 @@ impl VmValue {
                     _ => false,
                 };
                 if !label_sama { return Ok(false); }
-                let ga = a.lock().unwrap();
-                let gb = b.lock().unwrap();
-                if ga.len() != gb.len() { return Ok(false); }
-                let mut sama = true;
-                for (k, v) in ga.iter() {
-                    match gb.get(k) {
-                        Some(other) if v.vm_eq(other)? => {}
-                        _ => { sama = false; break; }
+                dengan_dua(&a.isi, &b.isi, peta_skalar, |ga, gb| {
+                    if ga.len() != gb.len() { return Ok::<_, String>(false); }
+                    for (k, v) in ga.iter() {
+                        match gb.get(k) {
+                            Some(other) if v.vm_eq(other)? => {}
+                            _ => return Ok(false),
+                        }
                     }
-                }
-                sama
+                    Ok(true)
+                })?
             }
             (VmValue::Channel(a), VmValue::Channel(b)) => a.sama(b),
             (VmValue::Sinkron(a), VmValue::Sinkron(b)) => a.sama(b),
             (VmValue::Asing(a), VmValue::Asing(b)) => a.sama(b),
             // Membandingkan binding = membandingkan nilai yang disimpannya.
-            (VmValue::Cell(a), _) => a.lock().unwrap_or_else(|p| p.into_inner()).vm_eq(rhs)?,
-            (_, VmValue::Cell(b)) => self.vm_eq(&b.lock().unwrap_or_else(|p| p.into_inner()))?,
+            // Isinya diambil dulu: kunci sel tidak dipegang selama sisi lain (bisa sel yang sama) dibandingkan.
+            (VmValue::Cell(a), _) => { let v = a.lock().unwrap_or_else(|p| p.into_inner()).clone(); v.vm_eq(rhs)? }
+            (_, VmValue::Cell(b)) => { let v = b.lock().unwrap_or_else(|p| p.into_inner()).clone(); self.vm_eq(&v)? }
             _ => false,
         })
     }
@@ -701,23 +1201,27 @@ impl VmValue {
         let r = match (self, rhs) {
             (VmValue::Int(a),   VmValue::Int(b))   => Some(a.cmp(b)),
             (VmValue::Float(a), VmValue::Float(b)) => a.partial_cmp(b),
-            (VmValue::Int(a),   VmValue::Float(b)) => (*a as f64).partial_cmp(b),
-            (VmValue::Float(a), VmValue::Int(b))   => a.partial_cmp(&(*b as f64)),
+            (VmValue::F128(_), _) | (_, VmValue::F128(_)) if urutan_f128(self, rhs).is_some() => {
+                urutan_f128(self, rhs).expect("diperiksa")
+            }
+            (VmValue::Int(a),   VmValue::Float(b)) => crate::interpreter::banding_bulat_pecahan(*a, *b),
+            (VmValue::Float(a), VmValue::Int(b))   => crate::interpreter::banding_bulat_pecahan(*b, *a).map(|o| o.reverse()),
             (VmValue::Str(a),   VmValue::Str(b))   => Some(a.as_str().cmp(b.as_str())),
             (VmValue::Rune(a),  VmValue::Rune(b))  => Some(a.cmp(b)),
-            (VmValue::Array(x), VmValue::Array(y)) => {
-                // Penyimpanan yang sama dikunci SEKALI: mengunci Mutex yang sama dua kali
-                // menggantung selamanya.
-                if Arc::ptr_eq(x, y) {
-                    let g = x.lock().unwrap_or_else(|p| p.into_inner());
-                    banding_leksikografis(&g, &g)?
-                } else {
-                    let (xa, ya) = (x.lock().unwrap_or_else(|p| p.into_inner()),
-                                    y.lock().unwrap_or_else(|p| p.into_inner()));
-                    banding_leksikografis(&xa, &ya)?
+            (VmValue::Array(x), VmValue::Array(y)) => dengan_dua(x, y, larik_skalar, |xa, ya| banding_leksikografis(xa, ya))?,
+            (VmValue::Tuple(x), VmValue::Tuple(y)) => banding_leksikografis(&isi_tuple(x), &isi_tuple(y))?,
+            // `Option` seperti Rust: `None` < `Some`, lalu isinya (keputusan pemilik 2026-12-02).
+            (VmValue::Map(_), VmValue::Map(_)) if opsi(self).is_some() && opsi(rhs).is_some() => {
+                match (opsi(self).flatten(), opsi(rhs).flatten()) {
+                    // Isi yang tak sebanding (termasuk NaN) membatalkan pembandingan, seperti elemen tuple.
+                    (Some(x), Some(y)) => match crate::stdlib::koleksi::cmp_vm(x, y) {
+                        Some(o) => Some(o),
+                        None => return Err(crate::interpreter::pesan_banding(
+                            x.type_name_penuh().as_str(), y.type_name_penuh().as_str())),
+                    },
+                    (x, y) => Some(x.is_some().cmp(&y.is_some())),
                 }
             }
-            (VmValue::Tuple(x), VmValue::Tuple(y)) => banding_leksikografis(&isi_tuple(x), &isi_tuple(y))?,
             _ => return Err(crate::interpreter::pesan_banding(
                 self.type_name_penuh().as_str(), rhs.type_name_penuh().as_str())),
         };
@@ -766,13 +1270,23 @@ pub fn posisi_vm_eq<'a>(
 /// `any` versi boleh-gagal, sisi VM.
 /// `posisi_vm_eq` atas array milik penunjuk, tanpa menyalin seluruh isinya: kunci diambil sebentar per
 /// elemen (bukan selama `vm_eq`, yang bisa mengunci array yang sama — `arr::index_of(a, a)`).
-pub fn posisi_vm_eq_di(v: &std::sync::Mutex<Vec<VmValue>>, t: &VmValue) -> Result<Option<usize>, String> {
+pub fn posisi_vm_eq_di(v: &std::sync::Mutex<Larik>, t: &VmValue) -> Result<Option<usize>, String> {
     let mut i = 0;
     loop {
         let Some(e) = v.lock().unwrap_or_else(|p| p.into_inner()).get(i).cloned() else { return Ok(None) };
         if e.vm_eq(t)? { return Ok(Some(i)); }
         i += 1;
     }
+}
+
+/// Jalan cepat `unique`/`union`/`intersect`/`difference` (`interpreter::himpunan_cepat`), kunci yang sama dengan interpreter.
+pub fn himpunan_vm<'a>(a: impl Iterator<Item = &'a VmValue> + Clone, saring: Option<(&'a [VmValue], bool)>) -> Option<VmValue> {
+    use crate::interpreter::KunciNilai;
+    crate::interpreter::himpunan_cepat(a, saring, |v| match v {
+        VmValue::Int(n) => Some(KunciNilai::Bulat(*n)),
+        VmValue::Str(s) => Some(KunciNilai::Teks(s)),
+        _ => None,
+    }).map(|r| VmValue::array(r.into_iter().cloned().collect()))
 }
 
 pub fn ada_vm_eq<'a>(
@@ -801,6 +1315,9 @@ impl fmt::Display for VmValue {
                 if n.fract() == 0.0 && n.is_finite() { write!(f, "{:.1}", n) }
                 else { write!(f, "{}", n) }
             }
+            VmValue::F32(n)       => f.write_str(&crate::json_inti::tampil_f32(*n)),
+            VmValue::F128(n)      => f.write_str(&crate::f128::tampil(*n)),
+            VmValue::Vektor(v)    => write!(f, "{}", v.lock().unwrap_or_else(|p| p.into_inner())),
             VmValue::Str(s)       => write!(f, "{}", s),
             VmValue::Nd(a)        => write!(f, "{}", a),
             VmValue::Canvas(c)    => {
@@ -824,13 +1341,13 @@ impl fmt::Display for VmValue {
             // Map dipakai VM untuk tiga hal sekaligus; jenisnya dibaca dari labelnya.
             VmValue::Map(m)       => match &m.label {
                 // Enum: `Tipe::Varian` atau `Tipe::Varian(payload)`.
-                Label::Enum { tipe, varian, payload } => match payload {
-                    Some(p) => write!(f, "{}::{}({})", crate::ruang_tipe::bersih(tipe), varian, p),
-                    None    => write!(f, "{}::{}", crate::ruang_tipe::bersih(tipe), varian),
+                Label::Enum { nama, payload } => match payload {
+                    Some(p) => write!(f, "{}::{}({})", crate::ruang_tipe::bersih(&nama.tipe), nama.varian, p),
+                    None    => write!(f, "{}::{}", crate::ruang_tipe::bersih(&nama.tipe), nama.varian),
                 },
                 label => {
                     let g = m.lock().unwrap();
-                    let mut kunci: Vec<&String> = g.keys().collect();
+                    let mut kunci: Vec<&String> = g.keys().map(|k| &**k).collect();
                     kunci.sort();
                     // Struct punya nama tipe; dict biasa diberi awalan `dict`.
                     let awalan = match label { Label::Struct(n) => n.as_ref(), _ => "dict" };
@@ -859,7 +1376,7 @@ impl fmt::Display for VmValue {
             VmValue::Sinkron(p)    => write!(f, "{}", p.tampil()),
             VmValue::Asing(a)      => write!(f, "{}", a.tampil()),
             VmValue::Cell(c)       => write!(f, "{}", c.lock().unwrap_or_else(|p| p.into_inner())),
-            VmValue::Ktor(k)       => write!(f, "<ctor {}::{}>", crate::ruang_tipe::bersih(&k.tipe), k.varian),
+            VmValue::Ktor(k)       => write!(f, "<ctor {}::{}>", crate::ruang_tipe::bersih(&k.nama.tipe), k.nama.varian),
         }
     }
 }
@@ -873,3 +1390,45 @@ impl From<f64>    for VmValue { fn from(v: f64)    -> Self { VmValue::Float(v) }
 impl From<usize>  for VmValue { fn from(v: usize)  -> Self { VmValue::Int(v as i128) } }
 impl From<String> for VmValue { fn from(v: String) -> Self { VmValue::str(v) } }
 impl From<&str>   for VmValue { fn from(v: &str)   -> Self { VmValue::str(v) } }
+
+/// `b[..n]` ASCII (`0 < n <= b.len()`), delapan byte sekali baca; ekornya jendela delapan byte yang berakhir
+/// di `n` (bertumpang dengan yang sudah diperiksa), atau awal teks bertopeng kalau `n < 8`.
+#[inline(always)]
+pub fn prefiks_ascii(b: &[u8], n: usize) -> bool {
+    const M: u64 = 0x8080_8080_8080_8080;
+    let kata = |k: usize| u64::from_le_bytes(b[k..k + 8].try_into().unwrap());
+    if b.len() < 8 { return b[..n].iter().all(|&c| c < 0x80); }
+    if n < 8 { return kata(0) & (M >> (8 * (8 - n))) == 0; }
+    let mut k = 0;
+    while k + 8 < n { if kata(k) & M != 0 { return false; } k += 8; }
+    kata(n - 8) & M == 0
+}
+
+/// Banyaknya karakter `s` (`len` teks). Teks pendek ASCII lewat `prefiks_ascii`: `chars().count()` di bawah
+/// 32 byte menghitung per byte; yang panjang sudah per kata.
+#[inline]
+pub fn jumlah_karakter(s: &str) -> usize {
+    let b = s.as_bytes();
+    if b.len() < 32 && (b.is_empty() || prefiks_ascii(b, b.len())) { b.len() } else { s.chars().count() }
+}
+
+/// `Option` sebagai `Some(isi)`/`None` di dalam `Some(..)`; `None` kalau bukan `Option` sama sekali.
+pub(crate) fn opsi(v: &VmValue) -> Option<Option<&VmValue>> {
+    match v.bagian_enum() {
+        Some(("Option", "Some", Some(p))) => Some(Some(p)),
+        Some(("Option", "None", None)) => Some(None),
+        _ => None,
+    }
+}
+
+thread_local! {
+    /// Teks kecil milik tunggal yang sudah dilepas kode JIT (`jit::lambat::buang`), untuk dipakai ulang kotak `Arc`
+    /// (dan buffernya, oleh `jit::lambat::tambah_kanan`) tanpa alokasi. Berbatas `CADANGAN_TEKS_MAKS` dan ukurannya.
+    pub(crate) static CADANGAN_TEKS: std::cell::RefCell<Vec<Arc<String>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Paling banyak isi `CADANGAN_TEKS`, dan kapasitas teks terbesar yang disimpan (yang lebih besar dilepas biasa).
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) const CADANGAN_TEKS_MAKS: usize = 16;
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) const CADANGAN_TEKS_BYTE: usize = 256;

@@ -14,9 +14,20 @@ fn panggilan_ffi(e: &Expr) -> bool {
         Expr::Method { obj, method, args, .. } if args.is_empty() && method == "unwrap" => &**obj,
         lain => lain,
     };
-    let Expr::Call { func, .. } = e else { return false };
+    let Expr::Call { func, args, .. } = e else { return false };
     let Expr::PathExpr { segments, .. } = &**func else { return false };
-    segments.len() >= 2 && NS_FFI.contains(&segments[segments.len() - 2].as_str())
+    // Argumen harus literal semua: hasil `py::id(h)` bisa berupa kotak titipan `h` sendiri, jadi melepasnya
+    // membebaskan milik orang lain (UAF, dua kali lepas — AGI-20261120-12). Ragu = tidak dilepas (cuma bocor).
+    segments.len() == 2 && NS_FFI.contains(&segments[0].as_str()) && args.iter().all(literal_saja)
+}
+
+fn literal_saja(e: &Expr) -> bool {
+    match e {
+        Expr::Literal(..) => true,
+        Expr::Array { elems, .. } | Expr::Tuple { elems, .. } => elems.iter().all(literal_saja),
+        Expr::Unary { expr, .. } => literal_saja(expr),
+        _ => false,
+    }
 }
 
 fn bawaan_baca(e: &Expr) -> bool {
@@ -61,8 +72,23 @@ fn panggilan_ffi_kepala(func: &Expr) -> bool {
 }
 
 fn ganti_blok(b: &mut Block, h: &str) {
+    // Blok yang mendeklarasikan `wok`/`str`/.. sendiri (`fn wok(x)` di blok anak): nama itu bukan bawaan di sana,
+    // jadi kemunculan `h` di dalamnya tidak diganti — terhitung menyebut, tidak dilepas (AGI-20261203-04).
+    if b.stmts.iter().any(membayangi_bawaan) { return; }
     for s in b.stmts.iter_mut() { ganti_s(s, h); }
     if let Some(t) = b.tail.as_deref_mut() { ganti_e(t, h); }
+}
+
+fn membayangi_bawaan(s: &Stmt) -> bool {
+    let bawaan = |n: &str| matches!(n, "wok" | "wok_" | "str" | "typeof");
+    match s {
+        Stmt::Fn(f) => bawaan(&f.name),
+        Stmt::Let(l) => super::isi_pasti::pola_mengikat_salah_satu(&l.pattern, &["wok", "wok_", "str", "typeof"]),
+        Stmt::Var(v) => bawaan(&v.name),
+        Stmt::Const(c) => bawaan(&c.name),
+        Stmt::ShortDecl(d) => d.names.iter().any(|n| bawaan(n)),
+        _ => false,
+    }
 }
 
 fn ganti_s(s: &mut Stmt, h: &str) {
@@ -76,7 +102,10 @@ fn ganti_s(s: &mut Stmt, h: &str) {
         Stmt::If(i) => ganti_if(i, h),
         Stmt::While(w) => { ganti_e(&mut w.cond, h); ganti_blok(&mut w.body, h); }
         Stmt::Loop(l) => ganti_blok(&mut l.body, h),
-        Stmt::For(ForStmt::Range { iter, body, .. }) => { ganti_e(iter, h); ganti_blok(body, h); }
+        Stmt::For(ForStmt::Range { iter, body, vars, .. }) => {
+            ganti_e(iter, h);
+            if !vars.iter().any(|v| matches!(v.as_str(), "wok" | "wok_" | "str" | "typeof")) { ganti_blok(body, h); }
+        }
         _ => {}
     }
 }
@@ -94,11 +123,58 @@ pub(crate) fn calon_lepas(s: &Stmt, sesudah: &[Stmt], ekor: Option<&Expr>) -> Op
     (!disebut.contains(name)).then(|| name.clone())
 }
 
+/// Sisa blok (`sesudah`, `ekor`) tidak menyebut `r` selain `r[1]`/`r.1`. Bentuk yang tidak dikenal penggantinya
+/// tetap terhitung menyebut `r` — kalau ragu, tidak ada yang dipindah.
+pub(crate) fn cuma_bagian_kedua(sesudah: &[Stmt], ekor: Option<&Expr>, r: &str) -> bool {
+    fn g(e: &mut Expr, r: &str) {
+        let kedua = |x: &Expr| match x {
+            Expr::Index { obj, idx, .. } => matches!(&**obj, Expr::Ident(n, _) if n == r)
+                && matches!(&**idx, Expr::Literal(LitKind::Int(1, _), _)),
+            Expr::Field { obj, field, .. } => matches!(&**obj, Expr::Ident(n, _) if n == r) && field == "1",
+            _ => false,
+        };
+        if kedua(e) { *e = kosong(); return; }
+        match e {
+            Expr::Call { func, args, .. } => { g(func, r); for a in args.iter_mut() { g(a, r); } }
+            Expr::Method { obj, args, .. } => { g(obj, r); for a in args.iter_mut() { g(a, r); } }
+            Expr::Field { obj, .. } | Expr::Unary { expr: obj, .. } => g(obj, r),
+            Expr::Index { obj, idx, .. } => { g(obj, r); g(idx, r); }
+            Expr::Binary { lhs, rhs, .. } => { g(lhs, r); g(rhs, r); }
+            Expr::Ternary { cond, then, else_, .. } => { g(cond, r); g(then, r); g(else_, r); }
+            _ => {}
+        }
+    }
+    fn s(st: &mut Stmt, r: &str) {
+        match st {
+            Stmt::Expr(e) => g(e, r),
+            Stmt::Let(l) => g(&mut l.init, r),
+            Stmt::Var(v) => if let Some(i) = v.init.as_deref_mut() { g(i, r) },
+            Stmt::Assign(a) => for v in a.values.iter_mut() { g(v, r) },
+            _ => {}
+        }
+    }
+    let mut sisa: Vec<Stmt> = sesudah.to_vec();
+    for st in sisa.iter_mut() { s(st, r); }
+    let mut ekor = ekor.cloned();
+    if let Some(e) = ekor.as_mut() { g(e, r); }
+    let b = Block { stmts: sisa, tail: ekor.map(Box::new), span: crate::lexer::Span::dummy() };
+    let mut disebut = std::collections::HashSet::new();
+    crate::interpreter::capture::kumpul_nama_blok(&b, &mut disebut);
+    !disebut.contains(r)
+}
+
 impl super::codegen::Codegen {
     /// `calon` (nama dari `calon_lepas`) dicatat kalau lokalnya memang nilai bertag milik fungsi ini.
     pub(crate) fn catat_lepas(&self, calon: Option<String>, lepas: &mut Vec<(String, String)>) {
         let Some(n) = calon else { return };
         if self.tangkapan.contains(&n) { return; }
+        // Analisisnya mencocokkan NAMA (`py::`, `str`, `wok`): kalau program membayanginya dengan modul atau fungsi
+        // sendiri, nama itu tidak lagi berarti bawaan, jadi tidak ada yang dilepas (AGI-20261120-12).
+        if NS_FFI.iter().any(|ns| self.unit_alias(ns).is_some())
+            // Juga `fn` bersarang, lokal, dan `var` modul bernama sama (AGI-20261202-11).
+            || ["wok", "wok_", "str", "typeof"].iter().any(|f| self.tables.functions.contains_key(&self.k(f))
+                || self.cari_fn_bersarang(f).is_some() || self.lookup_local(f).is_some()
+                || self.var_global.contains_key(&self.k(f))) { return; }
         if let Some((slot, super::types::JrgType::Any)) = self.lookup_local(&n) { lepas.push((n, slot)); }
     }
 

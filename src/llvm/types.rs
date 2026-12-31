@@ -13,6 +13,9 @@ pub enum JrgType {
     I8, I16, I32, I64, I128,
     U8, U16, U32, U64, U128,
     F32, F64,
+    /// Pecahan 128 bit (`JRG_F128=1`, P4.3): `fp128` di IR, tapi TIDAK `is_float()` — tiap operasinya panggilan
+    /// `@jrg_f128_*_p` atas penunjuk (`codegen_f128`), jadi tidak pernah `fadd fp128` atau libgcc.
+    F128,
     /// Satu Unicode scalar.
     Rune,
     /// `nil` — nilai tunggal berukuran nol.
@@ -44,9 +47,13 @@ pub enum JrgType {
     Masa(Box<JrgType>, bool),
     /// Pegangan `Atomic` (`false`) atau `Mutex` (`true`): penunjuk ke keadaannya di heap.
     Sinkron(bool),
+    /// Pointer mentah dari `x as *const T`/`*mut T`/`raw<T>`: alamatnya sebagai `i64`, bukan nol (alamat 0 jadi `nil`).
+    Alamat,
     /// Field yang menutup siklus tipe rekursif (`enum L { Isi(int, L) }`): penunjuk ke salinan
     /// MILIKNYA di heap. Cuma ada di tata letak; `load_place`/`get_field_place` membukanya.
     Kotak(Box<JrgType>),
+    /// Vektor SIMD (`JRG_SIMD=1`, P3a) bernama `f32x4` dst.: `<N x T>` LLVM; jenisnya di `crate::simd::SEMUA`.
+    Vektor(&'static str),
     /// Return type of an expression that never produces a value because
     /// every path panics/returns/breaks (e.g. the body of `Err(...)?`'s
     /// early-return arm). Unifies with anything.
@@ -54,6 +61,31 @@ pub enum JrgType {
 }
 
 impl JrgType {
+    /// `int` milik pemakai (anotasi `int`, literal bulat tanpa konteks): SATU sumber kebenaran.
+    /// Bukan lebar mesin — panjang, indeks dan ukuran tetap `i64` (`dokumentasi/src/llvm/rencana-int-bawaan.md`).
+    pub const fn int_bawaan() -> JrgType { JrgType::I64 }
+    /// Penerjemah label literal bulat di AST ke tipe backend ini.
+    pub const fn dari_label(l: crate::parser::LabelBulat) -> JrgType {
+        match l { crate::parser::LabelBulat::Bawaan => JrgType::int_bawaan() }
+    }
+    /// Pecahan milik pemakai yang tidak menulis lebarnya: literal, nama `float`, `math::PI`, sasaran konversi
+    /// (rencana pecahan P1). `JrgType::F64` tertulis berarti `f64` KONKRET (payload `TAG_FLOAT`, ABI runtime, intrinsik).
+    pub const fn pecahan_bawaan() -> JrgType { JrgType::F64 }
+
+    /// Lebar mesin: panjang, indeks, ukuran, hitungan, isi pengganti. Tetap `i64` apa pun `int_bawaan()`.
+    pub const fn lebar_mesin() -> JrgType { JrgType::I64 }
+    /// Teks IR `int_bawaan()` untuk string format (`forget`: tidak ada destruktor di konteks konstanta).
+    pub const INT_LL: &'static str = { let t = JrgType::int_bawaan(); let s = t.ll_bulat(); std::mem::forget(t); s };
+    /// Nama tipe LLVM sebuah bulat sebagai `&'static str`.
+    pub const fn ll_bulat(&self) -> &'static str {
+        match self {
+            JrgType::I8 | JrgType::U8 => "i8", JrgType::I16 | JrgType::U16 => "i16",
+            JrgType::I32 | JrgType::U32 => "i32", JrgType::I64 | JrgType::U64 => "i64",
+            JrgType::I128 | JrgType::U128 => "i128",
+            _ => panic!("ll_bulat atas bukan bulat"),
+        }
+    }
+
     pub fn is_int(&self) -> bool {
         matches!(self, JrgType::I8 | JrgType::I16 | JrgType::I32 | JrgType::I64 | JrgType::I128
                      | JrgType::U8 | JrgType::U16 | JrgType::U32 | JrgType::U64 | JrgType::U128)
@@ -97,6 +129,7 @@ impl JrgType {
             JrgType::I128| JrgType::U128 => "i128".to_string(),
             JrgType::F32 => "float".to_string(),
             JrgType::F64 => "double".to_string(),
+            JrgType::F128 => "fp128".to_string(),
             // Representasi sama dengan i32; yang beda cuma perilakunya.
             JrgType::Rune => "i32".to_string(),
             // Berukuran nol, sama seperti Unit — tidak ada bit untuk disimpan.
@@ -118,6 +151,8 @@ impl JrgType {
             JrgType::Enum(name)   => format!("%\"{}\"", name),
             JrgType::Fn(..) => "%JrgFn".to_string(),
             JrgType::Chan(_) | JrgType::Masa(..) | JrgType::Sinkron(_) | JrgType::Kotak(_) => "ptr".to_string(),
+            JrgType::Alamat => "i64".to_string(),
+            JrgType::Vektor(n) => vektor_llvm(n),
             JrgType::Never => "void".to_string(),
         }
     }
@@ -149,7 +184,7 @@ impl JrgType {
             JrgType::I32 => "i32".into(), JrgType::I64 => "i64".into(), JrgType::I128 => "i128".into(),
             JrgType::U8 => "u8".into(),  JrgType::U16 => "u16".into(),
             JrgType::U32 => "u32".into(), JrgType::U64 => "u64".into(), JrgType::U128 => "u128".into(),
-            JrgType::F32 => "f32".into(), JrgType::F64 => "f64".into(),
+            JrgType::F32 => "f32".into(), JrgType::F64 => "f64".into(), JrgType::F128 => "f128".into(),
             JrgType::Rune => "rune".into(),
             JrgType::Nil => "nil".into(),
             JrgType::Unit => "unit".into(),
@@ -169,20 +204,23 @@ impl JrgType {
             JrgType::Chan(e) => format!("chan${}", e.mangle_frag()),
             JrgType::Masa(e, _) => format!("masa${}", e.mangle_frag()),
             JrgType::Sinkron(k) => if *k { "kunci".into() } else { "atom".into() },
+            JrgType::Alamat => "alamat".into(),
             JrgType::Kotak(t) => format!("kotak${}", t.mangle_frag()),
+            JrgType::Vektor(n) => (*n).into(),
             JrgType::Never => "never".into(),
         }
     }
 
     pub fn display_name(&self) -> String {
         match self {
+            // `int` adalah nama yang ditulis pemakai untuk `int_bawaan()`; lebarnya cuma rincian di sini.
+            t if *t == JrgType::int_bawaan() => "int".into(),
             JrgType::Bool => "bool".into(),
             JrgType::I8 => "i8".into(), JrgType::I16 => "i16".into(), JrgType::I32 => "i32".into(),
-            // `int`/`float` adalah nama yang ditulis pemakai; `i64`/`f64` cuma lebarnya di sini.
-            JrgType::I64 => "int".into(), JrgType::I128 => "i128".into(),
+            JrgType::I64 => "i64".into(), JrgType::I128 => "i128".into(),
             JrgType::U8 => "u8".into(), JrgType::U16 => "u16".into(), JrgType::U32 => "u32".into(),
             JrgType::U64 => "u64".into(), JrgType::U128 => "u128".into(),
-            JrgType::F32 => "f32".into(), JrgType::F64 => "float".into(),
+            JrgType::F32 => "f32".into(), JrgType::F64 => "float".into(), JrgType::F128 => "f128".into(),
             JrgType::Rune => "rune".into(),
             JrgType::Nil => "nil".into(),
             JrgType::Unit => "()".into(),
@@ -201,7 +239,9 @@ impl JrgType {
             JrgType::Chan(e) => format!("chan<{}>", e.display_name()),
             JrgType::Masa(e, t) => format!("{}<{}>", if *t { "Task" } else { "Future" }, e.display_name()),
             JrgType::Sinkron(k) => if *k { "Mutex".into() } else { "Atomic".into() },
+            JrgType::Alamat => "ptr".into(),
             JrgType::Kotak(t) => t.display_name(),
+            JrgType::Vektor(n) => (*n).into(),
             JrgType::Never => "!".into(),
         }
     }
@@ -216,7 +256,10 @@ impl JrgType {
             JrgType::I8 | JrgType::I16 | JrgType::I32 | JrgType::I64 | JrgType::I128
             | JrgType::U8 | JrgType::U16 | JrgType::U32 | JrgType::U64 | JrgType::U128
                 => "int".into(),
+            // Keputusan pemilik (rencana pecahan): `f32` tertulis menjawab `f32`, `float` tetap untuk `f64`.
+            JrgType::F32 if crate::interpreter::konversi::f32_sungguhan() => "f32".into(),
             JrgType::F32 | JrgType::F64 => "float".into(),
+            JrgType::F128 => "f128".into(),
             JrgType::Rune => "rune".into(),
             JrgType::Nil => "nil".into(),
             JrgType::Str => "string".into(),
@@ -230,15 +273,18 @@ impl JrgType {
             // dijawab acuannya.
             JrgType::DictCampur(_) => "dict".into(),
             JrgType::Tuple(_) => "tuple".into(),
-            JrgType::Struct(n) => format!("struct:{}", super::generik::dasar(n)),
+            JrgType::Struct(n) if n == super::codegen_kanvas::LABEL_KANVAS => "canvas".into(),
+            JrgType::Struct(n) => format!("struct:{}", crate::ruang_tipe::bersih(super::generik::dasar(n))),
             // Nama SUMBERNYA, bukan nama termangel: `Option<int>` di backend ini bernama
             // `Option$i64`, tapi `typeof` menjawab sesuatu yang dibaca program — dan …
-            JrgType::Enum(n) => format!("enum:{}", n.split('$').next().unwrap_or(n)),
+            JrgType::Enum(n) => format!("enum:{}", crate::ruang_tipe::bersih(n.split('$').next().unwrap_or(n))),
             JrgType::Fn(..) => "function".into(),
             JrgType::Chan(_) => "channel".into(),
             JrgType::Masa(_, t) => if *t { "struct:Task".into() } else { "struct:Future".into() },
             JrgType::Sinkron(k) => if *k { "mutex".into() } else { "atomic".into() },
+            JrgType::Alamat => "ptr".into(),
             JrgType::Kotak(t) => t.nama_typeof(),
+            JrgType::Vektor(n) => (*n).into(),
             JrgType::Never => "unit".into(),
         }
     }
@@ -359,6 +405,17 @@ impl EnumLayout {
 
 // ─── Type table: size/align + registry of every concrete struct/enum ──────
 
+thread_local! {
+    /// Instans generik yang ukurannya ditanyakan sebelum terdaftar: jawabannya karangan (#1725).
+    static HILANG: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(Default::default());
+}
+
+fn hilang(nama: &str) {
+    if nama.contains('$') { HILANG.with(|h| { h.borrow_mut().insert(nama.to_string()); }); }
+}
+
+pub(crate) fn ambil_hilang() -> std::collections::HashSet<String> { HILANG.with(|h| std::mem::take(&mut *h.borrow_mut())) }
+
 #[derive(Clone)]
 pub struct TypeTable {
     pub structs: HashMap<String, StructLayout>,
@@ -366,11 +423,13 @@ pub struct TypeTable {
     /// Emission order for `%Name = type {...}` declarations — later entries may
     /// reference earlier ones (opaque `ptr` means this almost never actually …
     pub emit_order: Vec<String>,
+    /// Lebar penunjuk sasaran dalam byte: 8, atau 4 di wasm32 (`CodegenOptions::ptr32`).
+    pub lebar_ptr: u64,
 }
 
 impl TypeTable {
     pub fn new() -> Self {
-        TypeTable { structs: HashMap::new(), enums: HashMap::new(), emit_order: Vec::new() }
+        TypeTable { structs: HashMap::new(), enums: HashMap::new(), emit_order: Vec::new(), lebar_ptr: 8 }
     }
 
     pub fn register_struct(&mut self, layout: StructLayout) {
@@ -487,6 +546,7 @@ impl TypeTable {
             JrgType::I128 | JrgType::U128 => 16,
             JrgType::F32 => 4,
             JrgType::F64 => 8,
+            JrgType::F128 => 16,
             JrgType::Str | JrgType::Slice(_) | JrgType::Dict(_) => 16,
             // `{ i32 tag, [2 x i64] muatan }`: tag di 0, muatan di 8
             // (dijajarkan 8 supaya `%JrgStr`/`%JrgSlice`/`%JrgDict` yang
@@ -506,21 +566,22 @@ impl TypeTable {
                         let tys: Vec<JrgType> = s.fields.iter().map(|(_, t)| t.clone()).collect();
                         self.layout_seq(&tys).0
                     }
-                    None => 0,
+                    None => { hilang(name); 0 }
                 }
             }
-            JrgType::Enum(name) => {
-                match self.enums.get(name) {
-                    Some(e) => {
-                        let tag = 4u64;
-                        let pad = round_up(tag, e.payload_align.max(1));
-                        round_up(pad + e.payload_bytes, e.payload_align.max(4))
-                    }
-                    None => 4,
-                }
-            }
-            JrgType::Fn(..) => 16,
-            JrgType::Chan(_) | JrgType::Masa(..) | JrgType::Sinkron(_) | JrgType::Kotak(_) => 8,
+            // Cermin `llvm_struct_def`: `{ i32, [n x i64|i128] }`, muatan mulai di satu elemen blob. Dulu dari
+            // perataan muatan sendiri, jadi `Option<bool>`/`Option<i32>` (dan penunjuk di wasm32) terhitung 8 byte
+            // padahal 16: larik dan kotaknya ditulis melewati tempatnya.
+            JrgType::Enum(name) => match self.enums.get(name) {
+                Some(e) if e.blob_len() > 0 => e.blob_elem_size() * (1 + e.blob_len()),
+                Some(_) => 4,
+                None => { hilang(name); 4 }
+            },
+            // `{ ptr, ptr }` dan penunjuk telanjang: ikut lebar penunjuk sasaran.
+            JrgType::Fn(..) => 2 * self.lebar_ptr,
+            JrgType::Chan(_) | JrgType::Masa(..) | JrgType::Sinkron(_) | JrgType::Kotak(_) => self.lebar_ptr,
+            JrgType::Alamat => 8,
+            JrgType::Vektor(n) => vektor_ukuran(n),
             JrgType::Never => 0,
         }
     }
@@ -535,6 +596,7 @@ impl TypeTable {
             JrgType::I128 | JrgType::U128 => 16,
             JrgType::F32 => 4,
             JrgType::F64 => 8,
+            JrgType::F128 => 16,
             JrgType::Str | JrgType::Slice(_) | JrgType::Dict(_) => 8,
             JrgType::Any | JrgType::DictCampur(_) => 8,
             JrgType::Array(elem, _) => self.alignof(elem),
@@ -544,20 +606,32 @@ impl TypeTable {
                     let tys: Vec<JrgType> = s.fields.iter().map(|(_, t)| t.clone()).collect();
                     self.layout_seq(&tys).1
                 }
-                None => 1,
+                None => { hilang(name); 1 }
             },
             JrgType::Enum(name) => match self.enums.get(name) {
-                Some(e) => e.payload_align.max(4),
-                None => 4,
+                Some(e) if e.blob_len() > 0 => e.blob_elem_size(),
+                Some(_) => 4,
+                None => { hilang(name); 4 }
             },
-            JrgType::Fn(..) => 8,
-            JrgType::Chan(_) | JrgType::Masa(..) | JrgType::Sinkron(_) | JrgType::Kotak(_) => 8,
+            JrgType::Fn(..) => self.lebar_ptr,
+            JrgType::Chan(_) | JrgType::Masa(..) | JrgType::Sinkron(_) | JrgType::Kotak(_) => self.lebar_ptr,
+            JrgType::Alamat => 8,
+            JrgType::Vektor(n) => vektor_ukuran(n),
             JrgType::Never => 1,
         }
     }
 
     /// Returns (total_size, max_align) for a sequence of fields laid out
     /// one after another with natural alignment padding.
+    /// Ofset byte tiap anggota deretan yang tata letaknya `layout_seq`.
+    pub(crate) fn ofset(&self, tys: &[JrgType]) -> Vec<u64> {
+        (0..tys.len()).map(|i| round_up(self.ujung(&tys[..i]), self.alignof(&tys[i]).max(1))).collect()
+    }
+
+    fn ujung(&self, tys: &[JrgType]) -> u64 {
+        tys.iter().fold(0, |o, t| round_up(o, self.alignof(t).max(1)) + self.sizeof(t))
+    }
+
     fn layout_seq(&self, tys: &[JrgType]) -> (u64, u64) {
         let mut offset = 0u64;
         let mut max_align = 1u64;
@@ -575,4 +649,88 @@ impl TypeTable {
 fn round_up(v: u64, align: u64) -> u64 {
     if align == 0 { return v; }
     (v + align - 1) / align * align
+}
+
+#[cfg(test)]
+mod uji_int_bawaan {
+    /// `JrgType::I64` tertulis cuma untuk tipe `i64` KONKRET (pola, tabel lebar); int milik pemakai lewat
+    /// `int_bawaan()`, panjang/indeks/ABI runtime lewat `lebar_mesin()`. Situs baru harus memilih salah satunya.
+    #[test]
+    fn i64_tertulis_cuma_di_daftar_izin() {
+        let izin: &[(&str, usize)] = &[
+            ("codegen.rs", 1), ("codegen_any.rs", 1), ("codegen_builtins.rs", 3), ("codegen_expr.rs", 4),
+            ("codegen_forrange.rs", 4), ("codegen_konversi.rs", 1), ("codegen_pattern.rs", 1), ("sema.rs", 1),
+            ("types.rs", 16),
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/llvm");
+        let mut beda = Vec::new();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "rs") { continue; }
+            let isi = std::fs::read_to_string(&p).unwrap();
+            let n = isi.match_indices("JrgType::I64").filter(|(i, _)| {
+                !isi[i + 12..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            }).count();
+            let nama = p.file_name().unwrap().to_str().unwrap().to_string();
+            let boleh = izin.iter().find(|(f, _)| *f == nama).map_or(0, |(_, k)| *k);
+            if n != boleh { beda.push(format!("{}: {} (izin {})", nama, n, boleh)); }
+        }
+        assert!(beda.is_empty(), "`JrgType::I64` tertulis di luar daftar izin — pilih `int_bawaan()` atau \
+            `lebar_mesin()` (dokumentasi/src/llvm/rencana-int-bawaan.md): {:?}", beda);
+    }
+
+    /// Padanan untuk pecahan (rencana pecahan P1): pecahan milik pemakai lahir lewat `pecahan_bawaan()`; `f64` tertulis
+    /// cuma untuk yang memang 64 bit (payload `TAG_FLOAT`, ABI runtime `double`, intrinsik). Situs baru memilih.
+    #[test]
+    fn f64_tertulis_cuma_di_daftar_izin() {
+        let izin: &[(&str, usize)] = &[
+            ("codegen.rs", 1), ("codegen_access.rs", 2), ("codegen_agregat.rs", 1), ("codegen_any.rs", 14),
+            ("codegen_arr.rs", 3), ("codegen_builtins.rs", 19), ("codegen_eq.rs", 5), ("codegen_expr.rs", 13),
+            ("codegen_f128.rs", 1),
+            ("codegen_kanvas.rs", 4), ("codegen_konversi.rs", 7), ("codegen_pattern.rs", 3), ("codegen_stmt.rs", 2),
+            ("mod.rs", 1), ("sema.rs", 3), ("types.rs", TYPES_F64),
+        ];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/llvm");
+        let mut beda = Vec::new();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "rs") { continue; }
+            let isi = std::fs::read_to_string(&p).unwrap();
+            let n = isi.match_indices("JrgType::F64").filter(|(i, _)| {
+                !isi[i + 12..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            }).count();
+            let nama = p.file_name().unwrap().to_str().unwrap().to_string();
+            let boleh = izin.iter().find(|(f, _)| *f == nama).map_or(0, |(_, k)| *k);
+            if n != boleh { beda.push(format!("{}: {} (izin {})", nama, n, boleh)); }
+        }
+        assert!(beda.is_empty(), "`JrgType::F64` tertulis di luar daftar izin — pilih `pecahan_bawaan()` atau tulis \
+            `f64` konkret dan perbarui izinnya (dokumentasi/src/llvm/rencana-pecahan-simd.md): {:?}", beda);
+    }
+    const TYPES_F64: usize = 12;
+}
+
+/// `<N x T>` sebuah vektor SIMD; lajur penanda disimpan sebagai bilangan selebar lajurnya (semua bit = `true`).
+pub fn vektor_llvm(nama: &str) -> String {
+    let j = crate::simd::Jenis::dari_nama(nama).expect("nama vektor terdaftar");
+    let t = match (j.isi, j.lebar) { (crate::simd::Isi::Pecahan, 32) => "float".to_string(),
+        (crate::simd::Isi::Pecahan, _) => "double".to_string(), (_, l) => format!("i{}", l) };
+    format!("<{} x {}>", j.n, t)
+}
+
+/// Ukuran (dan perataan) vektor: 16 atau 32 bita.
+pub fn vektor_ukuran(nama: &str) -> u64 {
+    crate::simd::Jenis::dari_nama(nama).map_or(16, |j| j.lebar as u64 * j.n as u64 / 8)
+}
+
+/// Tipe skalar SATU lajur seperti dibaca program (`v[i]`): `f32`, `float`, bulat selebar lajurnya, atau `bool`.
+pub fn vektor_lajur(nama: &str) -> JrgType {
+    use crate::simd::Isi;
+    let j = crate::simd::Jenis::dari_nama(nama).expect("nama vektor terdaftar");
+    match (j.isi, j.lebar) {
+        (Isi::Pecahan, 32) => JrgType::F32, (Isi::Pecahan, _) => JrgType::F64,
+        (Isi::Penanda, _) => JrgType::Bool,
+        (Isi::Bulat, 8) => JrgType::I8, (Isi::Bulat, 16) => JrgType::I16, (Isi::Bulat, 32) => JrgType::I32,
+        (Isi::Bulat, _) => JrgType::I64,
+        (_, 8) => JrgType::U8, (_, 16) => JrgType::U16, (_, 32) => JrgType::U32, _ => JrgType::U64,
+    }
 }

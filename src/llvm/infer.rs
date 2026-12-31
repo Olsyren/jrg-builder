@@ -27,6 +27,9 @@ pub use super::infer_bentrok::*;
 /// Tipe variabel lokal yang sudah terbaca selama penelusuran.
 pub type Lokal = HashMap<String, JrgType>;
 
+/// Kunci `Lokal` untuk lokal yang diisi panggilan rekursif (`let r = f(..)` di dalam `f`).
+const AWALAN_REKURSI: &str = "\u{2}rekursi ";
+
 impl Codegen {
     /// Tipe return `decl`, disimpulkan dari badannya. `None` = tidak yakin.
     pub fn simpulkan_tipe_return(&self, decl: &FnDecl, subst: &TypeSubst) -> Option<JrgType> {
@@ -37,7 +40,16 @@ impl Codegen {
     pub fn simpulkan_tipe_return_dgn(
         &self, decl: &FnDecl, subst: &TypeSubst, awal: &[(String, JrgType)],
     ) -> Option<JrgType> {
-        let FnBody::Block(body) = &*decl.body else { return None };
+        // `fn f() = e` dibaca sebagai blok berekor `e`; dulu tidak tersimpulkan sama sekali (nilainya "dibuang").
+        let blok_ekspr;
+        let body = match &*decl.body {
+            FnBody::Block(b) => b,
+            FnBody::Expr(e) => {
+                blok_ekspr = crate::parser::Block { stmts: vec![], tail: Some(e.clone()), span: e.span() };
+                &blok_ekspr
+            }
+            FnBody::Abstrak => return None,
+        };
 
         let mut lokal = Lokal::new();
         // `var` tingkat modul dulu: parameter dan tangkapan boleh membayanginya,
@@ -55,9 +67,8 @@ impl Codegen {
                 .or_else(|| subst.get(&format!("$param{}", i)).cloned())
                 .or_else(|| subst.get(&format!("$arrparam{}", i)).cloned()
                     .map(|elem| JrgType::Slice(Box::new(elem))));
-            if let Some(t) = t {
-                lokal.insert(nama, t);
-            }
+            // Tipe yang tidak diketahui tetap membayangi `var` modul bernama sama.
+            match t { Some(t) => { lokal.insert(nama, t); } None => { lokal.remove(&nama); } }
         }
 
         // `?` mengikat tipe galat fungsi ini ke tipe galat operandnya — itu aturan
@@ -73,12 +84,27 @@ impl Codegen {
             None => subst,
         };
 
-        for (n, t) in self.lokal_yang_tumbuh(decl, subst) {
+        // Closure melihat tangkapan dan `var` modul, sama dengan saat badannya diturunkan (`pancarkan_closure`).
+        let benih = if decl.name == "$closure" { lokal.clone() } else { Lokal::new() };
+        // Yang dikenal penentu lokal berganti sama dengan di `codegen_fungsi`: parameter, dan untuk closure tangkapannya.
+        let mut dikenal = benih.clone();
+        for (i, p) in decl.params.iter().enumerate() {
+            let Some(n) = pola_nama(&p.pattern) else { continue };
+            let t = self.tipe_dari_anotasi(&p.ty, subst).or_else(|| subst.get(&format!("$param{}", i)).cloned());
+            if let Some(t) = t { dikenal.insert(n, t); }
+        }
+        let bebas = self.param_boleh_ganti(decl, &dikenal);
+        for n in &bebas { dikenal.insert(format!("{}{}", super::infer_ganti::AWALAN_PARAM, n), JrgType::Nil); }
+        let berganti = self.lokal_berganti_disimpul(body, subst, &dikenal);
+        for (n, t) in self.lokal_yang_tumbuh(decl, subst, benih).into_iter().chain(berganti) {
+            if bebas.contains(&n) { lokal.insert(n.clone(), t.clone()); }
             lokal.insert(format!("{}{}", AWALAN_TUMBUH, n), t);
         }
         let mut ketemu: Option<JrgType> = None;
         self.telusuri_blok(body, &mut lokal, subst, &mut ketemu, &decl.name);
-        ketemu
+        // `return []` tidak memberi tahu jenis isinya, dan kembalian lain (`rek(n - 1) + [n]`) belum terbaca: larik bertag,
+        // bukan `[0]int` yang menolak semua isi (#1664).
+        ketemu.map(|t| if matches!(t, JrgType::Array(_, 0)) { JrgType::Slice(Box::new(JrgType::Any)) } else { t })
     }
 
     /// Tipe galat dari operand `?` pertama yang bertipe `Result` di sebuah badan.
@@ -132,18 +158,33 @@ impl Codegen {
             Expr::Call { func, .. } => matches!(&**func, Expr::Ident(n, _) if n == "range" || n == "range_inclusive"),
             _ => false,
         };
-        if rentang { return Some(JrgType::I64); }
+        if rentang { return Some(JrgType::int_bawaan()); }
         match self.tipe_ekspresi(iter, lokal, subst, nama_diri)? {
             JrgType::Dict(_) | JrgType::DictCampur(_) => Some(JrgType::Str),
             // Nilai bertag diiterasi sebagai array (penurunnya membukanya begitu): indeks bulat.
-            _ => Some(JrgType::I64),
+            _ => Some(JrgType::int_bawaan()),
         }
     }
 
     pub(crate) fn tipe_dari_anotasi(&self, te: &TypeExpr, subst: &TypeSubst) -> Option<JrgType> {
         if matches!(te, TypeExpr::Inferred) { return None; }
         let ctx = TypeResolveCtx { tables: &self.tables, subst };
-        resolve_type_expr(te, &ctx).ok()
+        let t = resolve_type_expr(te, &ctx).ok()?;
+        // Anotasi cuma MENAMAI `Option<..>`/`Result<..>`; yang tata letaknya belum ada dicatat untuk `wujudkan_opsi`
+        // (#1552: `tangkap(|| f(1))` dengan `f -> Option<[]int>`, "enum tidak dikenal").
+        if self.memuat_enum_baru(&t) {
+            self.anotasi_tertunda.borrow_mut().entry(t.mangle_frag()).or_insert_with(|| (te.clone(), subst.clone()));
+        }
+        Some(t)
+    }
+
+    fn memuat_enum_baru(&self, t: &JrgType) -> bool {
+        match t {
+            JrgType::Enum(n) => !self.types.enums.contains_key(n),
+            JrgType::Slice(e) | JrgType::Array(e, _) | JrgType::Dict(e) => self.memuat_enum_baru(e),
+            JrgType::Tuple(ts) => ts.iter().any(|t| self.memuat_enum_baru(t)),
+            _ => false,
+        }
     }
 
     /// Telusuri satu blok, mencatat lokal dan mengumpulkan kandidat tipe.
@@ -190,7 +231,14 @@ impl Codegen {
     fn sisa_mati(&self, s: &Stmt, lokal: &Lokal) -> bool {
         let i = match s { Stmt::If(i) => i, Stmt::Expr(e) => match &**e { Expr::If(i) => i, _ => return false }, _ => return false };
         // `return` atau `panik(..)` di ujung cabang yang pasti diambil: blok sesudahnya tidak tercapai.
-        matches!(self.cabang_statis(i, lokal), Some(Some(b)) if super::codegen_statis::blok_menyimpang(b))
+        matches!(self.cabang_statis(i, lokal), Some(Some(b)) if super::codegen_statis::blok_menyimpang(b)
+            && self.panik_bawaan(&|n| lokal.contains_key(n)))
+    }
+
+    /// Jenis lokal `let`/`var`: anotasinya dulu, baru nilai awalnya. Pembaca yang cuma melihat nilai awal mengira
+    /// `let h: f32 = 0.7` sebuah `float`, dan parameter closure yang menerimanya dilebarkan diam-diam (#1731).
+    pub(crate) fn tipe_deklarasi(&self, ty: &Option<TypeExpr>, init: Option<&Expr>, lokal: &Lokal, subst: &TypeSubst) -> Option<JrgType> {
+        ty.as_ref().and_then(|t| self.tipe_dari_anotasi(t, subst)).or_else(|| self.tipe_ekspresi(init?, lokal, subst, ""))
     }
 
     pub(crate) fn telusuri_stmt(
@@ -205,28 +253,45 @@ impl Codegen {
             Stmt::Let(l) => {
                 let t = self.tipe_dari_anotasi(&l.ty.clone().unwrap_or(TypeExpr::Inferred), subst)
                     .or_else(|| self.tipe_ekspresi(&l.init, lokal, subst, nama_diri));
-                if let (Some(nama), Some(t)) = (pola_nama(&l.pattern), t) {
-                    lokal.insert(nama, t);
+                match (pola_nama(&l.pattern), t) {
+                    (Some(nama), Some(t)) => { lokal.insert(nama, t); }
+                    // `let r = f(..)` di dalam `f`: tipenya tipe kembalian `f` sendiri (lihat `Stmt::Return`).
+                    (Some(nama), None) if self.dari_rekursi(&l.init, lokal, nama_diri) => {
+                        lokal.insert(format!("{}{}", AWALAN_REKURSI, nama), JrgType::Never);
+                    }
+                    (Some(nama), None) => { lokal.remove(&nama); }
+                    _ => {}
                 }
             }
             Stmt::Var(v) => {
                 // Lokal yang tumbuh bertipe hasil analisisnya, bukan tipe nilai awalnya.
                 let t = self.tipe_dari_anotasi(&v.ty.clone().unwrap_or(TypeExpr::Inferred), subst)
                     .or_else(|| lokal.get(&format!("{}{}", AWALAN_TUMBUH, v.name)).cloned())
-                    .or_else(|| v.init.as_ref().and_then(|e| self.tipe_ekspresi(e, lokal, subst, nama_diri)));
-                if let Some(t) = t {
-                    lokal.insert(v.name.clone(), t);
-                }
+                    .or_else(|| v.init.as_ref().and_then(|e| self.tipe_ekspresi(e, lokal, subst, nama_diri)))
+                    // `var x = None` tanpa anotasi: penurunannya `Option<any>` (diisi `Some(..)` apa pun belakangan),
+                    // jadi `return x` tersimpulkan sama — dulu tak terbaca dan nilainya ditolak sebagai "dibuang".
+                    .or_else(|| v.init.as_deref().filter(|e| match e {
+                        Expr::Ident(n, _) => n == "None",
+                        Expr::PathExpr { segments, .. } => segments.len() == 2 && segments[0] == "Option" && segments[1] == "None",
+                        _ => false,
+                    }).map(|_| {
+                        let nama = crate::llvm::mangle::mangle_option(&JrgType::Any);
+                        self.opsi_tertunda.borrow_mut().insert(nama.clone(), JrgType::Any);
+                        JrgType::Enum(nama)
+                    }));
+                // `var v = nil` tanpa anotasi: tempatnya bertag di penurun (`codegen_var`), jadi di sini juga — dulu
+                // `nil`, dan `[v, x]` sesudah `v = "a"` bertabrakan (std/yaml).
+                let t = match t {
+                    Some(JrgType::Nil) if v.ty.is_none() => Some(JrgType::Any),
+                    lain => lain,
+                };
+                match t { Some(t) => { lokal.insert(v.name.clone(), t); } None => { lokal.remove(&v.name); } }
             }
             Stmt::ShortDecl(sd) => {
-                // Bentuk jamak (`a, b := f()`) dilewati: memecah tuple hasil
-                // panggilan ke nama-namanya butuh tahu bentuk tuple-nya, dan
-                // menebak salah satu nama saja akan mencatat tipe yang keliru.
-                if sd.names.len() == 1 && sd.values.len() == 1 {
-                    if let Some(t) = self.tipe_ekspresi(&sd.values[0], lokal, subst, nama_diri) {
-                        lokal.insert(sd.names[0].clone(), t);
-                    }
-                }
+                // Dihitung sebelum namanya dibayangi: `G := G + 1` membaca `G` yang lama.
+                let ikatan = self.ikatan_pendek(sd, lokal, subst, nama_diri);
+                for n in &sd.names { lokal.remove(n); }
+                lokal.extend(ikatan);
             }
             Stmt::Return(r) => {
                 // `return` telanjang mengembalikan Unit; ia tidak memberi
@@ -240,6 +305,9 @@ impl Codegen {
                 for e in &r.values {
                     match self.tipe_ekspresi(e, lokal, subst, nama_diri) {
                         Some(t) => bagian.push(t),
+                        // Tak terbaca KARENA rekursi (`return -f(b, a)`, `return -r` dengan `r = f(..)`): nilainya
+                        // bertipe kembalian `f` sendiri, jadi `return` lain yang menentukan (golongan N).
+                        None if self.dari_rekursi(e, lokal, nama_diri) => return,
                         None => {
                             // Ada `return <expr>` yang tipenya tidak terbaca.
                             // Menganggapnya Unit akan salah, dan memilih
@@ -327,6 +395,16 @@ impl Codegen {
     }
 
     /// Tipe sebuah ekspresi, sejauh bisa dipastikan tanpa menurunkannya.
+    /// `e` menyebut panggilan ke fungsi yang sedang disimpulkan, atau lokal yang diisi darinya.
+    fn dari_rekursi(&self, e: &Expr, lokal: &Lokal, nama_diri: &str) -> bool {
+        let diri = nama_diri.strip_prefix('\u{0}').unwrap_or(nama_diri);
+        if diri.is_empty() || lokal.contains_key(diri) { return false; }
+        // Method juga (`-self.beda(b, a)`): namanya tidak termasuk nama yang disebut, jadi dicari di bentuk pohonnya.
+        crate::interpreter::capture::names_mentioned(e).iter()
+            .any(|n| n == diri || lokal.contains_key(&format!("{}{}", AWALAN_REKURSI, n)))
+            || format!("{:?}", e).contains(&format!("method: {:?}", diri))
+    }
+
     pub(crate) fn tipe_ekspresi(
         &self,
         e: &Expr,
@@ -334,9 +412,10 @@ impl Codegen {
         subst: &TypeSubst,
         nama_diri: &str,
     ) -> Option<JrgType> {
+        if let Some(t) = super::codegen_ganti::jenis_ekspr_cabang(e) { return Some(t); }
         match e {
-            Expr::Literal(LitKind::Int(_), _) => Some(JrgType::I64),
-            Expr::Literal(LitKind::Float(_), _) => Some(JrgType::F64),
+            Expr::Literal(LitKind::Int(_, l), _) => Some(JrgType::dari_label(*l)),
+            Expr::Literal(LitKind::Float(_, _), _) => Some(JrgType::pecahan_bawaan()),
             Expr::Literal(LitKind::Bool(_), _) => Some(JrgType::Bool),
             Expr::Literal(LitKind::Rune(_), _) => Some(JrgType::Rune),
             Expr::Literal(LitKind::Str(_), _) | Expr::Literal(LitKind::RawStr(_), _) => Some(JrgType::Str),
@@ -409,6 +488,29 @@ impl Codegen {
                     .or_else(|| self.option_args.get(&n).cloned())
             }
 
+            // `{ let x = a; ekor }` (mis. turunan `a |> f`): ekornya, dengan nama `let` sederhana dikenal.
+            Expr::Block(b) if b.tail.is_some() => {
+                let mut l = lokal.clone();
+                for st in &b.stmts {
+                    let Stmt::Let(ls) = st else { return None };
+                    let Pattern::Ident { name, .. } = &ls.pattern else { return None };
+                    let t = ls.ty.as_ref().and_then(|t| self.tipe_dari_anotasi(t, subst))
+                        .or_else(|| self.tipe_ekspresi(&ls.init, &l, subst, nama_diri))?;
+                    l.insert(name.clone(), t);
+                }
+                self.tipe_ekspresi(b.tail.as_deref()?, &l, subst, nama_diri)
+            }
+
+            // Gula `f(...v)`/`f(a: 1)` (`::terap*`) atas fungsi bernama: tipe hasil `f` sendiri.
+            Expr::Call { func, args, span }
+                if matches!(&**func, Expr::PathExpr { segments, .. } if segments.len() == 2 && segments[0].is_empty()
+                    && matches!(segments[1].as_str(), "terap" | "terap_bernama"))
+                    && matches!(args.first(), Some(Expr::Ident(..))) =>
+            {
+                let langsung = Expr::Call { func: Box::new(args[0].clone()), args: Vec::new(), span: *span };
+                self.tipe_ekspresi(&langsung, lokal, subst, nama_diri)
+            }
+
             // `Option::Some(x)` berkualifikasi: sama dengan `Some(x)`.
             Expr::Call { func, args, .. }
                 if args.len() == 1 && matches!(&**func, Expr::PathExpr { segments, .. }
@@ -455,6 +557,12 @@ impl Codegen {
 
             Expr::Unary { op: UnaryOp::Neg, expr, .. } => self.tipe_ekspresi(expr, lokal, subst, nama_diri),
             Expr::Unary { op: UnaryOp::Not, .. } => Some(JrgType::Bool),
+            // `<-ch`: isi channel-nya; channel yang tak pernah dikirimi menjawab nilai bertag (`codegen_recv`).
+            Expr::Recv { chan, .. } => match self.tipe_ekspresi(chan, lokal, subst, nama_diri)? {
+                JrgType::Chan(e) if *e == JrgType::Never => Some(JrgType::Any),
+                JrgType::Chan(e) => Some(*e),
+                _ => None,
+            },
 
             Expr::Binary { op, lhs, rhs, .. } => match op {
                 BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le
@@ -462,9 +570,12 @@ impl Codegen {
                 _ => {
                     let kiri = self.tipe_ekspresi(lhs, lokal, subst, nama_diri);
                     let kanan = self.tipe_ekspresi(rhs, lokal, subst, nama_diri);
+                    let angka = |t: &JrgType| t.is_int() || t.is_float() || *t == JrgType::F128;
                     match (&kiri, &kanan) {
+                        (Some(a), Some(b)) if super::codegen_expr::operator_bit(op) && angka(a) && angka(b) && (a.is_float() || b.is_float()) =>
+                            Some(JrgType::int_bawaan()),
                         (Some(a), _) if *op == BinaryOp::Pow && a.is_int()
-                            && super::codegen_expr::eksponen_negatif_tertulis(rhs).is_some() => Some(JrgType::F64),
+                            && super::codegen_expr::eksponen_negatif_tertulis(rhs).is_some() => Some(JrgType::pecahan_bawaan()),
                         // Bulat lawan pecahan menjawab pecahan, di sisi mana pun pecahannya.
                         (Some(a), Some(b)) if a.is_int() && b.is_float() => kanan,
                         // Teks di salah satu sisi `+` menyambung tampilan sisi lainnya (`[1] + "z"`, `1 + "x"`);
@@ -472,21 +583,68 @@ impl Codegen {
                         (Some(a), Some(b)) if *op == BinaryOp::Add && (*a == JrgType::Str || *b == JrgType::Str)
                             && !matches!(a, JrgType::Struct(_) | JrgType::Enum(_) | JrgType::Any)
                             && *b != JrgType::Any => Some(JrgType::Str),
+                        // Larik + larik, sama dengan `gabung_biner_nilai`: panjangnya dijumlah, elemen beda panjang diluruhkan.
+                        (Some(JrgType::Array(a, n)), Some(JrgType::Array(b, m))) if *op == BinaryOp::Add && a == b =>
+                            Some(JrgType::Array(a.clone(), n + m)),
+                        (Some(JrgType::Array(a, _) | JrgType::Slice(a)), Some(JrgType::Array(b, _) | JrgType::Slice(b)))
+                            if *op == BinaryOp::Add && a != b && super::codegen_any::luruh(a) == super::codegen_any::luruh(b) =>
+                            Some(JrgType::Slice(Box::new(super::codegen_any::luruh(a)))),
+                        (Some(JrgType::Array(a, 0)), Some(JrgType::Array(b, _) | JrgType::Slice(b))) if *op == BinaryOp::Add && a != b =>
+                            Some(JrgType::Slice(Box::new(JrgType::Any))),
+                        // Jenis elemen berbeda (`[1] + ["a"]`): larik bertag, atau bulat di lebar yang memuat keduanya (#1756).
+                        (Some(JrgType::Array(a, _) | JrgType::Slice(a)), Some(kn @ (JrgType::Array(b, _) | JrgType::Slice(b))))
+                            if *op == BinaryOp::Add && a != b && !matches!(kn, JrgType::Array(_, 0)) => {
+                            let bisa = |t: &JrgType| *t == JrgType::Any || super::codegen_any::tag_untuk(t).is_some();
+                            // Literal mengikuti petunjuk sisi lain: bulatnya selebar itu, `None`-nya sekeluarga.
+                            let literal = [lhs, rhs].iter().any(|e| super::codegen_expr::is_malleable_literal(e));
+                            match Codegen::int_bersama(a, b) {
+                                _ if literal && super::codegen_any::sekeluarga(a, b) => kiri,
+                                Some(t) if !literal => Some(JrgType::Slice(Box::new(t))),
+                                None if bisa(a) && bisa(b) => Some(JrgType::Slice(Box::new(JrgType::Any))),
+                                _ => kiri,
+                            }
+                        }
+                        // Vektor SIMD di salah satu sisi: hasilnya vektor itu (`2 * a`).
+                        (Some(JrgType::Vektor(n)), _) | (_, Some(JrgType::Vektor(n))) => Some(JrgType::Vektor(n)),
+                        // Hasil lawan nilai bertag juga bertag; teks dan operator milik tipe pemakai sudah diputuskan di atas (#1675).
+                        (Some(a), Some(JrgType::Any)) if angka(a) => Some(JrgType::Any),
+                        // Satu sisi angka dan sisi lain tak terbaca: hasilnya bisa lebih lebar, bertag, atau milik `add` sendiri.
+                        (None, Some(b)) if angka(b) || *b == JrgType::Any => if self.dari_rekursi(lhs, lokal, nama_diri) { kanan } else { None },
+                        (Some(a), None) if angka(a) => if self.dari_rekursi(rhs, lokal, nama_diri) { kiri } else { None },
+                        (Some(a), Some(b)) if a != b && angka(a) && angka(b) =>
+                            Some(Codegen::tipe_hitung(op, lhs, a, rhs, b)),
+                        // Larik + sisi yang tak terbaca (`a + ss.fold(..)`): jenis elemennya bisa berbeda, jadi penduga yang memutuskan (#1756).
+                        (Some(JrgType::Array(..) | JrgType::Slice(_)), None) if *op == BinaryOp::Add =>
+                            if self.dari_rekursi(rhs, lokal, nama_diri) { kiri } else { None },
+                        // Kiri berupa panggilan yang tak terbaca (`m::dari(1) + 0.5`): hasilnya bisa struct dengan `add`
+                        // sendiri, jadi tak terbaca juga — dulu meminjam jenis kanan (`float`), std/desimal.
+                        (None, _) if matches!(**lhs, Expr::Call { .. } | Expr::Method { .. }) => None,
                         _ => kiri.or(kanan),
                     }
                 }
             },
 
+            Expr::Cast { expr, ty, .. } if super::codegen_konversi::sasaran_alamat(ty) => {
+                let operan = self.tipe_ekspresi(expr, lokal, subst, nama_diri);
+                Some(super::codegen_konversi::tipe_cast_alamat(expr, operan.as_ref()))
+            }
             Expr::Cast { ty, .. } => self.tipe_dari_anotasi(ty, subst),
 
             Expr::Array { elems, span: _ } => {
                 let first = elems.first()?;
-                let et = self.tipe_ekspresi(first, lokal, subst, nama_diri)?;
+                let mut et = self.tipe_ekspresi(first, lokal, subst, nama_diri)?;
                 // Struct/enum/tuple bercampur dengan tipe lain di satu literal: elemennya bertag,
                 // sama dengan penurun literalnya (`[k, Pindah::Tetap]`).
                 let buram = |t: &JrgType| matches!(t, JrgType::Struct(_) | JrgType::Enum(_) | JrgType::Tuple(_));
                 let golongan = |t: &JrgType| match t {
                     JrgType::Array(..) | JrgType::Slice(_) => 1, JrgType::Dict(_) | JrgType::DictCampur(_) => 2, _ => 0 };
+                let isi_beda = |a: &JrgType, b: &JrgType| match (a, b) {
+                    (JrgType::Array(x, _) | JrgType::Slice(x), JrgType::Array(y, _) | JrgType::Slice(y)) => {
+                        let (x, y) = (super::codegen_any::luruh(x), super::codegen_any::luruh(y));
+                        x != y && x != JrgType::Never && y != JrgType::Never
+                    }
+                    _ => false,
+                };
                 // Varian enum lewat path (`modul::Enum::V(..)`, `Enum::V`): golongannya sudah jelas
                 // walau tipe lengkapnya belum terbaca di sini.
                 let varian = |e: &Expr| -> Option<JrgType> {
@@ -502,16 +660,40 @@ impl Codegen {
                     match self.tipe_ekspresi(e, lokal, subst, nama_diri).or_else(|| varian(e)) {
                         Some(t) if t != et && (buram(&t) || buram(&et)) =>
                             return Some(JrgType::Array(Box::new(JrgType::Any), elems.len() as u64)),
-                        // Teks bersama angka/bool (`[2, "b"]`, `[d, i, k]`) juga bertag — sama dengan penurunnya.
-                        Some(t) if t != et && [&t, &et].iter().any(|x| **x == JrgType::Str)
+                        // Teks dan rune (`['a', "b"]`) juga: dua jenis.
+                        Some(t) if matches!((&t, &et), (JrgType::Str, JrgType::Rune) | (JrgType::Rune, JrgType::Str)) =>
+                            return Some(JrgType::Array(Box::new(JrgType::Any), elems.len() as u64)),
+                        // Teks atau rune bersama angka/bool (`[2, "b"]`, `['a', 1.5]`) juga bertag — sama dengan penurunnya.
+                        Some(t) if t != et && [&t, &et].iter().any(|x| matches!(x, JrgType::Str | JrgType::Rune))
                             && [&t, &et].iter().any(|x| x.is_numeric() || **x == JrgType::Bool) =>
+                            return Some(JrgType::Array(Box::new(JrgType::Any), elems.len() as u64)),
+                        // `bool`, `nil`, `()`, atau nilai bertag bersama jenis lain (`[a, 1]` dengan `a: bool`): bertag juga (#1729).
+                        Some(t) if t != et && [&t, &et].iter().any(|x| matches!(x, JrgType::Bool | JrgType::Nil | JrgType::Unit | JrgType::Any)) =>
                             return Some(JrgType::Array(Box::new(JrgType::Any), elems.len() as u64)),
                         // Bulat bersama pecahan (`[x as float, kini]`): bulatnya tetap bulat, jadi bertag.
                         Some(t) if (t.is_int() && et.is_float()) || (t.is_float() && et.is_int()) =>
                             return Some(JrgType::Array(Box::new(JrgType::Any), elems.len() as u64)),
+                        // `f32` bersama `float` (`[h, 1.5]`) dua jenis juga, sama dengan penurunnya (#1721).
+                        Some(t) if t != et && t.is_float() && et.is_float() =>
+                            return Some(JrgType::Array(Box::new(JrgType::Any), elems.len() as u64)),
                         // Wadah bersama yang bukan wadah sejenis (`[[1, 2], "z"]`, `[[1], {"a": 1}]`): bertag.
                         Some(t) if golongan(&t) != golongan(&et) && golongan(&t) + golongan(&et) > 0 =>
                             return Some(JrgType::Array(Box::new(JrgType::Any), elems.len() as u64)),
+                        // Dua array berisi jenis lain (`[kol, rupa]`, `[]int` dan `[]string`): bertag, seperti penurunnya.
+                        Some(t) if golongan(&t) == 1 && golongan(&et) == 1 && isi_beda(&t, &et) =>
+                            return Some(JrgType::Array(Box::new(JrgType::Any), elems.len() as u64)),
+                        // Isinya sejenis tapi panjangnya lain (`[[1], [2, 0]]`): elemennya larik biasa, bukan `[1]int` (#1729).
+                        Some(t) if t != et && golongan(&t) == 1 && golongan(&et) == 1 => {
+                            et = super::codegen_any::luruh(&et);
+                            if matches!(&et, JrgType::Slice(e) if matches!(**e, JrgType::Never)) { et = super::codegen_any::luruh(&t); }
+                        }
+                        // Dict beda isi (`[dict { a: "x", n: 1 }, dict { a: "y" }]`): dict bernilai bertag, seperti
+                        // `satukan_literal` — dulu elemen pertama (`dict<campur>`) memaksa yang lain.
+                        Some(t) if golongan(&t) == 2 && golongan(&et) == 2 && t != et =>
+                            return Some(JrgType::Array(Box::new(JrgType::Dict(Box::new(JrgType::Any))), elems.len() as u64)),
+                        // Elemen tak terbaca (`[str::slice(..), i]`, `[keluar, h[1]]`): bisa jenis lain, jadi literalnya tak
+                        // terbaca — bukan disamakan dengan yang pertama (penurun membuatnya bertag, editor lengkap/sorot).
+                        None => return None,
                         _ => {}
                     }
                 }
@@ -527,7 +709,10 @@ impl Codegen {
                 Some(JrgType::Tuple(out))
             }
 
-            Expr::Struct { ty, .. } => self.tipe_dari_anotasi(ty, subst),
+            Expr::Struct { ty, .. } => match super::infer_bentrok::pasangan_dict_berfield(self, e) {
+                Some(d) => self.tipe_ekspresi(&d, lokal, subst, nama_diri).or_else(|| self.tipe_dari_anotasi(ty, subst)),
+                None => self.tipe_dari_anotasi(ty, subst),
+            },
 
             // Method yang tipenya bisa dijawab tanpa menurunkan apa pun.
             Expr::Method { obj, method, args, .. } => {
@@ -539,12 +724,20 @@ impl Codegen {
                         return self.tipe_dari_anotasi(m.ret_type.as_ref()?, subst);
                     }
                 }
+                if let Some(JrgType::Vektor(n)) = &ot {
+                    // `v.store(xs, i)` menjawab larik `xs` sendiri.
+                    if method == "store" { return self.tipe_ekspresi(args.first()?, lokal, subst, nama_diri); }
+                    return super::codegen_simd::tipe_metode_vektor(n, method, None);
+                }
                 match (method.as_str(), &ot) {
-                    ("len", _) | ("byte_len", _) => Some(JrgType::I64),
+                    ("len", _) | ("byte_len", _) => Some(JrgType::int_bawaan()),
                     // `find`/`index_of` menjawab `Option<int>`, bukan `int`:
                     // `-1` adalah indeks yang SAH di JRG.
                     ("find", Some(JrgType::Str)) | ("index_of", Some(JrgType::Str)) => {
-                        Some(JrgType::Enum(crate::llvm::mangle::mangle_option(&JrgType::I64)))
+                        // Instansnya didaftarkan juga; dulu `fn cari(s) { return str::find(s, "b") }` gagal "enum tidak dikenal" (#1680).
+                        let nama = crate::llvm::mangle::mangle_option(&JrgType::int_bawaan());
+                        self.opsi_tertunda.borrow_mut().insert(nama.clone(), JrgType::int_bawaan());
+                        Some(JrgType::Enum(nama))
                     }
                     ("is_empty", _) | ("contains", Some(JrgType::Str))
                         | ("starts_with", _) | ("ends_with", _) => Some(JrgType::Bool),
@@ -553,7 +746,10 @@ impl Codegen {
                         | ("to_string", _) | ("replace", Some(JrgType::Str))
                         | ("sub", Some(JrgType::Str)) | ("substring", Some(JrgType::Str)) =>
                             Some(JrgType::Str),
+                    ("get_or", Some(JrgType::Array(e, _) | JrgType::Slice(e) | JrgType::Dict(e))) if args.len() == 2 =>
+                        self.dengan_cadangan(e, &args[1], lokal, subst, nama_diri),
                     ("split", Some(JrgType::Str)) => Some(JrgType::Slice(Box::new(JrgType::Str))),
+                    ("chars", Some(JrgType::Str)) => Some(JrgType::Slice(Box::new(JrgType::Rune))),
                     ("map", Some(JrgType::Array(_, _))) | ("map", Some(JrgType::Slice(_))) => {
                         // Tipe elemen hasilnya = tipe hasil closure-nya, yang
                         // parameternya bertipe elemen koleksi ini.
@@ -583,6 +779,13 @@ impl Codegen {
                     }
                     ("filter", Some(JrgType::Array(e, _))) => Some(JrgType::Slice(e.clone())),
                     ("filter", Some(JrgType::Slice(e))) => Some(JrgType::Slice(e.clone())),
+                    // Method array yang mengembalikan array sejenis: `b = b.reverse()[0]` terbaca sebagai pergantian jenis.
+                    ("reverse" | "sort" | "sort_desc" | "unique" | "rotate" | "take" | "skip" | "shuffle",
+                     Some(JrgType::Array(e, _) | JrgType::Slice(e))) => Some(JrgType::Slice(e.clone())),
+                    ("push", Some(JrgType::Array(e, _) | JrgType::Slice(e))) if args.len() == 1 => {
+                        let x = self.tipe_ekspresi(&args[0], lokal, subst, nama_diri)?;
+                        Some(JrgType::Slice(Box::new(super::codegen_any::satukan_jenis(e, &super::codegen_any::luruh(&x)))))
+                    }
                     _ => None,
                 }
             }
@@ -630,12 +833,20 @@ impl Codegen {
                             Some(JrgType::Array(e, _)) | Some(JrgType::Slice(e)) => Some(*e),
                             _ => None,
                         };
+                        // Yang didorong berjenis lain: hasilnya bertag, seperti yang diturunkan `arr_push` (#1743).
+                        let lain = |e: &JrgType| super::codegen_any::tag_untuk(e).is_some() && !matches!(e, JrgType::Nil | JrgType::Unit)
+                            && args.get(1).and_then(|x| self.tipe_ekspresi(x, lokal, subst, nama_diri))
+                                .is_some_and(|t| super::codegen_any::ganti_jenis_bebas(e, &super::codegen_any::luruh(&t)));
+                        if el.as_ref().is_some_and(lain) { return Some(JrgType::Slice(Box::new(JrgType::Any))); }
                         let el = el.or_else(|| {
                             self.tipe_ekspresi(args.get(1)?, lokal, subst, nama_diri)
                                 .map(|t| super::codegen_any::luruh(&t))
                         })?;
                         Some(JrgType::Slice(Box::new(el)))
                     }
+                    // `arr::concat(a, b)` adalah `a + b`.
+                    "concat" if args.len() == 2 => self.tipe_ekspresi(&Expr::biner(BinaryOp::Add, Box::new(args[0].clone()),
+                        Box::new(args[1].clone()), func.span()), lokal, subst, nama_diri),
                     "reverse" | "sort" => {
                         match self.tipe_ekspresi(pertama, lokal, subst, nama_diri)? {
                             JrgType::Array(e, _) | JrgType::Slice(e) => Some(JrgType::Slice(e)),
@@ -659,25 +870,31 @@ impl Codegen {
                 if matches!(func.as_ref(), Expr::PathExpr { segments, .. }
                     if matches!(tanpa_awalan_bawaan(segments), [a, b] if a == "dict" && b == "from_pairs")) =>
             {
-                let Some(Expr::Array { elems, .. }) = args.first() else { return None };
-                let mut vt: Option<JrgType> = None;
+                let pasangan = |e: &Expr| matches!(e, Expr::Array { .. } | Expr::Tuple { .. } | Expr::Literal(..));
+                let elems = match args.first()? {
+                    Expr::Array { elems, .. } if elems.iter().all(pasangan) => elems,
+                    // Bukan literal: `Codegen::dict_dari_nilai` memilih tipenya dari bentuk elemen (#1577).
+                    lain => {
+                        let e = match self.tipe_ekspresi(lain, lokal, subst, nama_diri)? {
+                            JrgType::Array(e, _) | JrgType::Slice(e) => *e,
+                            JrgType::Any => JrgType::Any,
+                            _ => return None,
+                        };
+                        return Some(JrgType::Dict(match e {
+                            JrgType::Tuple(ts) if ts.len() == 2 => Box::new(super::codegen_any::luruh(&ts[1])),
+                            JrgType::Array(t, _) | JrgType::Slice(t) => Box::new(super::codegen_any::luruh(&t)),
+                            _ => Box::new(JrgType::Any),
+                        }));
+                    }
+                };
+                let mut ts = Vec::with_capacity(elems.len());
                 for pasang in elems {
                     let Expr::Array { elems: kv, .. } = pasang else { return None };
-                    if kv.len() != 2 { return None; }
-                    let t = self.tipe_ekspresi(&kv[1], lokal, subst, nama_diri)?;
-                    let dict_ = |t: &JrgType| matches!(t, JrgType::Dict(_) | JrgType::DictCampur(_));
-                    match &vt {
-                        None => vt = Some(t),
-                        // Dua dict berlainan isi: dict bernilai bertag, sama dengan penurunnya.
-                        Some(x) if *x != t && dict_(x) && dict_(&t) => vt = Some(JrgType::Dict(Box::new(JrgType::Any))),
-                        // Campur tipe: nilainya dikotak, jadi tipe nilainya
-                        // `Any`. Yang memakai jawaban ini cuma butuh tahu ia
-                        // sebuah dict.
-                        Some(x) if *x != t => { vt = Some(JrgType::Any); break; }
-                        _ => {}
-                    }
+                    let [_, v] = kv.as_slice() else { return None };
+                    ts.push(self.tipe_ekspresi(v, lokal, subst, nama_diri)?);
                 }
-                Some(JrgType::Dict(Box::new(vt?)))
+                // Tipe nilainya diputuskan fungsi yang sama dengan penurunnya: dulu `{"a": [1, 2]}` dibaca `dict<[2]int>` (#1699).
+                Some(JrgType::Dict(Box::new(super::codegen_dict::tipe_nilai_literal(&ts)?)))
             }
             // `dict::values(d)` / `dict::keys(d)`: tipe elemennya dari tipe nilai dict-nya.
             Expr::Call { func, args, .. }
@@ -704,7 +921,7 @@ impl Codegen {
                 Some(match (a.as_str(), b.as_str()) {
                     ("Atomic", "new") => JrgType::Sinkron(false),
                     ("Mutex", "new") => JrgType::Sinkron(true),
-                    ("atomic", "get" | "add" | "sub") => JrgType::I64,
+                    ("atomic", "get" | "add" | "sub") => JrgType::int_bawaan(),
                     ("atomic", "cas") => JrgType::Bool,
                     ("atomic", "set") | ("mutex", _) => JrgType::Unit,
                     _ => return None,
@@ -728,11 +945,12 @@ impl Codegen {
                 if args.len() == 3 && matches!(func.as_ref(), Expr::PathExpr { segments, .. }
                     if matches!(tanpa_awalan_bawaan(segments), [a, b] if a == "dict" && b == "get_or")) =>
             {
-                match self.tipe_ekspresi(&args[0], lokal, subst, nama_diri)? {
-                    JrgType::Dict(v) => Some(*v),
-                    JrgType::DictCampur(_) => Some(JrgType::Any),
-                    _ => None,
-                }
+                let isi = match self.tipe_ekspresi(&args[0], lokal, subst, nama_diri)? {
+                    JrgType::Dict(v) => *v,
+                    JrgType::DictCampur(_) => JrgType::Any,
+                    _ => return None,
+                };
+                Some(self.dengan_cadangan(&isi, &args[2], lokal, subst, nama_diri).unwrap_or(isi))
             }
             // `dict::new()` tanpa petunjuk bernilai bertag; `dict::set`/`remove` menjawab tipe dict-nya.
             Expr::Call { func, args, .. }
@@ -744,12 +962,28 @@ impl Codegen {
                     None => Some(JrgType::Dict(Box::new(JrgType::Any))),
                     Some(d) => match self.tipe_ekspresi(d, lokal, subst, nama_diri)? {
                         JrgType::Dict(v) if args.len() == 3 && self.tipe_ekspresi(&args[2], lokal, subst, nama_diri)
-                            .map_or(false, |t| super::codegen_any::ganti_jenis_isi(&v, &t)) =>
+                            .map_or(false, |t| super::codegen_any::ganti_jenis_bebas(&v, &t)) =>
                             Some(JrgType::Dict(Box::new(JrgType::Any))),
                         t @ (JrgType::Dict(_) | JrgType::DictCampur(_)) => Some(t),
                         _ => None,
                     },
                 }
+            }
+            // `ptr::`: pegangannya struct native, isinya nilai bertag.
+            Expr::Call { func, args, .. }
+                if matches!(func.as_ref(), Expr::PathExpr { segments, .. }
+                    if matches!(tanpa_awalan_bawaan(segments), [a, _] if a == "ptr")) =>
+            {
+                let Expr::PathExpr { segments, .. } = func.as_ref() else { return None };
+                let [_, b] = tanpa_awalan_bawaan(segments) else { return None };
+                Some(match (b.as_str(), args.len()) {
+                    ("new", 0 | 1) | ("null", 0) => JrgType::Struct(super::codegen_ptr::LABEL_PTR.into()),
+                    ("get" | "deref" | "inc" | "dec", 1) | ("update", 2) => JrgType::Any,
+                    ("is_null", 1) => JrgType::Bool,
+                    ("addr", 1) => JrgType::int_bawaan(),
+                    ("set", 2) | ("free", 1) => JrgType::Unit,
+                    _ => return None,
+                })
             }
             // `fmt::sprint(..)`, `str::to_string(..)` dan `str::join(..)` selalu menjawab teks.
             Expr::Call { func, .. }
@@ -765,18 +999,26 @@ impl Codegen {
                 let Expr::PathExpr { segments, .. } = func.as_ref() else { return None };
                 let method = tanpa_awalan_bawaan(segments)[1].clone();
                 let sebagai = Expr::Method { obj: Box::new(args[0].clone()), method, args: args[1..].to_vec(), span: *span };
+                // Bentuk method tak terbaca (`s.to_int()`): tanda tangan `--doc` bentuk namespace-nya.
                 self.tipe_ekspresi(&sebagai, lokal, subst, nama_diri)
+                    .or_else(|| self.hasil_bawaan_m(&tanpa_awalan_bawaan(segments).join("::"), args, lokal, subst, nama_diri))
             }
             // `Tipe::method(x)`: tipenya dari ANOTASI method itu, seperti fungsi
             // bernama. Namespace bawaan (`math::abs`) tidak punya `impl`, jadi gugur.
-            Expr::Call { func, .. }
+            Expr::Call { func, args, .. }
                 if matches!(func.as_ref(), Expr::PathExpr { segments, .. } if segments.len() == 2) =>
             {
                 let Expr::PathExpr { segments, .. } = func.as_ref() else { return None };
-                let m = self.tables.find_method(&segments[0], &segments[1])?;
-                self.tipe_dari_anotasi(m.ret_type.as_ref()?, subst)
+                match self.tables.find_method(&segments[0], &segments[1]) {
+                    Some(m) => self.tipe_dari_anotasi(m.ret_type.as_ref()?, subst),
+                    // Builtin bernamespace berhasil skalar (`str::to_int(..)`): dari tanda tangan `--doc`, seperti nama
+                    // telanjang — dulu tak terbaca, jadi `[arr::join(..), str::to_int(..)]` disimpulkan `[]string`.
+                    None if self.unit_alias(&segments[0]).is_none() =>
+                        self.hasil_bawaan_m(&format!("{}::{}", segments[0], segments[1]), args, lokal, subst, nama_diri),
+                    None => None,
+                }
             }
-            Expr::Call { func, .. } => {
+            Expr::Call { func, args, .. } => {
                 let Expr::Ident(n, _) = func.as_ref() else { return None };
                 // NILAI fungsi di lokal (parameter, closure): tipe hasilnya sudah
                 // tertulis di tipenya — `fn jalankan(f) { return f() }`.
@@ -785,9 +1027,24 @@ impl Codegen {
                 }
                 // Rekursi: menyimpulkan tipe `f` dari `return f(..)` butuh
                 // tipe `f` itu sendiri. Digugurkan, tidak ditebak.
-                if n == nama_diri { return None; }
-                let f = self.tables.functions.get(&self.k(n))?;
-                self.tipe_dari_anotasi(f.ret_type.as_ref()?, subst)
+                if n == nama_diri || nama_diri.strip_prefix('\u{0}') == Some(n.as_str()) { return None; }
+                // Bawaan telanjang berhasil skalar (`len(x)`, `str(x)`): dari tanda tangan `--doc`, seperti `closure_bawaan`.
+                let Some(f) = self.tables.functions.get(&self.k(n)) else { return self.hasil_bawaan_m(n, args, lokal, subst, nama_diri) };
+                if let Some(te) = f.ret_type.as_ref() {
+                    return self.tipe_dari_anotasi(te, subst);
+                }
+                // Fungsi 0-argumen tanpa anotasi (`fn ubah() { return [8] }`): disimpulkan 1 lapis.
+                if !nama_diri.starts_with('\u{0}') && f.generics.params.is_empty() && f.params.is_empty() {
+                    if let FnBody::Block(b) = &*f.body {
+                        let batas = format!("\u{0}{}", f.name);
+                        let mut ketemu: Option<JrgType> = None;
+                        let mut dalam: Lokal = self.lokal_berganti_disimpul(b, &TypeSubst::new(), &Lokal::new()).into_iter()
+                            .map(|(n, t)| (format!("{}{}", AWALAN_TUMBUH, n), t)).collect();
+                        self.telusuri_blok(b, &mut dalam, &TypeSubst::new(), &mut ketemu, &batas);
+                        return ketemu.filter(|t| *t != JrgType::Never);
+                    }
+                }
+                None
             }
 
             // Ternary, `if … else`, dan `match`: tipe lengannya, kalau SEMUA lengan terbaca dan
@@ -807,19 +1064,36 @@ impl Codegen {
                 }
                 let a = self.tipe_ekspresi(then, lokal, subst, nama_diri)?;
                 let b = self.tipe_ekspresi(else_, lokal, subst, nama_diri)?;
-                (a == b).then_some(a)
+                sepakat([Some(a), Some(b)].into_iter())
+            }
+            // Cabang yang pasti menurut tipe statis (`typeof(d) == "enum:Option"` atas `int`): cuma itu yang diturunkan.
+            Expr::If(i) if i.init.is_none() && matches!(self.cabang_statis(i, lokal), Some(Some(_))) => {
+                let b = self.cabang_statis(i, lokal)??;
+                self.tipe_ekor_murni(b, lokal, subst, nama_diri).filter(|t| *t != JrgType::Never)
             }
             Expr::If(i) => {
                 let mut blok = vec![&i.then];
                 blok.extend(i.else_ifs.iter().map(|(_, _, b)| b));
                 blok.push(i.else_.as_ref()?);
                 sepakat(blok.into_iter().map(|b| self.tipe_ekor_murni(b, lokal, subst, nama_diri)))
+                    .filter(|t| *t != JrgType::Never)
             }
             // Lengan yang polanya MENGIKAT nama digugurkan: tipe nama itu tidak ada di `lokal`,
             // dan nama luar bernama sama akan dibaca sebagai gantinya.
             Expr::Match { scrutinee, arms, .. } => {
                 let ts = self.tipe_ekspresi(scrutinee, lokal, subst, nama_diri);
-                sepakat(arms.iter().map(|a| {
+                // Lengan `None` telanjang tidak bertipe sendiri (seperti ternary): lengan lain yang memberi, dan
+                // kalau semuanya menyimpang (`Some(d) => panik(..)`) hasilnya `Option<any>`.
+                let kosong = |a: &crate::parser::MatchArm| a.guard.is_none() && match &a.body {
+                    MatchBody::Expr(e) => match &**e {
+                        Expr::Ident(n, _) => n == "None",
+                        Expr::PathExpr { segments, .. } => segments.len() == 2 && segments[0] == "Option" && segments[1] == "None",
+                        _ => false,
+                    },
+                    MatchBody::Block(_) => false,
+                };
+                let ada_kosong = arms.iter().any(kosong);
+                let hasil = sepakat(arms.iter().filter(|a| !kosong(a)).map(|a| {
                     if a.guard.is_some() { return None; }
                     // Lengan yang polanya mengikat nama: tipenya dibaca dari tipe skrutini
                     // (`Some(v)` atas `Option<int>`); pola yang tidak dipahami digugurkan.
@@ -831,20 +1105,52 @@ impl Codegen {
                     };
                     let lokal = dalam.as_ref().unwrap_or(lokal);
                     match &a.body {
-                        MatchBody::Expr(e) => self.tipe_ekspresi(e, lokal, subst, nama_diri),
+                        MatchBody::Expr(e) => self.tipe_cabang(e, lokal, subst, nama_diri),
                         MatchBody::Block(b) => self.tipe_ekor_murni(b, lokal, subst, nama_diri),
                     }
-                }))
+                }));
+                if !ada_kosong { return hasil.filter(|t| *t != JrgType::Never); }
+                match hasil? {
+                    JrgType::Never => {
+                        let nama = crate::llvm::mangle::mangle_option(&JrgType::Any);
+                        self.opsi_tertunda.borrow_mut().insert(nama.clone(), JrgType::Any);
+                        Some(JrgType::Enum(nama))
+                    }
+                    t @ JrgType::Enum(_) if matches!(&t, JrgType::Enum(n) if n.starts_with("Option$")) => Some(t),
+                    _ => None,
+                }
             }
 
             _ => None,
         }
     }
 
+    /// Nama dan tipe yang diikat `x := e`, `a, b := e, f`, dan `a, b := tuple`; yang tak terbaca dilewati (#1623).
+    pub(crate) fn ikatan_pendek(&self, d: &ShortDeclStmt, lokal: &Lokal, subst: &TypeSubst, nama_diri: &str) -> Vec<(String, JrgType)> {
+        let tipe: Vec<Option<JrgType>> = match d.values.as_slice() {
+            [v] if d.names.len() > 1 => match self.tipe_ekspresi(v, lokal, subst, nama_diri) {
+                Some(JrgType::Tuple(ts)) if ts.len() == d.names.len() => ts.into_iter().map(Some).collect(),
+                _ => return Vec::new(),
+            },
+            vs if vs.len() == d.names.len() => vs.iter().map(|v| self.tipe_ekspresi(v, lokal, subst, nama_diri)).collect(),
+            _ => return Vec::new(),
+        };
+        d.names.iter().zip(tipe).filter(|(n, _)| *n != "_").filter_map(|(n, t)| Some((n.clone(), t?))).collect()
+    }
+
+    /// Nama yang diikat `let (a, b) = e` (juga hasil urai `a, b := e`) beserta tipenya; yang bernama satu diurus pemanggilnya.
+    pub(crate) fn ikatan_let(&self, l: &crate::parser::LetStmt, lokal: &Lokal, subst: &TypeSubst, nama_diri: &str) -> Vec<(String, JrgType)> {
+        if pola_nama(&l.pattern).is_some() { return Vec::new(); }
+        self.tipe_ekspresi(&l.init, lokal, subst, nama_diri).and_then(|t| self.ikatan_pola(&l.pattern, &t)).unwrap_or_default()
+    }
+
     /// Nama yang diikat pola `p` atas nilai bertipe `t`, beserta tipenya. `None` kalau bentuk
     /// polanya tidak dipahami di sini — pemanggilnya menyerah, tidak menebak.
     pub(crate) fn ikatan_pola(&self, p: &crate::parser::Pattern, t: &JrgType) -> Option<Vec<(String, JrgType)>> {
         use crate::parser::Pattern;
+        // Muatan rekursif tersimpan sebagai penunjuk, tapi nama yang mengikatnya bertipe isinya: `c = r` atas rantai enum
+        // dulu disangka ganti jenis, dan tiap langkah menyalin seluruh sisa rantainya.
+        if let JrgType::Kotak(isi) = t { return self.ikatan_pola(p, isi); }
         match p {
             Pattern::Wildcard(_) | Pattern::Literal { .. } | Pattern::Range { .. } => Some(Vec::new()),
             Pattern::Ident { name, .. } if name.starts_with(char::is_uppercase) => Some(Vec::new()),
@@ -853,15 +1159,46 @@ impl Codegen {
             Pattern::Enum { variant, inner: Some(dalam), .. } => {
                 let JrgType::Enum(en) = t else { return None };
                 let muatan = match variant.as_str() {
-                    "Some" => self.option_args.get(en).cloned()
-                        .or_else(|| self.opsi_tertunda.borrow().get(en).cloned())?,
-                    "Ok" => self.result_args.get(en)?.0.clone(),
-                    "Err" => self.result_args.get(en)?.1.clone(),
-                    _ => return None,
+                    "Some" if self.option_args.contains_key(en) => self.option_args.get(en).cloned()?,
+                    "Some" if self.opsi_tertunda.borrow().contains_key(en) => self.opsi_tertunda.borrow().get(en).cloned()?,
+                    "Ok" if self.result_args.contains_key(en) => self.result_args.get(en)?.0.clone(),
+                    "Err" if self.result_args.contains_key(en) => self.result_args.get(en)?.1.clone(),
+                    _ => {
+                        let mut ts = self.types.enums.get(en)?.variants.iter().find(|v| v.name == *variant)?.payload.field_types();
+                        if ts.len() == 1 { ts.remove(0) } else { JrgType::Tuple(ts) }
+                    }
                 };
                 self.ikatan_pola(dalam, &muatan)
             }
-            _ => None,
+            Pattern::Binding { name, inner, .. } => {
+                let mut v = self.ikatan_pola(inner, t).unwrap_or_default();
+                v.push((name.clone(), t.clone()));
+                Some(v)
+            }
+            // Bagian yang tak terbaca tidak menggugurkan yang lain (#1623).
+            Pattern::Tuple { elems, .. } => {
+                let JrgType::Tuple(ts) = t else { return None };
+                (ts.len() == elems.len()).then(|| elems.iter().zip(ts).flat_map(|(p, t)| self.ikatan_pola(p, t).unwrap_or_default()).collect())
+            }
+            Pattern::Struct { fields, .. } => {
+                let JrgType::Struct(sn) = t else { return None };
+                let l = self.types.structs.get(sn)?;
+                Some(fields.iter().filter_map(|f| Some((f, &l.fields[l.field_index(&f.name)?].1)))
+                    .flat_map(|(f, t)| self.ikatan_pola(&f.pat, t).unwrap_or_default()).collect())
+            }
+            Pattern::Array { before, rest, after, .. } => {
+                let (JrgType::Array(e, _) | JrgType::Slice(e)) = t else { return None };
+                let mut v: Vec<_> = before.iter().chain(after).flat_map(|p| self.ikatan_pola(p, e).unwrap_or_default()).collect();
+                if let Some(Some(n)) = rest { v.push((n.clone(), JrgType::Slice(e.clone()))); }
+                Some(v)
+            }
+            // `A(x) | B(x)`: cuma kalau semua alternatif mengikat jenis yang sama.
+            Pattern::Or { pats, .. } => {
+                let urut = |p: &crate::parser::Pattern| { let mut v = self.ikatan_pola(p, t)?; v.sort_by(|a, b| a.0.cmp(&b.0)); Some(v) };
+                let awal = urut(pats.first()?)?;
+                pats[1..].iter().all(|p| urut(p).as_ref() == Some(&awal)).then_some(awal)
+            }
+            Pattern::Ref { inner, .. } => self.ikatan_pola(inner, t),
         }
     }
 
@@ -869,16 +1206,48 @@ impl Codegen {
     fn tipe_ekor_murni(&self, b: &Block, lokal: &Lokal, subst: &TypeSubst, nama_diri: &str)
         -> Option<JrgType>
     {
-        if !b.stmts.is_empty() { return None; }
-        self.tipe_ekspresi(b.tail.as_ref()?, lokal, subst, nama_diri)
+        // `if` yang pasti TIDAK diambil (`typeof(d) == ".."` atas `int`, tanpa `else`) tidak berefek: dilewati.
+        let mati = |st: &Stmt| {
+            let i = match st { Stmt::If(i) => i, Stmt::Expr(e) => match &**e { Expr::If(i) => i, _ => return false }, _ => return false };
+            i.init.is_none() && matches!(self.cabang_statis(i, lokal), Some(None))
+        };
+        if !b.stmts.iter().all(mati) { return None; }
+        self.tipe_cabang(b.tail.as_ref()?, lokal, subst, nama_diri)
+    }
+
+    /// Tipe ekor sebuah CABANG: `panik(..)` bawaan (bukan `fn panik` milik program) `Never`, jadi tidak ikut menentukan
+    /// (`Some(d) => panik(..)`, `if c { d } else { panik(..) }`). Cuma di cabang: di tempat lain `Never` jadi `ret void undef`.
+    fn tipe_cabang(&self, e: &Expr, lokal: &Lokal, subst: &TypeSubst, nama_diri: &str) -> Option<JrgType> {
+        let panik = matches!(e, Expr::Call { func, .. } if matches!(&**func, Expr::Ident(n, _) if n == "panik"))
+            && !lokal.contains_key("panik") && !self.tables.functions.contains_key("panik");
+        if panik { return Some(JrgType::Never); }
+        // `if` di cabang: cabangnya sendiri boleh `Never`, yang memutuskan lengan lain.
+        let Expr::If(i) = e else { return self.tipe_ekspresi(e, lokal, subst, nama_diri) };
+        if i.init.is_none() {
+            if let Some(Some(b)) = self.cabang_statis(i, lokal) { return self.tipe_ekor_murni(b, lokal, subst, nama_diri); }
+        }
+        let mut blok = vec![&i.then];
+        blok.extend(i.else_ifs.iter().map(|(_, _, b)| b));
+        blok.push(i.else_.as_ref()?);
+        sepakat(blok.into_iter().map(|b| self.tipe_ekor_murni(b, lokal, subst, nama_diri)))
     }
 }
 
 /// Satu tipe kalau semua kandidat terbaca dan sama; selain itu `None`.
-fn sepakat(mut tipe: impl Iterator<Item = Option<JrgType>>) -> Option<JrgType> {
-    let pertama = tipe.next()??;
-    for t in tipe { if t? != pertama { return None; } }
-    Some(pertama)
+/// Lengan `Never` (divergen, atau panggilan rekursif yang tipenya belum diketahui) tidak menyumbang tipe.
+fn sepakat(tipe: impl Iterator<Item = Option<JrgType>>) -> Option<JrgType> {
+    let mut hasil: Option<JrgType> = None;
+    for t in tipe {
+        let t = t?;
+        match &hasil {
+            _ if t == JrgType::Never => {}
+            None => hasil = Some(t),
+            Some(h) if *h == t => {}
+            Some(h) if *h == JrgType::Never => hasil = Some(t),
+            _ => return None,
+        }
+    }
+    Some(hasil.unwrap_or(JrgType::Never))
 }
 
 /// Pola yang tidak mengikat nama apa pun: literal, `_`, rentang, varian unit, alternasinya.
@@ -890,5 +1259,50 @@ fn pola_tanpa_ikatan(p: &crate::parser::Pattern) -> bool {
         Pattern::Enum { inner: None, .. } => true,
         Pattern::Or { pats, .. } => pats.iter().all(pola_tanpa_ikatan),
         _ => false,
+    }
+}
+
+/// Tipe hasil skalar sebuah bawaan menurut tanda tangan `--doc`-nya (`len(x) -> int`); selain skalar, `None`.
+/// Aturan M (rencana pecahan): `math::` menjawab `f32` kalau ada argumen `f32` dan tidak ada yang `float`.
+pub(crate) fn hasil_m_f32(arg: &[&JrgType]) -> bool {
+    arg.iter().any(|t| **t == JrgType::F32) && !arg.iter().any(|t| **t == JrgType::F64)
+}
+
+impl Codegen {
+    /// Tipe `get_or`/`unwrap_or`: isinya, atau tipe yang memuat isi dan cadangannya (`Codegen::cadangan`, #1679).
+    /// Cadangan yang tipenya tak terbaca: `None`.
+    pub(crate) fn dengan_cadangan(&self, isi: &JrgType, e: &Expr, lokal: &Lokal, subst: &TypeSubst, nama_diri: &str) -> Option<JrgType> {
+        let lain = super::codegen_expr::tipe_bawaan_ekspresi(e).or_else(|| self.tipe_ekspresi(e, lokal, subst, nama_diri))?;
+        Some(super::codegen_math_bertag::tipe_cadangan(isi, &lain))
+    }
+
+    /// `tipe_hasil_bawaan`, dengan hasil pecahan `math::` mengikuti jenis argumennya (`|| math::sqrt(a)` atas `f32` dulu
+    /// dilebarkan jadi `float`, #1671). Argumen yang tak terbaca membuat hasilnya tak terbaca juga.
+    fn hasil_bawaan_m(&self, nama: &str, args: &[Expr], lokal: &Lokal, subst: &TypeSubst, nama_diri: &str) -> Option<JrgType> {
+        let t = tipe_hasil_bawaan(nama)?;
+        let math = nama.starts_with("math::") || crate::vm::ada_builtin(&format!("math::{}", nama));
+        if t != JrgType::pecahan_bawaan() || !math || args.is_empty() { return Some(t); }
+        let ts = args.iter().map(|a| self.tipe_ekspresi(a, lokal, subst, nama_diri)).collect::<Option<Vec<_>>>()?;
+        // Jenis `f32` di dalam nilai bertag baru diketahui saat jalan, jadi hasilnya bertag juga (#1679).
+        if self.pecahan_lain && ts.contains(&JrgType::Any) && !ts.contains(&JrgType::F64) { return Some(JrgType::Any); }
+        Some(if hasil_m_f32(&ts.iter().collect::<Vec<_>>()) { JrgType::F32 } else { t })
+    }
+}
+
+pub(crate) fn tipe_hasil_bawaan(nama: &str) -> Option<JrgType> {
+    // Konstruktor vektor SIMD (`f32x4(..)`, di balik `JRG_SIMD=1`) menjawab vektornya sendiri.
+    if crate::simd::simd_sungguhan() {
+        let dasar = nama.strip_suffix("::load").or_else(|| nama.strip_suffix("::splat"))
+            .or_else(|| nama.strip_suffix("::from")).unwrap_or(nama);
+        if let Some((n, _)) = crate::simd::SEMUA.iter().find(|(n, j)| *n == dasar && j.isi != crate::simd::Isi::Penanda) {
+            return Some(JrgType::Vektor(n));
+        }
+    }
+    if matches!(nama, "math::wrap_add" | "math::wrap_sub" | "math::wrap_mul") { return Some(JrgType::U64); }
+    if !crate::vm::ada_builtin(nama) { return None; }
+    let t = crate::interpreter::arity::tanda_tangan(nama)?;
+    match t.rsplit("->").next()?.trim() {
+        "bool" => Some(JrgType::Bool), "int" => Some(JrgType::int_bawaan()), "float" => Some(JrgType::pecahan_bawaan()),
+        "string" => Some(JrgType::Str), _ => None,
     }
 }

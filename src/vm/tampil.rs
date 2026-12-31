@@ -8,7 +8,7 @@ pub const NAMA_HOOK: &str = crate::interpreter::tampil::NAMA_HOOK;
 
 /// Builtin yang keluarannya DIBACA MANUSIA, jadi argumennya lewat hook.
 pub const BUILTIN_CETAK: &[&str] = &[
-    "wok", "wok_", "eprint", "tok",
+    "wok", "wok_", "eprint", "tok", "str",
     "fmt::wok", "fmt::wok_", "fmt::eprint", "fmt::sprint", "fmt::tok",
     // `x.to_string()`: keluarannya dibaca manusia, jadi ia lewat hook juga —
     // termasuk untuk nilai bersarang.
@@ -27,12 +27,40 @@ impl Vm {
                  argumennya: `terap(f, [1, 2])`".to_string())),
         };
         let daftar = match args.get(1) {
-            Some(VmValue::Array(a)) => a.lock().unwrap().clone(),
+            Some(VmValue::Array(a)) => a.lock().unwrap().to_vec(),
             Some(lain) => return Err(VmError::new(format!(
                 "terap: argumen 2 harus array, dapat `{}`", lain.type_name_penuh()))),
             None => Vec::new(),
         };
         self.call_value_immediate(f, daftar)
+    }
+
+    /// `tangkap(f)`: `selesaikan_dari` sudah melepas bingkai dan menjalankan `defer`-nya, jadi galatnya cukup direkam.
+    pub(crate) fn tangkap_vm(&mut self, args: &[VmValue]) -> VmResult<VmValue> {
+        use crate::interpreter::tangkap;
+        let f = match args.first() {
+            Some(v) if v.bisa_dipanggil() => v.clone(),
+            Some(lain) => return Err(super::vm::VmError::new(tangkap::pesan_bukan_fungsi(&lain.type_name_penuh()))),
+            None => return Err(super::vm::VmError::new(tangkap::pesan_bukan_fungsi("()"))),
+        };
+        let wajib = match &f {
+            VmValue::Function(fu) => fu.arity_min as usize,
+            VmValue::Closure(c) => c.func.arity_min as usize,
+            _ => 0,
+        };
+        if wajib > 0 { return Err(super::vm::VmError::new(tangkap::pesan_butuh_argumen(wajib))); }
+        match self.call_value_immediate(f, Vec::new()) {
+            Ok(v) => Ok(VmValue::varian("Result", "Ok", Some(v))),
+            Err(e) => {
+                let r = tangkap::rekam(&e.msg, e.span);
+                let mut m = std::collections::HashMap::new();
+                m.insert("pesan".to_string(), VmValue::str(r.pesan));
+                m.insert("berkas".to_string(), VmValue::str(r.berkas));
+                m.insert("baris".to_string(), VmValue::Int(r.baris));
+                m.insert("kolom".to_string(), VmValue::Int(r.kolom));
+                Ok(VmValue::varian("Result", "Err", Some(VmValue::struktur(tangkap::NAMA, m))))
+            }
+        }
     }
 
     /// `terap_bernama(f, posisional, nama, nilai)` — mesin di balik gula `f(a, b:
@@ -52,7 +80,7 @@ impl Vm {
         let galat = |m: String| VmError::new(crate::interpreter::pesan_terap_bernama(&m));
         let ambil = |i: usize| -> VmResult<Vec<VmValue>> {
             match args.get(i) {
-                Some(VmValue::Array(a)) => Ok(a.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+                Some(VmValue::Array(a)) => Ok(a.lock().unwrap_or_else(|p| p.into_inner()).to_vec()),
                 None => Ok(Vec::new()),
                 Some(lain) => Err(galat(format!("argumen ke-{} harus array, dapat `{}`",
                                                 i + 1, lain.type_name_penuh()))),
@@ -90,6 +118,7 @@ impl Vm {
             NK::Router { metode } => return Some(self.pasang_route_vm(metode, args)),
             NK::Serve => return Some(self.serve_vm(args)),
             NK::Terap => return Some(self.terap_vm(args)),
+            NK::Tangkap => return Some(self.tangkap_vm(args)),
             NK::TerapBernama => return Some(self.terap_bernama_vm(args)),
             NK::Hof { nama } => return Some(self.hof_lewat_nilai(nama, args)),
             NK::Ffi { nomor } => return Some(self.ffi_vm(nomor, args)),
@@ -144,11 +173,37 @@ impl Vm {
     /// Ubah tiap argumen yang punya hook jadi string, di tempat.
     pub(crate) fn siapkan_argumen_cetak(&mut self, args: &mut [VmValue]) -> VmResult<()> {
         for a in args.iter_mut() {
-            if Self::mungkin_punya_hook(a) {
+            // Tanpa struct/enum di dalamnya tidak mungkin berkait: dibiarkan ke `Display` yang berpenjaga stack
+            // (`tampil` rekursif; `str(a)` atas larik sejuta tingkat dulu kehabisan stack).
+            if Self::mungkin_punya_hook(a) && self.memuat_kait(a) {
                 *a = VmValue::str(self.tampil(a)?);
             }
         }
         Ok(())
+    }
+
+    /// Ada nilai bertipe yang PUNYA kait `to_string` di dalam `v`? Ditelusuri TANPA rekursi, tiap tipe dicari sekali.
+    fn memuat_kait(&self, v: &VmValue) -> bool {
+        let mut sudah: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        let mut tumpuk = vec![v.clone()];
+        while let Some(x) = tumpuk.pop() {
+            match &x {
+                VmValue::Map(m) => {
+                    if let Some(t) = m.nama_tipe() {
+                        let ada = match sudah.get(t) {
+                            Some(b) => *b,
+                            None => { let b = self.metode_pemakai(t, NAMA_HOOK).is_some(); sudah.insert(t.to_string(), b); b }
+                        };
+                        if ada { return true; }
+                    }
+                    if let Some((_, _, Some(p))) = x.bagian_enum() { tumpuk.push(p.clone()); }
+                    tumpuk.extend(m.lock().unwrap().values().cloned());
+                }
+                VmValue::Array(a) | VmValue::Tuple(a) => tumpuk.extend(a.lock().unwrap().iter().cloned()),
+                _ => {}
+            }
+        }
+        false
     }
 
     /// Ubah sebuah nilai jadi teks seperti yang dilihat pengguna.
@@ -163,7 +218,7 @@ impl Vm {
                 let bagian_enum = v.bagian_enum().map(|(_, var, p)| (var.to_string(), p.cloned()));
                 let isi: Vec<(String, VmValue)> = {
                     let g = m.lock().unwrap();
-                    let mut kunci: Vec<String> = g.keys().cloned().collect();
+                    let mut kunci: Vec<String> = g.keys().map(|k| k.to_string()).collect();
                     kunci.sort();
                     kunci.into_iter().map(|k| { let v = g[&k].clone(); (k, v) }).collect()
                 };
@@ -190,7 +245,7 @@ impl Vm {
                 Ok(format!("{} {{{}}}", crate::ruang_tipe::bersih(&awalan), bagian.join(", ")))
             }
             VmValue::Array(a) => {
-                let isi: Vec<VmValue> = a.lock().unwrap().clone();
+                let isi: Vec<VmValue> = a.lock().unwrap().to_vec();
                 let mut bagian = Vec::with_capacity(isi.len());
                 for x in &isi {
                     bagian.push(self.tampil(x)?);
@@ -209,7 +264,7 @@ impl Vm {
         }
     }
 
-    fn mungkin_punya_hook(v: &VmValue) -> bool {
+    pub(crate) fn mungkin_punya_hook(v: &VmValue) -> bool {
         matches!(v, VmValue::Map(_) | VmValue::Array(_) | VmValue::Tuple(_))
     }
 
@@ -479,10 +534,13 @@ impl Vm {
         let ch_kirim = ch.clone();
         let label = tipe.to_string();
 
+        // Badan tugas aktor kebuntuan (`antrean::buntu`), dihitung SEBELUM utasnya lahir.
+        let aktor = crate::antrean::buntu::lahir();
         let hasil = std::thread::Builder::new()
             .name("jrg-tugas".to_string())
             .stack_size(crate::interpreter::Interpreter::INTERPRETER_STACK_SIZE)
             .spawn(move || {
+                let _aktor = aktor;
                 crate::interpreter::catat_puncak_stack();
                 let mut vm = crate::vm::vm::Vm::new();
                 // Global pemanggil disalin, BUKAN dibagi: `VmValue` agregat sudah berupa
@@ -499,7 +557,9 @@ impl Vm {
             });
 
         if let Err(e) = hasil {
-            return Err(super::vm::VmError::new(format!("{}: tidak bisa membuat thread: {}", nama, e)));
+            // Kalimat yang sama dengan interpreter (`tugas.rs`): di peramban tidak ada thread sama sekali.
+            return Err(super::vm::VmError::new(crate::host::tanpa_thread(&format!("`{}::new`", tipe), &e)
+                .unwrap_or_else(|| format!("{}: tidak bisa membuat thread: {}", nama, e))));
         }
 
         let mut map = std::collections::HashMap::new();

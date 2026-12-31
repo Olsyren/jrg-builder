@@ -18,12 +18,58 @@ pub fn nama_instans(dasar: &str, args: &[JrgType]) -> String {
     format!("{}${}", dasar, frag.join("$"))
 }
 
+/// Parameter tipe yang terlihat lagi dengan jenis lain (`maks(1, 2.5)`, `o.map_or("k", |v| v + 1)`) bertag, seperti acuan yang
+/// tidak menyatukan jenis argumen. Dulu yang terakhir (atau pertama) menang: argumen lain ditolak, atau `f32` melebar diam-diam (#1682).
+pub(crate) fn ikat_param(subst: &mut TypeSubst, nama: &str, t: &JrgType, baru_menang: bool) {
+    fn bertag(t: &JrgType) -> bool {
+        match t {
+            JrgType::Any => true,
+            JrgType::Array(e, _) | JrgType::Slice(e) | JrgType::Dict(e) => bertag(e),
+            JrgType::Tuple(ts) => ts.iter().any(bertag),
+            _ => false,
+        }
+    }
+    let hasil = match subst.get(nama) {
+        None => t.clone(),
+        Some(lama) => {
+            let s = super::codegen_any::satukan_jenis(lama, t);
+            // `f(b, [1, 2, 3])` atas `b` berisi `[1]int`: panjang larik bukan bagian dari `T` (#1735).
+            let beda_panjang = lama != t && super::codegen_any::luruh(lama) == super::codegen_any::luruh(t);
+            if bertag(&s) || beda_panjang { s } else if baru_menang { t.clone() } else { return }
+        }
+    };
+    subst.insert(nama.to_string(), hasil);
+}
+
+/// Argumen tipe yang disimpulkan dari sebuah nilai: panjang larik literal bukan bagian tipenya, jadi `K { i: [0] }`
+/// bisa tumbuh atau diganti larik lain (#1661).
+pub(crate) fn argumen_simpulan(t: &JrgType) -> JrgType {
+    match t {
+        JrgType::Array(_, 0) => JrgType::Slice(Box::new(JrgType::Any)),
+        JrgType::Tuple(ts) => JrgType::Tuple(ts.iter().map(argumen_simpulan).collect()),
+        t => super::codegen_any::luruh(t),
+    }
+}
+
 impl Codegen {
     /// Parameter tipe struct `nama`, kalau ia generik.
     pub(crate) fn param_struct(&self, nama: &str) -> Option<Vec<String>> {
         let d = self.tables.structs.get(nama)?;
         if d.generics.params.is_empty() { return None; }
         Some(d.generics.params.iter().map(|p| p.name.clone()).collect())
+    }
+
+    /// Argumen tipe simpulan untuk struct generik `dasar`: parameter yang jadi tipe sebuah field (`i: T`) bertag kalau field
+    /// itu di mana pun ditugasi jenis lain (`k.i = "s"` atas `K { i: 1 }`, #1673).
+    pub(crate) fn argumen_dibuka(&self, dasar: &str, params: &[String], mut args: Vec<JrgType>) -> Vec<JrgType> {
+        for (_, f) in self.tables.field_rata(dasar) {
+            let crate::parser::TypeExpr::Named(nt) = &f.ty else { continue };
+            let Some(i) = params.iter().position(|p| *p == nt.name).filter(|i| nt.args.is_empty() && *i < args.len()) else { continue };
+            let Some(tulis) = self.tulis_field.get(&format!("={}", f.name)) else { continue };
+            let kosong = |t: &JrgType| matches!(t, JrgType::Array(_, 0)) && matches!(args[i], JrgType::Slice(_));
+            if tulis.iter().any(|t| !kosong(t) && super::codegen_any::ganti_jenis_bebas(&args[i], t)) { args[i] = JrgType::Any; }
+        }
+        args
     }
 
     /// Daftarkan (sekali) tata letak `dasar<args>` dan kembalikan nama instansnya.
@@ -125,7 +171,7 @@ impl Codegen {
         }
         let luar = self.cur_fn_generics.clone();
         let args: Vec<JrgType> = params.iter()
-            .map(|p| subst.get(p).or_else(|| luar.get(p)).cloned().unwrap_or(JrgType::Any)).collect();
+            .map(|p| subst.get(p).map(argumen_simpulan).or_else(|| luar.get(p).cloned()).unwrap_or(JrgType::Any)).collect();
         self.instantiate_enum(dasar, &args)
     }
 
@@ -151,14 +197,19 @@ impl Codegen {
         }
     }
 
+    /// Tipe parameter `fn(T, ..)` yang ditulis callee, kalau semuanya sudah terikat dan jumlahnya cocok.
+    pub(crate) fn tipe_param_fungsi(&mut self, te: &TypeExpr, n: usize, subst: &TypeSubst) -> Option<Vec<JrgType>> {
+        let TypeExpr::Fn(f) = te else { return None };
+        if f.params.len() != n { return None; }
+        f.params.iter().map(|t| self.resolve_type_with_subst(t, subst).ok()).collect()
+    }
+
     /// Cocokkan tipe yang DITULIS dengan tipe sebuah nilai, mengikat parameter `params`
     /// yang belum terikat. Yang tidak memberi keterangan (array kosong, `nil`) dilewati.
     pub(crate) fn satukan(&self, te: &TypeExpr, t: &JrgType, params: &[String], subst: &mut TypeSubst) {
         match (te, t) {
             (_, JrgType::Never) | (_, JrgType::Nil) => {}
-            (TypeExpr::Named(nt), _) if nt.args.is_empty() && params.contains(&nt.name) => {
-                subst.entry(nt.name.clone()).or_insert_with(|| t.clone());
-            }
+            (TypeExpr::Named(nt), _) if nt.args.is_empty() && params.contains(&nt.name) => ikat_param(subst, &nt.name, t, false),
             (TypeExpr::Slice(s), JrgType::Slice(e)) => self.satukan(&s.elem, e, params, subst),
             (TypeExpr::Slice(s), JrgType::Array(e, n)) if *n > 0 => self.satukan(&s.elem, e, params, subst),
             (TypeExpr::Array(a), JrgType::Array(e, n)) if *n > 0 => self.satukan(&a.elem, e, params, subst),
@@ -174,6 +225,8 @@ impl Codegen {
                     self.satukan(&nt.args[1], &b, params, subst);
                 }
             }
+            // `map[string]T` mengikat `T` ke tipe nilai dict — dulu tidak, jadi `T` jadi `any` dan dict `i128` gagal dikotakkan.
+            (TypeExpr::Map(m), JrgType::Dict(v)) => self.satukan(&m.val, v, params, subst),
             (TypeExpr::Named(nt), JrgType::Dict(v)) if nt.name == "dict" && !nt.args.is_empty() => {
                 self.satukan(&nt.args[nt.args.len() - 1], v, params, subst);
             }

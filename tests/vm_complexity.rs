@@ -4,13 +4,7 @@ mod bersama;
 use std::process::Command;
 use std::time::Instant;
 
-fn jrgc() -> std::path::PathBuf {
-    let mut p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("target");
-    p.push(if cfg!(debug_assertions) { "debug" } else { "release" });
-    p.push("jrgc");
-    p
-}
+fn jrgc() -> std::path::PathBuf { std::path::PathBuf::from(env!("CARGO_BIN_EXE_jrgc")) }
 
 /// Waktu tercepat dari beberapa percobaan, lewat backend `--vm`.
 fn vm_tercepat(src: &str, kali: usize) -> f64 {
@@ -502,5 +496,77 @@ fn membaca_teks_tidak_ikut_panjangnya_di_vm() {
         assert!(rasio < 12.0,
             "`{}`: teks 64x lebih panjang membuat 20 ribu pembacaan {:.1}x lebih lama di --vm ({:.1} → {:.1} ms)",
             baca, rasio, kecil * 1e3, besar * 1e3);
+    }
+}
+
+/// Fase AMAN-43 (butir antrean "pop dua pernyataan kuadrat"): `pop` atas larik yang tidak dibaca lagi
+/// sebelum ditimpa memindahkannya (`capture::pindah_sebelum_ditimpa`) — dulu 56–69x untuk 8x n di --vm.
+#[test]
+fn pop_yang_ditimpa_tetap_linear_di_vm() {
+    for (nama, bentuk) in [
+        ("dua pernyataan `let r = arr::pop(a); a = r[0]`", "let r = arr::pop(a)\n a = r[0]\n s += r[1].unwrap_or(0)"),
+        ("dua pernyataan `let r = a.pop(); a = r[0]`", "let r = a.pop()\n a = r[0]\n s += r[1].unwrap_or(0)"),
+        ("bongkar `a, x = a.pop()`", "var x = Option::None\n a, x = a.pop()\n s += x.unwrap_or(0)"),
+    ] {
+        let sumber = |n: usize| format!("package main\npub fn main() {{ var a = []\n for i in 0..{n} {{ a = arr::push(a, i) }}\n var s = 0\n \
+             for i in 0..{n} {{ {bentuk} }}\n assert_eq(len(a), 0)\n wok(s) }}\n", n = n, bentuk = bentuk);
+        let kecil = vm_tercepat(&sumber(4000), 3);
+        let besar = vm_tercepat(&sumber(32000), 3);
+        let rasio = besar / kecil.max(1e-6);
+        assert!(rasio < 24.0, "{} di --vm: n=4000 {:.3}s, n=32000 {:.3}s (rasio {:.1}x, ambang 24x; linear ~8x, \
+            kuadratik ~64x)", nama, kecil, besar, rasio);
+    }
+}
+
+/// P3-muat di `--vm`: `xs = v.store(xs, i)` memindah larik (`AmbilLokal`) dan menulis di tempat; `T::load` membaca
+/// N elemen. Dua-duanya linear.
+#[test]
+fn muat_simpan_vektor_tetap_linear_di_vm() {
+    let dir = crate::bersama::dir_unik("jrg-muat-simd-vm");
+    std::fs::create_dir_all(&dir).expect("bikin dir");
+    let file = dir.join("uji.jrg");
+    let tercepat_simd = |src: &str| -> f64 {
+        std::fs::write(&file, src).expect("tulis");
+        let mut best = f64::MAX;
+        for _ in 0..2 {
+            let t = Instant::now();
+            let out = Command::new(jrgc()).arg(&file).arg("--vm").env("JRG_SIMD", "1").output().expect("jrgc");
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        best
+    };
+    for (nama, badan) in [
+        ("xs = v.store(xs, i)", "xs = v.store(xs, i)"),
+        ("s = s + f64x4::load(xs, i)", "s = s + f64x4::load(xs, i)"),
+    ] {
+        let prog = |n: usize| format!(
+            "package main\npub fn main() {{\n  var xs = arr::fill(0.5, {n})\n  let v = f64x4(1, 2, 3, 4)\n  \
+             var s = f64x4(0, 0, 0, 0)\n  var i = 0\n  while i + 4 <= len(xs) {{ {badan}\n i = i + 4 }}\n  \
+             assert_eq(len(xs), {n})\n}}\n");
+        let kecil = tercepat_simd(&prog(4000));
+        let besar = tercepat_simd(&prog(32000));
+        let rasio = besar / kecil.max(1e-6);
+        assert!(rasio < 24.0, "VM: `{}` kuadratik? n=4000 {:.3}s, n=32000 {:.3}s (rasio {:.1}x, ambang 24x)",
+            nama, kecil, besar, rasio);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `sort_by` dan operasi himpunan atas bilangan/teks: n log n dan linear, dulu kuadratik (#1555, #1556).
+#[test]
+fn urut_dan_himpunan_tidak_kuadratik_di_vm() {
+    for (nama, bentuk) in [
+        ("arr::sort_by", "s += len(arr::sort_by(a, |x, y| x - y))"),
+        ("arr::sort_by_key", "s += len(arr::sort_by_key(a, |x| x))"),
+        ("arr::unique", "s += len(arr::unique(a))"),
+        ("arr::union/intersect/difference", "s += len(arr::union(a, a)) + len(arr::intersect(a, a)) + len(arr::difference(a, a))"),
+    ] {
+        let sumber = |n: usize| format!("package main\npub fn main() {{ var a = []\n for i in 0..{n} {{ a = arr::push(a, (i * 7919) % 1000003) }}\n \
+             var s = 0\n {bentuk}\n assert(s > 0) }}\n", n = n, bentuk = bentuk);
+        let kecil = vm_tercepat(&sumber(4000), 3);
+        let besar = vm_tercepat(&sumber(32000), 3);
+        let rasio = besar / kecil.max(1e-6);
+        assert!(rasio < 24.0, "{}: n=4000 {:.3}s, n=32000 {:.3}s (rasio {:.1}x, ambang 24x)", nama, kecil, besar, rasio);
     }
 }

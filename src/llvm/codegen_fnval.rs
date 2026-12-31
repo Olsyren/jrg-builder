@@ -14,6 +14,9 @@ impl Codegen {
                 self.pancarkan_pembungkus(&pembungkus, &asli, &params, &ret),
             KerjaFn::TampilKotak => self.pancarkan_tampil_kotak(),
             KerjaFn::SamaDaun => self.pancarkan_sama_daun(),
+            KerjaFn::AnyTeks { nama } => self.pancarkan_any_teks(nama),
+            KerjaFn::AnyOp { op } => self.pancarkan_any_op(&op),
+            KerjaFn::AnyF128 { op } => self.pancarkan_any_f128(&op),
             KerjaFn::Adaptor { nama, dari, ke } => self.pancarkan_adaptor(&nama, &dari, &ke),
             KerjaFn::Jembatan { nama, ty } => self.pancarkan_adaptor_jembatan(&nama, &ty),
             KerjaFn::Uji { badan, tes, span } => self.pancarkan_badan_uji(&badan, &tes, span),
@@ -21,10 +24,13 @@ impl Codegen {
             KerjaFn::BantuTipe { jenis, ty } => self.pancarkan_bantu_tipe(jenis, &ty),
             KerjaFn::Tunda { nama, panggilan, beku, generik } =>
                 self.pancarkan_situs_tunda(&nama, &panggilan, &beku, generik),
-            KerjaFn::Closure { nama, params, ret, body, tangkap, rantai_hasil } => {
-                let lama = std::mem::replace(&mut self.badan_spawn, self.closure_spawn.contains(&nama));
-                let r = self.pancarkan_closure(&nama, &params, &ret, &body, &tangkap, &rantai_hasil);
+            KerjaFn::Closure { nama, params, ret, body, tangkap, rantai_hasil, bebas } => {
+                let spawn = self.closure_spawn.contains(&nama);
+                let lama = std::mem::replace(&mut self.badan_spawn, spawn);
+                self.kirim_akhir = if spawn { Self::kiriman_ujung(&body) } else { None };
+                let r = self.pancarkan_closure(&nama, &params, &ret, &body, &tangkap, &rantai_hasil, bebas);
                 self.badan_spawn = lama;
+                self.kirim_akhir = None;
                 r
             }
         }
@@ -32,16 +38,7 @@ impl Codegen {
 
     /// Nilai fungsi bertipe `ke` yang membungkus `f` (bertipe lain): lingkungannya memegang `f`.
     pub(crate) fn adaptasi_fungsi(&mut self, f: &Val, ke: &JrgType) -> Val {
-        let kunci = format!("{:?}=>{:?}", f.ty, ke);
-        let nama = match self.adaptor_ada.get(&kunci) {
-            Some(n) => n.clone(),
-            None => {
-                let n = format!("adaptor.{}", self.adaptor_ada.len());
-                self.adaptor_ada.insert(kunci, n.clone());
-                self.antre_fn(KerjaFn::Adaptor { nama: n.clone(), dari: f.ty.clone(), ke: ke.clone() });
-                n
-            }
-        };
+        let nama = self.nama_adaptor(&f.ty, ke);
         self.ensure_extern("declare ptr @jrg_alloc(i64, i64)", "jrg_alloc");
         let env = self.fresh("adpe.");
         self.emit(format!("{} = call ptr @jrg_alloc(i64 16, i64 8)", env));
@@ -53,8 +50,22 @@ impl Codegen {
         Val { text: b, ty: ke.clone() }
     }
 
+    /// Adaptor dari tanda tangan `dari` ke `ke`, satu per pasangan tipe.
+    pub(crate) fn nama_adaptor(&mut self, dari: &JrgType, ke: &JrgType) -> String {
+        let kunci = format!("{:?}=>{:?}", dari, ke);
+        if let Some(n) = self.adaptor_ada.get(&kunci) { return n.clone(); }
+        let n = format!("adaptor.{}", self.adaptor_ada.len());
+        self.adaptor_ada.insert(kunci, n.clone());
+        self.antre_fn(KerjaFn::Adaptor { nama: n.clone(), dari: dari.clone(), ke: ke.clone() });
+        n
+    }
+
     fn pancarkan_adaptor(&mut self, nama: &str, dari: &JrgType, ke: &JrgType) -> Result<(), String> {
         let (JrgType::Fn(pd, rd), JrgType::Fn(pk, rk)) = (dari, ke) else { return Ok(()) };
+        // Adaptor untuk nilai bertag dibuat bagi SETIAP fungsi yang pernah dikotakkan, dipanggil atau tidak: pasangan tipe yang
+        // mustahil gagal saat dipanggil, bukan menolak programnya.
+        let longgar = self.adaptor_longgar.contains(nama);
+        let sebelum = self.errors.len();
         self.mulai_fungsi_kosong((**rk).clone());
         let asli = self.fresh("adpo.");
         self.emit(format!("{} = load %JrgFn, ptr %env", asli));
@@ -63,6 +74,7 @@ impl Codegen {
         let (kode, env) = (self.fresh("adpk."), self.fresh("adpv."));
         self.emit(format!("{} = extractvalue %JrgFn {}, 0", kode, asli));
         self.emit(format!("{} = extractvalue %JrgFn {}, 1", env, asli));
+        if longgar { self.jaga_fn_nil(&kode); }
         pakai.push(format!("ptr {}", env));
         for (i, (tk, td)) in pk.iter().zip(pd.iter()).enumerate() {
             sig.push(format!("{} %a{}", tk.llvm_ty(), i));
@@ -79,6 +91,14 @@ impl Codegen {
             let v = self.coerce(&Val { text: r, ty: (**rd).clone() }, rk);
             if **rk == JrgType::Unit { self.terminate("ret void".to_string()); }
             else { self.terminate(format!("ret {} {}", rk.llvm_ty(), v.text)); }
+        }
+        if longgar && self.errors.len() > sebelum {
+            let e = self.errors[sebelum].clone();
+            self.errors.truncate(sebelum);
+            let _ = self.take_function_body();
+            self.selesai_fungsi_kosong();
+            self.mulai_fungsi_kosong((**rk).clone());
+            self.panik(&super::galat::GalatLlvm::dari_pesan(&e).msg);
         }
         let badan = self.take_function_body();
         self.tambah_definisi(format!("define internal {} @{}({}) {{\n{}}}\n",
@@ -119,7 +139,8 @@ impl Codegen {
             let nama = format!("p{}", i);
             let adalah_self = super::codegen_access::pattern_simple_name_pub(&p.pattern).as_deref() == Some("self");
             let ty = if adalah_self {
-                TypeExpr::Named(NamedType { package: None, modul: None, name: tipe.to_string(), args: Vec::new(), span })
+                TypeExpr::Named(NamedType { package: None, modul: None, args: Vec::new(), span,
+                    name: if super::induk::terbuka(tipe) { super::induk::BERTAG.to_string() } else { tipe.to_string() } })
             } else { p.ty.clone() };
             params.push(FnParam { is_variadic: false, is_mut: false, borrow: BorrowKind::None,
                 pattern: Pattern::Ident { name: nama.clone(), is_mut: false, span }, ty,
@@ -132,8 +153,10 @@ impl Codegen {
         };
         let closure = Expr::Closure { params, is_move: false, ret: None, body: std::sync::Arc::new(badan), span };
         self.closure_bernama = Some(format!("{}::{}", tipe, decl.name));
+        self.desk_metode = Some(decl.params.clone());
         let r = self.codegen_expr(&closure, harap);
         self.closure_bernama = None;
+        self.desk_metode = None;
         r
     }
 
@@ -144,7 +167,14 @@ impl Codegen {
         use crate::parser::{BorrowKind, FnParam, Pattern};
         use crate::interpreter::arity;
         if !crate::vm::ada_builtin(nama) { return None; }
-        let (min, maks) = (arity::minimal(nama).unwrap_or(0), arity::maks(nama));
+        // Builtin stdlib VM yang dicapai lewat jembatan (`dok::num_*`) tidak ada di tabel `MAKS`: batasnya di indeks VM.
+        let info = crate::vm::info_native::info_nama(nama);
+        let min = arity::minimal(nama).or_else(|| info.and_then(|i| i.min)).unwrap_or(0);
+        // Tanpa batas atas tercatat: jumlah parameter tanda tangan `--doc`, kalau tanpa parameter opsional/pengumpul.
+        let dari_tanda = arity::tanda_tangan(nama).and_then(|t| t.split_once('(')?.1.split_once(')').map(|(isi, _)| isi))
+            .filter(|isi| !isi.contains("...") && !isi.contains('=') && !isi.contains('[') && !isi.contains('?'))
+            .map(|isi| if isi.trim().is_empty() { 0 } else { isi.split(',').count() }).filter(|n| *n >= min);
+        let maks = arity::maks(nama).or_else(|| info.and_then(|i| i.maks)).or(dari_tanda);
         let n = match paksa {
             Some(k) if k >= min && maks.map_or(true, |m| k <= m) => k,
             _ => { let n = maks?; if n == 0 || min != n { return None; } n }
@@ -157,7 +187,8 @@ impl Codegen {
                 default: None, lifetime: None, span });
             args.push(Expr::Ident(p, span));
         }
-        let func = if nama.contains("::") {
+        // `terap`/`terap_bernama` cuma dilayani bentuk `::nama` (bawaan bahasa), seperti gula `f(...v)` yang diturunkan parser.
+        let func = if nama.contains("::") || matches!(nama, "terap" | "terap_bernama") {
             let mut segments = vec![String::new()];
             segments.extend(nama.split("::").map(str::to_string));
             Expr::PathExpr { segments, span }
@@ -173,7 +204,30 @@ impl Codegen {
     }
 
     pub(crate) fn nilai_bawaan(&mut self, nama: &str, harap: Option<&JrgType>, span: Span) -> Option<Result<Val, String>> {
-        let closure = self.closure_bawaan(nama, span, None)?;
+        // Aritas tidak tetap (`wok`, `eprint`): aritas tempat tujuannya, atau satu argumen (`let f = wok; f(x)`,
+        // `arr::each(xs, wok)`); panggilan dengan jumlah lain ditolak seperti nilai fungsi beraritas tetap.
+        let closure = self.closure_bawaan(nama, span, None).or_else(|| {
+            // Tanpa harapan: jumlah argumen situs pemanggilan nama yang mengikatnya (`let g = terap; g(f, [1])`).
+            let k = match harap {
+                Some(JrgType::Fn(ps, _)) => ps.len(),
+                _ => self.nama_diikat.as_ref().and_then(|n| self.tipe_argumen.get(n)).map_or(1, |ts| ts.len()),
+            };
+            self.closure_bawaan(nama, span, Some(k))
+        })?;
+        // Harapan yang hasilnya lain dari tanda tangan bawaannya (`[len, typeof]`: elemen kedua diharap
+        // `fn(..) -> int`) tidak dipakai. Dulu badan closure dipaksa ke hasil itu dan galatnya lahir tanpa situs
+        // ("string sebagai int"); sekarang tipe aslinya ditolak di situs pemakai seperti fungsi milik program.
+        let hasil_tertulis = match &closure {
+            Expr::Closure { ret: Some(TypeExpr::Named(nt)), .. } => match nt.name.as_str() {
+                "bool" => Some(JrgType::Bool), "int" => Some(JrgType::int_bawaan()), "float" => Some(JrgType::pecahan_bawaan()),
+                "string" => Some(JrgType::Str), _ => None,
+            },
+            _ => None,
+        };
+        let harap = match (harap, &hasil_tertulis) {
+            (Some(JrgType::Fn(_, r)), Some(t)) if **r != *t => None,
+            (h, _) => h,
+        };
         self.closure_bernama = Some("<native fn>".to_string());
         let r = self.codegen_expr(&closure, harap);
         self.closure_bernama = None;
@@ -249,6 +303,9 @@ impl Codegen {
     /// lingkungan, `<fn nama>` kalau fungsi bernama (namanya dicari `@jrg_nama_fn`).
     pub(crate) fn tampilan_fungsi(&mut self, v: &Val) -> Val {
         self.pakai_nama_fn = true;
+        let asal = self.fresh("fna.");
+        self.emit(format!("{} = call %JrgFn @jrg_fn_asal(%JrgFn {})", asal, v.text));
+        let v = &Val { text: asal, ty: v.ty.clone() };
         let kode = self.fresh("fnk.");
         self.emit(format!("{} = extractvalue %JrgFn {}, 0", kode, v.text));
         let env = self.fresh("fne.");
@@ -283,7 +340,32 @@ impl Codegen {
         let t = "<fn>";
         konst.push_str(&teks(n, t));
         badan.push_str(&format!("c{}:\n  ret %JrgStr {{ ptr @.nfn.{}, i64 {} }}\n}}\n", n, n, t.len()));
-        konst + &badan + &self.definisi_jenis_fn()
+        konst + &badan + &self.definisi_jenis_fn() + &self.definisi_fn_asal()
+    }
+
+    /// `@jrg_fn_asal(f)`: nilai fungsi di balik lapisan adaptor tanda tangan (`let f: fn(int) -> () = tambah`), supaya
+    /// `typeof`/`str` menjawab identitas aslinya — dulu `closure`/`<closure>`, karena adaptor berlingkungan (AGI-20261203-13).
+    fn definisi_fn_asal(&self) -> String {
+        let mut nama: Vec<&String> = self.adaptor_ada.values().collect();
+        nama.sort();
+        let mut s = String::from("define internal %JrgFn @jrg_fn_asal(%JrgFn %f0) cold {\nentry:\n  br label %ulang\n\
+            ulang:\n  %f = phi %JrgFn [ %f0, %entry ], [ %dalam, %buka ]\n  %k = extractvalue %JrgFn %f, 0\n");
+        let mut lanjut = String::from("buka");
+        for (i, n) in nama.iter().enumerate() {
+            s.push_str(&format!("  %a{i} = icmp eq ptr %k, @{}\n", super::mangle::llvm_quoted_ident(n)));
+        }
+        if nama.is_empty() { return "define internal %JrgFn @jrg_fn_asal(%JrgFn %f0) cold {\nentry:\n  ret %JrgFn %f0\n}\n".to_string(); }
+        let ada: Vec<String> = (0..nama.len()).map(|i| format!("%a{}", i)).collect();
+        let mut akhir = ada[0].clone();
+        for (i, a) in ada.iter().enumerate().skip(1) {
+            s.push_str(&format!("  %o{i} = or i1 {}, {}\n", akhir, a));
+            akhir = format!("%o{}", i);
+        }
+        s.push_str(&format!("  br i1 {}, label %{}, label %selesai\n", akhir, lanjut));
+        lanjut.clear();
+        s.push_str("buka:\n  %e = extractvalue %JrgFn %f, 1\n  %dalam = load %JrgFn, ptr %e\n  br label %ulang\n\
+            selesai:\n  ret %JrgFn %f\n}\n");
+        s
     }
 
     /// `@jrg_jenis_fn(kode)`: jawaban `typeof` fungsi tanpa lingkungan — `enum_ctor:E::A`
@@ -353,6 +435,7 @@ impl Codegen {
             if !self.nama_fnval.iter().any(|(p, _)| *p == pembungkus) {
                 self.nama_fnval.push((pembungkus.clone(), super::modul::tampil(&decl.name).to_string()));
             }
+            self.catat_desk(&pembungkus, super::modul::tampil(&decl.name), &decl.params);
             if !self.is_fn_emitted_or_queued(&pembungkus) {
                 self.tandai_fn_terpakai(&pembungkus);
                 self.antre_fn(KerjaFn::Bungkus {
@@ -374,6 +457,15 @@ impl Codegen {
         })())
     }
 
+    /// `%JrgFn` berkode `null` (`nil` ke tempat fungsi, `var f: fn` belum diisi) gagal saat jalan dengan kalimat acuan
+    /// sesudah argumennya dievaluasi, bukan melompat ke alamat 0 (AGI-20261203-10).
+    pub(crate) fn jaga_fn_nil(&mut self, kode: &str) {
+        let c = self.fresh("fnnil.");
+        self.emit(format!("{} = icmp eq ptr {}, null", c, kode));
+        let pesan = crate::interpreter::pesan_bukan_fungsi("nil");
+        self.gagal_bila(&c, |cg| cg.panik(&pesan));
+    }
+
     /// Panggil sebuah nilai `%JrgFn` dengan argumen yang SUDAH berupa nilai.
     pub fn panggil_val(&mut self, f: &Val, args: &[Val]) -> Result<Val, String> {
         let JrgType::Fn(params, ret) = f.ty.clone() else {
@@ -390,8 +482,12 @@ impl Codegen {
         let mut pakai = vec![format!("ptr {}", env)];
         for (a, t) in args.iter().zip(params.iter()) {
             let v = self.coerce(a, t);
+            // Parameter callee pengikatan baru: elemen yang diserahkan HOF disalin, seperti `panggil_nilai_fungsi` —
+            // dulu `rows.each(|mut r| { r[0] = 9 })` menulis ke larik `let` pemanggil (AGI-20261120-02).
+            let v = if Self::punya_penunjuk(&v.ty) || self.isi_dalam_perlu_salin(&v.ty) { self.salin_dalam(&v) } else { v };
             pakai.push(format!("{} {}", t.llvm_ty(), v.text));
         }
+        self.jaga_fn_nil(&kode);
         if *ret == JrgType::Unit || *ret == JrgType::Never {
             self.emit(format!("call void {}({})", kode, pakai.join(", ")));
             return Ok(Val::unit());
@@ -427,6 +523,7 @@ impl Codegen {
         }
         let sig: Vec<String> = std::iter::once("ptr".to_string())
             .chain(params.iter().map(|t| t.llvm_ty())).collect();
+        self.jaga_fn_nil(&kode);
         if *ret == JrgType::Unit || *ret == JrgType::Never {
             self.emit(format!("call void {}({})", kode, pakai.join(", ")));
             return Ok(Val::unit());

@@ -35,7 +35,7 @@ pub(crate) fn cmd_lint(ketat: bool) -> Result<(), String> {
         total.galat += h.galat;
         total.peringatan += h.peringatan;
     }
-    eprintln!("[jrgm] lint: {} berkas, {} galat, {} peringatan", berkas.len(), total.galat, total.peringatan);
+    crate::ecetak_t!("[jrgm] lint: {} berkas, {} galat, {} peringatan", berkas.len(), total.galat, total.peringatan);
     if total.galat > 0 { return Err(String::new()); }
     if ketat && total.peringatan > 0 {
         return Err(format!("{} peringatan, dan `--ketat` memperlakukannya sebagai galat", total.peringatan));
@@ -95,6 +95,18 @@ fn periksa_berkas(f: &Path, jalur: &[PathBuf], entri: bool, berkas_uji: bool) ->
             (anotasi tidak mengubah nilai), dan ditolak `--emit-llvm`", n), Some(span),
             &format!("tulis `{}.0`", n));
     }
+    for (span, sama, c) in rune_lawan_teks(&token) {
+        peringatan(format!("isi teks per indeks adalah rune (satu karakter), jadi pembandingan dengan teks ini selalu `{}`", !sama),
+            Some(span), &format!("tulis `'{}'` dengan kutip satu, atau ubah jadi teks dengan `str(..)`", c.escape_default()));
+    }
+    for span in sql_dari_sambungan(&token) {
+        peringatan("SQL ini disusun dari data lewat `+` atau templat — isi dari luar bisa jadi pernyataan SQL".into(),
+            Some(span), "tulis `?` di SQL-nya dan serahkan nilainya sebagai daftar parameter");
+    }
+    for span in perintah_lewat_shell(&token) {
+        peringatan("teks perintah dijalankan lewat shell `-c` — tanda baca di dalam datanya jadi perintah".into(),
+            Some(span), "serahkan program dan argumennya terpisah: `proses::jalankan(\"prog\", [a, b])`");
+    }
     if berkas_uji && crate::uji::daftar_uji(&ast).is_empty() {
         peringatan(format!("{} tidak punya satu pun fungsi uji", f.display()), None,
             "`jrgm test` cuma menjalankan fungsi yang namanya diawali `test_` atau `uji_`");
@@ -124,6 +136,76 @@ fn bulat_di_tempat_pecahan(t: &[Token]) -> Vec<(Span, String)> {
     hasil
 }
 
+/// Indeks kurung penutup pasangan kurung buka di `buka`.
+fn pasangan(t: &[Token], buka: usize) -> Option<usize> {
+    let mut dalam = 0i32;
+    for (i, x) in t.iter().enumerate().skip(buka) {
+        match x.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => dalam += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => { dalam -= 1; if dalam == 0 { return Some(i); } }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `s[i] == "-"` dan kebalikannya, dengan `s` yang PASTI teks: satu-satunya deklarasinya di fungsi itu `s: string` atau
+/// `let s = "..."`. Yang jenisnya tidak pasti tidak dituduh. Isinya: tempat, apakah `==`, karakternya.
+fn rune_lawan_teks(t: &[Token]) -> Vec<(Span, bool, char)> {
+    let nama = |i: usize| match t.get(i).map(|x| &x.kind) { Some(TokenKind::Ident(n)) => Some(n.as_str()), _ => None };
+    let banding = |i: usize| match t.get(i).map(|x| &x.kind) {
+        Some(TokenKind::EqEq) => Some(true), Some(TokenKind::BangEq) => Some(false), _ => None };
+    let satu = |i: usize| t.get(i).and_then(|x| match &x.kind {
+        TokenKind::StringLit(s) => s.chars().next().filter(|c| s.len() == c.len_utf8()),
+        _ => None,
+    });
+    let mut hasil = Vec::new();
+    for awal in (0..t.len()).filter(|&i| t[i].kind == TokenKind::KwFn) {
+        let Some(param) = (awal..t.len()).find(|&i| t[i].kind == TokenKind::LParen).and_then(|b| pasangan(t, b)) else { continue };
+        let badan = (param..t.len()).find(|&i| matches!(t[i].kind, TokenKind::LBrace | TokenKind::Eq | TokenKind::KwFn));
+        let akhir = match badan {
+            Some(b) if t[b].kind == TokenKind::LBrace => pasangan(t, b).unwrap_or(t.len()),
+            Some(b) if t[b].kind == TokenKind::Eq => (b..t.len()).find(|&i| t[i].kind == TokenKind::KwFn).unwrap_or(t.len()),
+            _ => continue,
+        };
+        let pasti_teks = |n: &str| {
+            let mut deklarasi = (awal..akhir).filter(|&i| nama(i) == Some(n)).filter(|&i| {
+                matches!(t[i - 1].kind, TokenKind::KwLet | TokenKind::KwVar | TokenKind::KwConst | TokenKind::KwMut | TokenKind::KwFor
+                    | TokenKind::Or | TokenKind::At)
+                    || matches!(t.get(i + 1).map(|x| &x.kind), Some(TokenKind::Colon | TokenKind::ColonEq | TokenKind::KwIn | TokenKind::Or))
+                    || (i < param && matches!(t[i - 1].kind, TokenKind::LParen | TokenKind::Comma))
+            });
+            let (Some(i), None) = (deklarasi.next(), deklarasi.next()) else { return false };
+            let teks = |i: usize| matches!(t.get(i).map(|x| &x.kind), Some(TokenKind::StringLit(_)));
+            let usai = |i: usize| matches!(t.get(i).map(|x| &x.kind), Some(TokenKind::Semi | TokenKind::Newline | TokenKind::RBrace));
+            (t[i + 1].kind == TokenKind::Colon && nama(i + 2) == Some("string")
+                && !matches!(t.get(i + 3).map(|x| &x.kind), Some(TokenKind::DotDotDot)))
+                || (t[i + 1].kind == TokenKind::Eq && teks(i + 2) && usai(i + 3))
+        };
+        for i in awal + 1..akhir {
+            let Some(n) = nama(i) else { continue };
+            if t.get(i + 1).map(|x| &x.kind) != Some(&TokenKind::LBracket) || matches!(t[i - 1].kind, TokenKind::Dot | TokenKind::ColonColon) { continue; }
+            let Some(tutup) = pasangan(t, i + 1) else { continue };
+            let mut dalam = 0i32;
+            let potongan = t[i + 1..tutup].iter().any(|x| match x.kind {
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => { dalam += 1; false }
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => { dalam -= 1; false }
+                TokenKind::Colon | TokenKind::DotDot | TokenKind::DotDotEq => dalam == 1,
+                _ => false,
+            });
+            if potongan { continue; }
+            // Sebelum teks kiri (`+ "b" != s[0]`) atau sesudah teks kanan bisa ada operator yang mengikat lebih erat.
+            let erat = |i: usize| matches!(t.get(i).map(|x| &x.kind), Some(TokenKind::Plus | TokenKind::Star | TokenKind::Dot | TokenKind::LBracket));
+            let kanan = banding(tutup + 1).zip(satu(tutup + 2)).filter(|_| !erat(tutup + 3)).map(|x| (t[tutup + 2].span, x));
+            let kiri = (i >= 3).then(|| banding(i - 1).zip(satu(i - 2))).flatten()
+                .filter(|_| !erat(i - 3) && !erat(tutup + 1)).map(|x| (t[i - 2].span, x));
+            let Some((span, (sama, c))) = kanan.or(kiri) else { continue };
+            if pasti_teks(n) && !hasil.contains(&(span, sama, c)) { hasil.push((span, sama, c)); }
+        }
+    }
+    hasil
+}
+
 fn sebutan(t: &[Token], nama: &str) -> usize {
     t.iter().filter(|x| matches!(&x.kind, TokenKind::Ident(n) if n == nama)).count()
 }
@@ -131,4 +213,63 @@ fn sebutan(t: &[Token], nama: &str) -> usize {
 fn span_deklarasi(t: &[Token], nama: &str) -> Option<Span> {
     t.windows(2).find(|w| w[0].kind == TokenKind::KwFn && matches!(&w[1].kind, TokenKind::Ident(n) if n == nama))
         .map(|w| w[1].span)
+}
+
+/// Argumen ke-`ke` (dari 0) panggilan yang kurung bukanya di `buka`: rentang token, berhenti di koma kedalaman nol.
+fn argumen(t: &[Token], buka: usize, ke: usize) -> Option<(usize, usize)> {
+    let (mut dalam, mut i, mut n, mut awal) = (0i32, buka + 1, 0, buka + 1);
+    while i < t.len() {
+        match &t[i].kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => dalam += 1,
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace if dalam == 0 =>
+                return (n == ke).then_some((awal, i)),
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => dalam -= 1,
+            TokenKind::Comma if dalam == 0 => {
+                if n == ke { return Some((awal, i)); }
+                n += 1;
+                awal = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `ns::nama(`: indeks kurung bukanya.
+fn panggilan<'a>(t: &'a [Token], ns: &'a str, nama: &'a [&'a str]) -> impl Iterator<Item = usize> + 'a {
+    (0..t.len().saturating_sub(3)).filter(move |&i| matches!(&t[i].kind, TokenKind::Ident(n) if n == ns)
+        && t[i + 1].kind == TokenKind::ColonColon
+        && matches!(&t[i + 2].kind, TokenKind::Ident(n) if nama.contains(&n.as_str()))
+        && t[i + 3].kind == TokenKind::LParen).map(|i| i + 3)
+}
+
+fn teks_literal(k: &TokenKind) -> Option<&str> {
+    match k { TokenKind::StringLit(s) | TokenKind::RawStringLit(s) => Some(s), _ => None }
+}
+
+/// `dok::db_exec/db_query(db, sql, ..)` yang SQL-nya disambung dengan `+` dari selain literal, atau templat berisi `${}`.
+fn sql_dari_sambungan(t: &[Token]) -> Vec<Span> {
+    panggilan(t, "dok", &["db_exec", "db_query"]).filter_map(|b| {
+        let (a, z) = argumen(t, b, 1)?;
+        let isi = &t[a..z];
+        let sambung = isi.iter().any(|x| x.kind == TokenKind::Plus)
+            && isi.iter().any(|x| teks_literal(&x.kind).is_none() && x.kind != TokenKind::Plus);
+        let templat = isi.iter().any(|x| x.kind == TokenKind::TemplateInterpStart);
+        (sambung || templat).then(|| t[a].span)
+    }).collect()
+}
+
+/// `proses::jalankan/keluaran/mulai("sh", ["-c", teks])` dengan teks yang bukan satu literal.
+fn perintah_lewat_shell(t: &[Token]) -> Vec<Span> {
+    const SHELL: &[&str] = &["sh", "bash", "zsh", "dash", "/bin/sh", "/bin/bash", "/usr/bin/sh", "/usr/bin/bash"];
+    panggilan(t, "proses", &["jalankan", "keluaran", "mulai"]).filter_map(|b| {
+        let (a, z) = argumen(t, b, 0)?;
+        if z != a + 1 || !teks_literal(&t[a].kind).is_some_and(|p| SHELL.contains(&p)) { return None; }
+        let (a2, _) = argumen(t, b, 1)?;
+        if t.get(a2)?.kind != TokenKind::LBracket || teks_literal(&t.get(a2 + 1)?.kind) != Some("-c") { return None; }
+        if t.get(a2 + 2)?.kind != TokenKind::Comma { return None; }
+        let (c, d) = argumen(t, a2, 1)?;
+        (!(d == c + 1 && teks_literal(&t[c].kind).is_some())).then(|| t[c].span)
+    }).collect()
 }

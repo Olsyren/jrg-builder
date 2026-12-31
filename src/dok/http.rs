@@ -77,20 +77,10 @@ pub fn pesan_handler_route(nama: &str, ke: usize, dapat: &str) -> String {
 
 // ─── URL encode/decode ──────────────────────────────────────────────────
 
-fn url_encode_str(s: &str) -> String {
-    let mut out = String::new();
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
-            b' ' => out.push('+'),
-            _ => { out.push('%'); out.push_str(&format!("{:02X}", b)); }
-        }
-    }
-    out
-}
+use crate::teks_inti::url_encode as url_encode_str;
 
 /// `%XX` dan `+` sebagai teks; `None` kalau byte hasilnya bukan UTF-8 sah.
-pub(crate) fn url_decode_teks(s: &str) -> Option<String> { String::from_utf8(url_decode_byte(s)).ok() }
+pub(crate) use crate::teks_inti::url_decode_teks;
 
 /// Teks atau `nil` untuk sebuah badan, dan array byte-nya kalau ia bukan teks: tepat satu
 /// dari dua nilai ini terisi, supaya byte biner tidak pernah sampai sebagai teks rusak.
@@ -115,25 +105,6 @@ pub(crate) fn pisah_jawaban(resp: &[u8]) -> Result<(String, Vec<u8>), String> {
         k.trim().eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")));
     if berpotongan { return Ok((kepala, super::klien::urai_berpotongan(badan)?)); }
     Ok((kepala, badan.to_vec()))
-}
-
-fn url_decode_byte(s: &str) -> Vec<u8> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
-                    if let Ok(b) = u8::from_str_radix(hex, 16) { out.push(b); i += 3; continue; }
-                }
-                out.push(bytes[i]); i += 1;
-            }
-            b'+' => { out.push(b' '); i += 1; }
-            b => { out.push(b); i += 1; }
-        }
-    }
-    out
 }
 
 pub fn url_encode(args: &[Value]) -> Result<Value, String> {
@@ -606,7 +577,7 @@ struct ParsedRequest {
 }
 
 /// Byte badan yang sedang dipegang semua koneksi; anggarannya `MAKS_BADAN_SERENTAK`.
-static BADAN_TERPAKAI: AtomicUsize = AtomicUsize::new(0);
+pub(super) static BADAN_TERPAKAI: AtomicUsize = AtomicUsize::new(0);
 /// N badan sebesar `MAKS_BADAN` sekaligus dulu menghabiskan memori, dan alokasi yang gagal menghentikan server.
 pub const MAKS_BADAN_SERENTAK: usize = 256 * 1024 * 1024;
 /// Koneksi hidup paling banyak; sisanya dijawab 503 tanpa membuat utas.
@@ -614,12 +585,16 @@ pub const MAKS_SAMBUNGAN: usize = 512;
 const PENUH: Tolak = (503, "Service Unavailable");
 
 /// Potongan anggaran yang dikembalikan saat dilepas.
-struct Pesanan { hitung: &'static AtomicUsize, n: usize }
+pub(super) struct Pesanan { hitung: &'static AtomicUsize, n: usize }
 
 impl Pesanan {
-    fn baru(hitung: &'static AtomicUsize) -> Self { Pesanan { hitung, n: 0 } }
+    pub(super) fn baru(hitung: &'static AtomicUsize) -> Self { Pesanan { hitung, n: 0 } }
+    /// Mengembalikan bagian di atas `k` byte (yang sudah tidak dipegang lagi).
+    pub(super) fn sisakan(&mut self, k: usize) {
+        if k < self.n { self.hitung.fetch_sub(self.n - k, Ordering::AcqRel); self.n = k; }
+    }
     /// Menambah `k` byte kalau totalnya tetap di bawah `batas`.
-    fn tambah(&mut self, k: usize, batas: usize) -> bool {
+    pub(super) fn tambah(&mut self, k: usize, batas: usize) -> bool {
         let ok = self.hitung
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |t| t.checked_add(k).filter(|b| *b <= batas))
             .is_ok();
@@ -642,15 +617,15 @@ const LAJU_MIN: f64 = 4096.0;
 
 /// Batas tunggu per `read` saja dulu bisa ditahan klien yang menetes satu byte tiap 25 s (Slowloris,
 /// kelas CVE-2018-12122) — 512 koneksi seperti itu membuat server menjawab 503 ke semua orang.
-struct Tenggat { s: TcpStream, mulai: std::time::Instant, dibaca: u64, tunggu: std::time::Duration }
+struct Tenggat<'a> { s: &'a TcpStream, mulai: std::time::Instant, dibaca: u64, tunggu: std::time::Duration }
 
-impl Tenggat {
-    fn baru(s: TcpStream, tunggu: std::time::Duration) -> Self {
+impl<'a> Tenggat<'a> {
+    fn baru(s: &'a TcpStream, tunggu: std::time::Duration) -> Self {
         Tenggat { s, mulai: std::time::Instant::now(), dibaca: 0, tunggu }
     }
 }
 
-impl Read for Tenggat {
+impl Read for Tenggat<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let batas = self.mulai + self.tunggu + std::time::Duration::from_secs_f64(self.dibaca as f64 / LAJU_MIN);
         let sisa = batas.saturating_duration_since(std::time::Instant::now());
@@ -714,8 +689,11 @@ fn parse_request_dgn<R: BufRead>(reader: &mut R, hitung: &'static AtomicUsize, b
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target.clone(), String::new()),
     };
-    let path = url_decode_teks(&raw_path).ok_or(SALAH)?;
+    // Di jalur `+` adalah `+` (RFC 3986 §3.3); cuma query yang membacanya sebagai spasi (AGI-20261201-07).
+    let path = url_decode_teks(&raw_path.replace('+', "%2B")).ok_or(SALAH)?;
     if !jalur_satu_ejaan(&raw_path, &path) { return Err(SALAH); }
+    // `/admin/` dan `/admin` satu jalur bagi router, jadi middleware juga harus melihat satu ejaan (AGI-20261119-19).
+    let path = if path.len() > 1 && path.ends_with('/') { path[..path.len() - 1].to_string() } else { path };
     let query = parse_query(&query_string).ok_or(SALAH)?;
 
     let besar: Tolak = (431, "Request Header Fields Too Large");
@@ -750,6 +728,10 @@ fn parse_request_dgn<R: BufRead>(reader: &mut R, hitung: &'static AtomicUsize, b
             headers.push((k, v));
         }
     }
+
+    // RFC 9112 §3.2: permintaan HTTP/1.1 tanpa `Host` WAJIB dijawab 400 — dulu diterima, dan `dok::host_check`
+    // di belakang proxy berbasis host melihat permintaan tanpa host. HTTP/1.0 boleh tanpa.
+    if versi == "HTTP/1.1" && !headers.iter().any(|(n, _)| n == "host") { return Err(SALAH); }
 
     // Badan dibaca sebanyak yang DATANG, bukan dipesan dulu sebesar yang diaku klien.
     // Anggarannya dipesan per potongan yang datang, jadi klien yang diam tidak memegang lebih dari yang ia kirim.
@@ -792,17 +774,54 @@ fn write_response(stream: &mut TcpStream, status: i128, content_type: &str, body
     write_response_bytes(stream, status, content_type, body.as_bytes(), extra_headers)
 }
 
+thread_local! {
+    /// Permintaan yang sedang dijawab utas koneksi ini ber-metode `HEAD` (dipasang sesudah permintaan terbaca).
+    static HEAD_KINI: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Jawaban tanpa badan (RFC 9110 §9.3.2, RFC 9112 §6.3): `HEAD`, `1xx`, `204`, `304` — dulu badannya tetap dikirim,
+/// dan di balik proxy keep-alive itu menggeser jawaban berikutnya (AGI-20261201-07).
+fn tanpa_badan(status: i128) -> bool { HEAD_KINI.with(|h| h.get()) || (100..200).contains(&status) || status == 204 || status == 304 }
+
 fn write_response_bytes(stream: &mut TcpStream, status: i128, content_type: &str, body: &[u8], extra_headers: &[(String, String)]) {
-    let mut out = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        status, status_reason(status), content_type, body.len()
-    );
+    let body: &[u8] = if tanpa_badan(status) && !HEAD_KINI.with(|h| h.get()) { &[] } else { body };
+    let kepala = kepala_jawaban(status, content_type, body.len(), extra_headers);
+    // `HEAD`: kepalanya sama dengan `GET` (termasuk `Content-Length`), badannya tidak dikirim.
+    let body: &[u8] = if tanpa_badan(status) { &[] } else { body };
+    let akhir = std::time::Duration::from_secs(30) + std::time::Duration::from_secs((body.len() / 16384) as u64);
+    let mulai = std::time::Instant::now();
+    if !tulis_bertenggat(stream, kepala.as_bytes(), akhir, std::time::Duration::ZERO) { return; }
+    let sisa = akhir.saturating_sub(mulai.elapsed());
+    if !sisa.is_zero() { tulis_bertenggat(stream, body, sisa, std::time::Duration::ZERO); }
+}
+
+fn kepala_jawaban(status: i128, content_type: &str, n: usize, extra_headers: &[(String, String)]) -> String {
+    // `1xx`/`204` tidak boleh membawa `Content-Length` (RFC 9110 §8.6).
+    let mut out = if (100..200).contains(&status) || status == 204 {
+        format!("HTTP/1.1 {} {}\r\nConnection: close\r\n", status, status_reason(status))
+    } else {
+        format!("HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            status, status_reason(status), content_type, n)
+    };
     for (k, v) in extra_headers { out.push_str(&format!("{}: {}\r\n", k, v)); }
+    // Peramban tidak menebak jenis isi: unggahan `.txt`/tanpa ekstensi berisi HTML tidak jadi halaman (stored XSS),
+    // bawaan Django dan helmet. Aplikasi yang memasang kepalanya sendiri tidak ditimpa.
+    if !extra_headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-content-type-options")) {
+        out.push_str("X-Content-Type-Options: nosniff\r\n");
+    }
     out.push_str("\r\n");
-    let mut semua = out.into_bytes();
-    semua.extend_from_slice(body);
-    let _ = stream.write_all(&semua);
-    let _ = stream.flush();
+    out
+}
+
+/// Klien yang tidak membaca jawabannya (slow read, kelas CVE-2012-5568) dulu menahan utasnya selamanya — 512 unduhan
+/// berkas besar yang tak dibaca membekukan server. Tenggat total `dasar` + `per_16k` tiap 16 KiB, per potongan.
+fn tulis_bertenggat(stream: &mut TcpStream, data: &[u8], dasar: std::time::Duration, per_16k: std::time::Duration) -> bool {
+    let akhir = std::time::Instant::now() + dasar + per_16k * (data.len() / 16384) as u32;
+    for potong in data.chunks(16384) {
+        let sisa = akhir.saturating_duration_since(std::time::Instant::now());
+        if sisa.is_zero() || stream.set_write_timeout(Some(sisa)).is_err() || stream.write_all(potong).is_err() { return false; }
+    }
+    stream.flush().is_ok()
 }
 
 fn guess_content_type(path: &Path) -> &'static str {
@@ -826,26 +845,78 @@ fn guess_content_type(path: &Path) -> &'static str {
     }
 }
 
+/// Berkas dan folder bertitik (`.env`, `.git/`, `.htpasswd`) tidak disajikan — dijawab seperti tidak ada, bawaan
+/// `serve-static` Express (CWE-538). `.well-known` (RFC 8615, tantangan ACME) memang publik.
+pub(crate) fn segmen_tersembunyi(rel: &str) -> bool {
+    // `.`/`..` bukan berkas bertitik: traversal tetap dijawab 403 oleh `gabung_aman`, bukan disamarkan jadi 404.
+    rel.split('/').any(|g| g.starts_with('.') && !matches!(g, "." | ".." | ".well-known"))
+}
+
 /// Coba layani file statis. `None` kalau tidak ada mount yang cocok atau
 /// filenya tidak ada — supaya caller bisa lanjut ke pencarian route biasa.
-fn try_serve_static(mounts: &[(String, PathBuf)], path: &str) -> Option<(i128, String, Vec<u8>)> {
+fn try_serve_static(mounts: &[(String, PathBuf)], path: &str) -> Option<Statis> {
     for (prefix, dir) in mounts {
         let prefix_norm = if prefix.ends_with('/') { prefix.clone() } else { format!("{}/", prefix) };
         let path_norm = if path.ends_with('/') { path.to_string() } else { format!("{}/", path) };
         if !path_norm.starts_with(&prefix_norm) && path != prefix.trim_end_matches('/') { continue; }
         let rel = path.strip_prefix(prefix.as_str()).unwrap_or("").trim_start_matches('/');
-        // Cegah path traversal: tolak segmen ".." mentah-mentah sebelum
-        // menyentuh filesystem sama sekali.
-        if rel.split('/').any(|seg| seg == "..") { return Some((403, "text/plain".to_string(), b"Forbidden".to_vec())); }
-        let full = dir.join(if rel.is_empty() { "index.html" } else { rel });
+        let sasaran = if rel.is_empty() { "index.html" } else { rel };
+        if segmen_tersembunyi(sasaran) { continue; }
+        let Some(dasar) = dir.to_str() else { continue };
+        // `gabung_aman` menolak `..`, `\`, NUL, dan tautan simbolik yang keluar dari `dir`.
+        let Ok(penuh) = crate::stdlib::fs::gabung_aman(dasar, sasaran) else {
+            return Some(Statis::Jawab(403, "text/plain".to_string(), b"Forbidden".to_vec()));
+        };
+        let full = Path::new(&penuh);
         if full.is_file() {
-            if let Ok(bytes) = std::fs::read(&full) {
-                let ctype = guess_content_type(&full);
-                return Some((200, ctype.to_string(), bytes));
+            if let Ok(m) = std::fs::metadata(full) {
+                if m.len() > MAKS_BADAN as u64 {
+                    return Some(Statis::Jawab(413, "text/plain".to_string(), b"Payload Too Large".to_vec()));
+                }
+                match std::fs::File::open(full) {
+                    Ok(f) => return Some(Statis::Berkas(f, guess_content_type(full).to_string(), m.len())),
+                    // ENFILE/EMFILE: berkasnya ada, jatah fd yang habis; 404 akan berbohong.
+                    Err(e) if cfg!(unix) && matches!(e.raw_os_error(), Some(23 | 24)) =>
+                        return Some(Statis::Jawab(PENUH.0, "text/plain".to_string(), PENUH.1.as_bytes().to_vec())),
+                    Err(_) => {}
+                }
             }
         }
     }
     None
+}
+
+/// Berkas statis DIBUKA, belum dibaca: dulu tiap permintaan memuat seluruh berkasnya (sampai 64 MiB) dan menyalinnya
+/// sekali lagi untuk ditulis — 20 pembaca lambat atas berkas 60 MB memegang 2,35 GB (Fase AMAN-58, CWE-400).
+enum Statis { Jawab(i128, String, Vec<u8>), Berkas(std::fs::File, String, u64) }
+
+#[cfg(test)]
+impl Statis {
+    fn kode(&self) -> i128 { match self { Statis::Jawab(k, ..) => *k, Statis::Berkas(..) => 200 } }
+}
+
+/// Byte berkas statis yang dimuat ke memori karena ada middleware `sesudah` yang butuh badannya.
+static BERKAS_TERPAKAI: AtomicUsize = AtomicUsize::new(0);
+const MAKS_BERKAS_SERENTAK: usize = 256 * 1024 * 1024;
+
+/// Berkas dialirkan dari disk per 16 KiB dengan tenggat tulis yang sama seperti jawaban biasa.
+fn kirim_berkas(stream: &mut TcpStream, mut f: std::fs::File, ctype: &str, n: u64) {
+    let dasar = std::time::Duration::from_secs(30) + std::time::Duration::from_secs(n / 16384);
+    let akhir = std::time::Instant::now() + dasar;
+    let tulis = |stream: &mut TcpStream, b: &[u8]| {
+        let sisa = akhir.saturating_duration_since(std::time::Instant::now());
+        !sisa.is_zero() && stream.set_write_timeout(Some(sisa)).is_ok() && stream.write_all(b).is_ok()
+    };
+    if !tulis(stream, kepala_jawaban(200, ctype, n as usize, &[]).as_bytes()) { return; }
+    if HEAD_KINI.with(|h| h.get()) { let _ = stream.flush(); return; }
+    let mut buf = vec![0u8; 16384];
+    let mut sisa = n;
+    while sisa > 0 {
+        let k = match f.read(&mut buf[..(sisa.min(16384) as usize)]) { Ok(0) | Err(_) => return, Ok(k) => k };
+        if !tulis(stream, &buf[..k]) { return; }
+        sisa -= k as u64;
+    }
+    let _ = stream.flush();
 }
 
 // ─── SERVER: dispatch ke handler JRG ─────────────────────────────────────
@@ -943,14 +1014,15 @@ fn build_request_value(pr: &ParsedRequest, body: Vec<u8>, params: Vec<(String, S
 
 fn handle_connection(panggil: &mut PemanggilHandler, router_id: u64, mut stream: TcpStream) {
     let remote_addr = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-    let salinan = match stream.try_clone() { Ok(s) => s, Err(_) => return };
-    let mut reader = BufReader::new(Tenggat::baru(salinan, TUNGGU_PERMINTAAN));
-
     // Klien yang diam atau menetes tidak boleh menahan thread; batasnya dilepas sesudah permintaan terbaca.
-    let pr = match parse_request(&mut reader) {
+    HEAD_KINI.with(|h| h.set(false));
+    // Soketnya dipinjam, bukan disalin: saat jatah fd habis salinannya gagal dan kliennya dulu diputus tanpa jawaban.
+    let hasil = parse_request(&mut BufReader::new(Tenggat::baru(&stream, TUNGGU_PERMINTAAN)));
+    let pr = match hasil {
         Ok(p) => p,
         Err((kode, teks)) => { write_response(&mut stream, kode, "text/plain", teks, &[]); return; }
     };
+    HEAD_KINI.with(|h| h.set(pr.method == "HEAD"));
     stream.set_read_timeout(None).ok();
 
     let router = { routers().lock().unwrap_or_else(|p| p.into_inner()).get(&router_id).cloned() };
@@ -963,6 +1035,7 @@ fn handle_connection(panggil: &mut PemanggilHandler, router_id: u64, mut stream:
     // sebuah middleware otentikasi benar-benar menutupi semuanya.
     let mut pr = pr;
     let badan = std::mem::take(&mut pr.body);
+    let tanpa_badan = badan.is_empty();
     let mut req_val = build_request_value(&pr, badan, Vec::new(), &remote_addr);
     let mut hasil_awal: Option<Value> = None;
     for mw in &router.sebelum {
@@ -980,14 +1053,23 @@ fn handle_connection(panggil: &mut PemanggilHandler, router_id: u64, mut stream:
     }
 
     // ── Upgrade ke WebSocket ─────────────────────────────────────────
-    if hasil_awal.is_none() && !router.ws.is_empty() {
+    // RFC 6455 §4.1: cuma `GET` tanpa badan; badan yang terlanjur dipesan tidak ikut hidup selama koneksi WS.
+    if hasil_awal.is_none() && !router.ws.is_empty() && pr.method == "GET" && tanpa_badan {
         if let Some(kunci) = super::ws::minta_upgrade(&pr.headers) {
             let jalur = ambil_str(&req_val, "path").unwrap_or_else(|| pr.path.clone());
             let cocok = router.ws.iter()
                 .find_map(|(segs, h)| match_route(segs, &jalur).map(|p| (h.clone(), p)));
             if let Some((handler, params)) = cocok {
-                let s2 = match stream.try_clone() { Ok(s) => s, Err(_) => return };
-                let id = match super::ws::terima(s2, &kunci) { Ok(i) => i, Err(_) => return };
+                if !super::ws::origin_sah(&pr.headers) {
+                    write_response(&mut stream, 403, "text/plain; charset=utf-8",
+                        "Origin WebSocket ditolak: host-nya harus sama dengan Host", &[]);
+                    return;
+                }
+                let (Ok(baca), Ok(tulis)) = (stream.try_clone(), stream.try_clone()) else {
+                    write_response(&mut stream, PENUH.0, "text/plain", PENUH.1, &[("Retry-After".to_string(), "1".to_string())]);
+                    return;
+                };
+                let id = match super::ws::terima(baca, tulis, &kunci) { Ok(i) => i, Err(_) => return };
                 let req = pasang_params(req_val.clone(), params);
                 let conn = super::ws::nilai_handle(id);
                 // Nilai balik handler diabaikan: sesudah upgrade tidak ada
@@ -1008,13 +1090,32 @@ fn handle_connection(panggil: &mut PemanggilHandler, router_id: u64, mut stream:
 
     // Berkas statis yang BUKAN teks (font, gambar) disimpan sebagai byte: dulu ia dipaksa jadi
     // teks UTF-8 dan tiap byte tak sah diganti tiga byte — berkasnya rusak tanpa suara.
+    let mut _jaga_berkas: Option<Pesanan> = None;
     let (status, ctype, body, extra_headers) = if let Some(v) = hasil_awal {
         value_to_response(v)
-    } else if let Some((status, ctype, bytes)) =
-        try_serve_static(&router.static_mounts, &path_kini)
-    {
-        // 2) File statis, supaya route dinamis tidak perlu tahu-menahu soal itu.
-        (status, ctype, bytes, Vec::new())
+    } else if let Some(st) = matches!(method_kini.as_str(), "GET" | "HEAD")
+        .then(|| try_serve_static(&router.static_mounts, &path_kini)).flatten() {
+        // Berkas statis cuma untuk GET/HEAD: `POST` ke URL yang kebetulan berkas harus sampai ke route-nya.
+        // 2) File statis, supaya route dinamis tidak perlu tahu-menahu soal itu. Tanpa middleware `sesudah` ia
+        //    dialirkan dari disk; dengan itu badannya dimuat, di bawah anggaran bersama.
+        match st {
+            Statis::Jawab(status, ctype, bytes) => (status, ctype, bytes, Vec::new()),
+            Statis::Berkas(f, ctype, n) if router.sesudah.is_empty() => return kirim_berkas(&mut stream, f, &ctype, n),
+            Statis::Berkas(f, ctype, n) => {
+                let mut p = Pesanan::baru(&BERKAS_TERPAKAI);
+                let mut isi = Vec::new();
+                if !p.tambah(n as usize, MAKS_BERKAS_SERENTAK) {
+                    write_response(&mut stream, PENUH.0, "text/plain", PENUH.1, &[("Retry-After".to_string(), "1".to_string())]);
+                    return;
+                }
+                if f.take(n).read_to_end(&mut isi).is_err() {
+                    write_response(&mut stream, 500, "text/plain", "gagal membaca berkas statis", &[]);
+                    return;
+                }
+                _jaga_berkas = Some(p);
+                (200, ctype, isi, Vec::new())
+            }
+        }
     } else {
         // 3) Cari route yang cocok (method + pattern path).
         let mut matched: Option<(Handler, Vec<(String, String)>)> = None;
@@ -1037,8 +1138,10 @@ fn handle_connection(panggil: &mut PemanggilHandler, router_id: u64, mut stream:
                         // Awalan milik interpreter dibuang: badan 500 sama di dua mesin.
                         let e = e.to_string();
                         let e = e.strip_prefix("runtime error: ").unwrap_or(&e);
-                        crate::host::galat_baris(&format!(
-                            "dok::serve: {} {} gagal di handler: {}", method_kini, path_kini, e));
+                        // Dalam bahasa pesan, seperti galat lain; di LLVM isinya sudah diterjemahkan biner (idempoten).
+                        let e = &crate::terjemah::t(e);
+                        crate::host::galat_baris(&crate::terjemah::t(&format!(
+                            "dok::serve: {} {} gagal di handler: {}", method_kini, path_kini, e)));
                         (500, "text/plain; charset=utf-8".to_string(), format!("handler error: {}", e).into_bytes(), Vec::new())
                     }
                 }
@@ -1132,18 +1235,26 @@ pub fn serve_dgn(
         Some(Value::Int(n)) if *n >= 0 && *n <= 65535 => *n as u16,
         _ => return Err(Signal::RuntimeError(RuntimeError::new("dok::serve: port harus int 0..65535"))),
     };
-    let host = match args.get(2) { Some(Value::Str(s)) => s.clone(), _ => std::sync::Arc::new("0.0.0.0".to_string()) };
+    // Bawaan loopback (keputusan 2026-11-14, seperti Flask/Django/Rails): membuka ke jaringan ditulis `"0.0.0.0"`.
+    let host = match args.get(2) { Some(Value::Str(s)) => s.clone(), _ => std::sync::Arc::new("127.0.0.1".to_string()) };
 
     let addr = format!("{}:{}", host, port);
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
         Err(e) => return Ok(err_value(format!("dok::serve: gagal bind '{}': {}", addr, crate::host::galat_io(&e)))),
     };
-    eprintln!("[dok] listening on http://{}", addr);
+    crate::host::galat_baris(&format!("[dok] listening on http://{}", addr));
 
     let hidup = std::sync::Arc::new(AtomicUsize::new(0));
     for incoming in listener.incoming() {
-        let mut stream = match incoming { Ok(s) => s, Err(_) => continue };
+        let mut stream = match incoming {
+            Ok(s) => s,
+            // Jatah fd habis: `accept` gagal seketika terus-menerus, jadi tanpa jeda loop ini memutar CPU penuh.
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::ConnectionAborted { crate::host::tidur(std::time::Duration::from_millis(20)); }
+                continue;
+            }
+        };
         if hidup.fetch_add(1, Ordering::AcqRel) >= MAKS_SAMBUNGAN {
             hidup.fetch_sub(1, Ordering::AcqRel);
             stream.set_write_timeout(Some(std::time::Duration::from_secs(1))).ok();
@@ -1159,7 +1270,7 @@ pub fn serve_dgn(
             .stack_size(crate::interpreter::Interpreter::INTERPRETER_STACK_SIZE)
             .spawn(move || { crate::interpreter::catat_puncak_stack(); let _jaga = jaga; handle_connection(&mut pemanggil, router_id, stream) });
         if let Err(e) = utas {
-            eprintln!("[dok] tidak bisa membuat utas untuk koneksi baru: {}", crate::host::galat_io(&e));
+            crate::host::galat_baris(&format!("[dok] tidak bisa membuat utas untuk koneksi baru: {}", crate::host::galat_io(&e)));
         }
     }
 
@@ -1175,6 +1286,49 @@ impl Drop for Sambungan {
 
 #[cfg(test)]
 mod tes_permintaan {
+    /// Pembaca yang tidak pernah membaca dilepas sesudah tenggatnya, bukan menahan utas penulis.
+    #[test]
+    fn penulis_tidak_tertahan_pembaca_yang_diam() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _klien = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut s, _) = l.accept().unwrap();
+        let t = std::time::Instant::now();
+        super::tulis_bertenggat(&mut s, &vec![0u8; 64 << 20], std::time::Duration::from_millis(300), std::time::Duration::ZERO);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "penulis tertahan {:?}", t.elapsed());
+    }
+
+    /// Berkas statis dialirkan utuh dari disk, kepala dan badannya sama dengan jawaban biasa.
+    #[test]
+    fn berkas_statis_dialirkan_utuh() {
+        use std::io::Read;
+        let berkas = std::env::temp_dir().join(format!("jrg-uji-alir-{}.bin", std::process::id()));
+        let isi: Vec<u8> = (0..100_003u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&berkas, &isi).unwrap();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut klien = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut s, _) = l.accept().unwrap();
+        super::kirim_berkas(&mut s, std::fs::File::open(&berkas).unwrap(), "application/octet-stream", isi.len() as u64);
+        drop(s);
+        let mut semua = Vec::new();
+        klien.read_to_end(&mut semua).unwrap();
+        let _ = std::fs::remove_file(&berkas);
+        let pisah = semua.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let kepala = String::from_utf8_lossy(&semua[..pisah]).to_string();
+        assert!(kepala.starts_with("HTTP/1.1 200 OK") && kepala.contains("Content-Length: 100003"), "{}", kepala);
+        assert!(kepala.contains("X-Content-Type-Options: nosniff"), "{}", kepala);
+        assert!(semua[pisah + 4..] == isi[..], "badan berkas berubah");
+    }
+
+    #[test]
+    fn berkas_bertitik_tidak_disajikan() {
+        for r in [".env", ".git/config", "sub/.htpasswd", "a/.ssh/id_rsa", ".well-known/../.env"] {
+            assert!(super::segmen_tersembunyi(r), "{}", r);
+        }
+        for r in ["a.txt", "sub/x.min.js", ".well-known/acme-challenge/tok", "index.html", "../luar/x", "./a"] {
+            assert!(!super::segmen_tersembunyi(r), "{}", r);
+        }
+    }
+
     #[test]
     fn jalur_cuma_satu_ejaan() {
         use super::jalur_satu_ejaan as j;
@@ -1207,13 +1361,23 @@ mod tes_permintaan {
         });
         let (s, _) = l.accept().unwrap();
         let mulai = Instant::now();
-        let hasil = parse_request(&mut BufReader::new(Tenggat::baru(s, Duration::from_millis(300))));
+        let hasil = parse_request(&mut BufReader::new(Tenggat::baru(&s, Duration::from_millis(300))));
         assert_eq!(hasil.err().map(|t| t.0), Some(408));
         assert!(mulai.elapsed() < Duration::from_secs(2), "{:?}", mulai.elapsed());
         t.join().ok();
     }
 
     fn urai(b: &[u8]) -> Result<ParsedRequest, Tolak> { parse_request(&mut std::io::Cursor::new(b)) }
+
+    /// AGI-20261119-19: `/admin/` sampai ke middleware sebagai `/admin`, ejaan yang sama dengan router.
+    #[test]
+    fn garis_miring_ekor_satu_ejaan() {
+        let jalur = |t: &str| urai(format!("GET {} HTTP/1.1\r\nHost: x\r\n\r\n", t).as_bytes()).ok().map(|p| p.path);
+        assert_eq!(jalur("/admin/").as_deref(), Some("/admin"));
+        assert_eq!(jalur("/a/b/?q=1").as_deref(), Some("/a/b"));
+        assert_eq!(jalur("/").as_deref(), Some("/"));
+        assert_eq!(jalur("/admin//"), None);
+    }
     fn kode(b: &[u8]) -> i128 { urai(b).err().map_or(200, |t| t.0) }
 
     #[test]
@@ -1230,6 +1394,7 @@ mod tes_permintaan {
             assert_eq!(kode(b), 400, "{:?}", String::from_utf8_lossy(b));
         }
         assert_eq!(kode(b"GET / HTTP/2.0\r\n\r\n"), 505);
+        assert_eq!(kode(b"GET / HTTP/1.1\r\nX: a\r\n\r\n"), 400, "HTTP/1.1 tanpa Host");
         for b in [&b"GET / HTTP/1.0\r\n\r\n"[..], b"GET /a?b HTTP/1.1\r\nHost: Contoh.ID.:8080\r\n\r\n",
                   b"GET / HTTP/1.1\r\nHost: [::1]:80\r\nX:\tnilai\t\r\n\r\n"] {
             assert_eq!(kode(b), 200, "{:?}", String::from_utf8_lossy(b));
@@ -1239,11 +1404,11 @@ mod tes_permintaan {
     #[test]
     fn kepala_permintaan_yang_dibaca_lain_oleh_proxy_ditolak() {
         // Badan berpotongan dulu dibaca kosong; tiga bentuk kepala cacat dulu diterima atau dibuang diam-diam.
-        assert_eq!(kode(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhalo!\r\n0\r\n\r\n"), 501);
-        assert_eq!(kode(b"POST / HTTP/1.1\r\nContent-Length : 5\r\n\r\nhalo!"), 400);
-        assert_eq!(kode(b"POST / HTTP/1.1\r\nSampah\r\nContent-Length: 5\r\n\r\nhalo!"), 400);
-        assert_eq!(kode(b"POST / HTTP/1.1\r\nX-A: 1\r\n  lanjut\r\n\r\n"), 400);
-        assert_eq!(kode(b"POST / HTTP/1.1\r\nX-A:1\r\nContent-Length: 5\r\n\r\nhalo!"), 200);
+        assert_eq!(kode(b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhalo!\r\n0\r\n\r\n"), 501);
+        assert_eq!(kode(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 5\r\n\r\nhalo!"), 400);
+        assert_eq!(kode(b"POST / HTTP/1.1\r\nHost: a\r\nSampah\r\nContent-Length: 5\r\n\r\nhalo!"), 400);
+        assert_eq!(kode(b"POST / HTTP/1.1\r\nHost: a\r\nX-A: 1\r\n  lanjut\r\n\r\n"), 400);
+        assert_eq!(kode(b"POST / HTTP/1.1\r\nHost: a\r\nX-A:1\r\nContent-Length: 5\r\n\r\nhalo!"), 200);
     }
 
     #[test]
@@ -1257,37 +1422,47 @@ mod tes_permintaan {
 
     #[test]
     fn panjang_badan_dari_klien_tidak_dipercaya() {
-        let p = urai(b"POST /a?x=1 HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabcSISA").unwrap();
+        let p = urai(b"POST /a?x=1 HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabcSISA").unwrap();
         assert_eq!((p.method.as_str(), p.path.as_str(), p.query_string.as_str(), p.body.as_slice()), ("POST", "/a", "x=1", &b"abc"[..]));
         for cl in ["9223372036854775813", "1099511627776", "67108865"] {
-            assert_eq!(kode(format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\nabc", cl).as_bytes()), 413, "{}", cl);
+            assert_eq!(kode(format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\nabc", cl).as_bytes()), 413, "{}", cl);
         }
         for cl in ["abc", "-1", "+3", "", "3 3", "0x3"] {
-            assert_eq!(kode(format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\nabc", cl).as_bytes()), 400, "{:?}", cl);
+            assert_eq!(kode(format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\nabc", cl).as_bytes()), 400, "{:?}", cl);
         }
-        assert_eq!(kode(b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 3\r\n\r\nabc"), 400);
-        assert_eq!(kode(b"POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nabc"), 400, "badan kurang dari yang diaku");
+        assert_eq!(kode(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 3\r\n\r\nabc"), 400);
+        assert_eq!(kode(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\nabc"), 400, "badan kurang dari yang diaku");
         assert_eq!(kode(b""), 400);
         assert_eq!(kode(b"GET /\xff HTTP/1.1\r\n\r\n"), 400);
     }
 
     #[test]
     fn baris_dan_jumlah_header_berbatas() {
-        let baris = |n: usize| format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(n - 16));
+        let baris = |n: usize| format!("GET /{} HTTP/1.0\r\n\r\n", "a".repeat(n - 16));
         assert_eq!(kode(baris(MAKS_BARIS).as_bytes()), 200);
         assert_eq!(kode(baris(MAKS_BARIS + 1).as_bytes()), 414);
         assert_eq!(kode(format!("GET /{}", "a".repeat(1 << 20)).as_bytes()), 414, "tanpa akhir baris");
-        assert_eq!(kode(format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAKS_BARIS)).as_bytes()), 431);
-        let banyak = |n: usize| format!("GET / HTTP/1.1\r\n{}\r\n", "X: 1\r\n".repeat(n));
+        assert_eq!(kode(format!("GET / HTTP/1.1\r\nHost: a\r\nX: {}\r\n\r\n", "a".repeat(MAKS_BARIS)).as_bytes()), 431);
+        let banyak = |n: usize| format!("GET / HTTP/1.0\r\n{}\r\n", "X: 1\r\n".repeat(n));
         assert_eq!(urai(banyak(MAKS_HEADER).as_bytes()).unwrap().headers.len(), MAKS_HEADER);
         assert_eq!(kode(banyak(MAKS_HEADER + 1).as_bytes()), 431);
+    }
+
+    /// AGI-20261201-07: `+` di jalur tetap `+` (cuma query yang membacanya sebagai spasi).
+    #[test]
+    fn plus_di_jalur_bukan_spasi() {
+        static NOL: AtomicUsize = AtomicUsize::new(0);
+        let p = parse_request_dgn(&mut std::io::Cursor::new(b"GET /a+b%20c?q=x+y HTTP/1.1\r\nHost: a\r\n\r\n".to_vec()), &NOL, 10)
+            .unwrap();
+        assert_eq!(p.path, "/a+b c");
+        assert_eq!(p.query_string, "q=x+y");
     }
 
     #[test]
     fn badan_serentak_berbatas_dan_dikembalikan() {
         static HITUNG: AtomicUsize = AtomicUsize::new(0);
         let urai_b = |b: &[u8]| parse_request_dgn(&mut std::io::Cursor::new(b.to_vec()), &HITUNG, 10);
-        let enam = b"POST / HTTP/1.1\r\nContent-Length: 6\r\n\r\nabcdef";
+        let enam = b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\nabcdef";
         let pertama = urai_b(enam).unwrap();
         assert_eq!(HITUNG.load(Ordering::Acquire), 6);
         assert_eq!(urai_b(enam).err(), Some(PENUH), "anggaran sudah terpakai");
@@ -1296,7 +1471,7 @@ mod tes_permintaan {
         assert_eq!(HITUNG.load(Ordering::Acquire), 0);
         assert_eq!(urai_b(enam).unwrap().body, b"abcdef");
         assert_eq!(HITUNG.load(Ordering::Acquire), 0);
-        let biner = |n: usize| [format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", n).into_bytes(), vec![0xff; n]].concat();
+        let biner = |n: usize| [format!("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n", n).into_bytes(), vec![0xff; n]].concat();
         let muat = 1000 / (1 + std::mem::size_of::<Value>());
         let p = parse_request_dgn(&mut std::io::Cursor::new(biner(muat)), &HITUNG, 1000).unwrap();
         assert_eq!(HITUNG.load(Ordering::Acquire), muat * (1 + std::mem::size_of::<Value>()), "biner dihitung seharga array-nya");
@@ -1304,5 +1479,29 @@ mod tes_permintaan {
         drop(p);
         assert_eq!(parse_request_dgn(&mut std::io::Cursor::new(biner(muat + 1)), &HITUNG, 1000).err(), Some((413, "Payload Too Large")));
         assert_eq!(HITUNG.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn berkas_statis_menolak_tautan_simbolik_ke_luar_dan_lintas_jalur() {
+        let akar = std::env::temp_dir().join(format!("jrg-uji-statis-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&akar);
+        let (publik, luar) = (akar.join("publik"), akar.join("luar"));
+        std::fs::create_dir_all(&publik).unwrap();
+        std::fs::create_dir_all(&luar).unwrap();
+        std::fs::write(publik.join("biasa.txt"), b"aman").unwrap();
+        std::fs::write(luar.join("rahasia.txt"), b"bocor").unwrap();
+        let mounts = vec![("/aset".to_string(), publik.clone())];
+        assert_eq!(try_serve_static(&mounts, "/aset/biasa.txt").map(|x| x.kode()), Some(200));
+        assert_eq!(try_serve_static(&mounts, "/aset/../luar/rahasia.txt").map(|x| x.kode()), Some(403));
+        assert_eq!(try_serve_static(&mounts, "/aset/a\\b").map(|x| x.kode()), Some(403));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(luar.join("rahasia.txt"), publik.join("tautan.txt")).unwrap();
+            symlink(&luar, publik.join("folder_luar")).unwrap();
+            assert_eq!(try_serve_static(&mounts, "/aset/tautan.txt").map(|x| x.kode()), Some(403));
+            assert_eq!(try_serve_static(&mounts, "/aset/folder_luar/rahasia.txt").map(|x| x.kode()), Some(403));
+        }
+        let _ = std::fs::remove_dir_all(&akar);
     }
 }

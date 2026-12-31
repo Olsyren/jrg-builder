@@ -33,6 +33,9 @@ pub(crate) fn vm_ke_nilai_dgn(
         VmValue::Bool(b) => Value::Bool(*b),
         VmValue::Int(n) => Value::Int(*n),
         VmValue::Float(f) => Value::Float(*f),
+        VmValue::F32(f) => Value::F32(*f),
+        VmValue::F128(f) => Value::F128(*f),
+        VmValue::Vektor(v) => Value::Vektor(Arc::new(v.lock().unwrap_or_else(|p| p.into_inner()).clone())),
         VmValue::Rune(c) => Value::Rune(*c),
         VmValue::Str(s) => Value::Str(Arc::clone(s)),
         VmValue::Ptr(a) => Value::Ptr(*a),
@@ -63,9 +66,9 @@ pub(crate) fn vm_ke_nilai_dgn(
         // Struct, enum, dict, dan handle `ptr::`/`jawa::` semuanya `Map` di VM; jenisnya
         // dari LABEL, jadi kunci `variant` milik data (mis. hasil JSON) tetap data.
         VmValue::Map(m) => match &m.label {
-            crate::vm::value::Label::Enum { tipe, varian, payload } => Value::Enum {
-                type_name: tipe.to_string(),
-                variant: varian.to_string(),
+            crate::vm::value::Label::Enum { nama, payload } => Value::Enum {
+                type_name: nama.tipe.to_string(),
+                variant: nama.varian.to_string(),
                 payload: match payload {
                     Some(p) => Some(Box::new(vm_ke_nilai_dgn(p, fungsi)?)),
                     None => None,
@@ -79,7 +82,7 @@ pub(crate) fn vm_ke_nilai_dgn(
                 let g = m.lock().unwrap_or_else(|p| p.into_inner());
                 let mut f = std::collections::HashMap::new();
                 for (k, v) in g.iter() {
-                    f.insert(k.clone(), vm_ke_nilai_dgn(v, fungsi)?);
+                    f.insert(k.to_string(), vm_ke_nilai_dgn(v, fungsi)?);
                 }
                 Value::Struct { name: nama, fields: f.into() }
             }
@@ -88,7 +91,7 @@ pub(crate) fn vm_ke_nilai_dgn(
         VmValue::Function(_) | VmValue::Closure(_) | VmValue::NativeFn(_) | VmValue::Channel(_) => return fungsi(v),
         // Konstruktor cuma data (tipe, varian, jumlah payload), jadi menyeberang utuh.
         VmValue::Ktor(k) => Value::EnumCtor {
-            type_name: k.tipe.to_string(), variant: k.varian.to_string(), arity: k.arity,
+            type_name: k.nama.tipe.to_string(), variant: k.nama.varian.to_string(), arity: k.arity,
         },
         lain => return Err(pesan_tak_menyeberang(lain)),
     })
@@ -113,6 +116,9 @@ pub(crate) fn nilai_ke_vm_dgn(
         Value::Bool(b) => VmValue::Bool(*b),
         Value::Int(n) => VmValue::Int(*n),
         Value::Float(f) => VmValue::Float(*f),
+        Value::F32(f) => VmValue::F32(*f),
+        Value::F128(f) => VmValue::F128(*f),
+        Value::Vektor(v) => VmValue::Vektor(Arc::new(std::sync::Mutex::new((**v).clone()))),
         Value::Rune(c) => VmValue::Rune(*c),
         Value::Str(s) => VmValue::Str(Arc::clone(s)),
         Value::Ptr(a) => VmValue::Ptr(*a),
@@ -210,6 +216,7 @@ pub(crate) fn penanda(f: &VmValue, no: usize) -> Value {
     let params = vec![PENANDA.to_string(), no.to_string()];
     match f {
             VmValue::Function(g) if !g.is_closure => Value::Function(crate::interpreter::JrgFunction {
+                bentuk_f32: None,
                 name: g.name.clone(),
                 params: params.into(),
                 defaults: Default::default(),

@@ -99,8 +99,13 @@ impl GlobalTables {
         let mut tunggu = Vec::new();
         for (tipe, tr) in std::mem::take(&mut self.impl_trait) {
             let Some(daftar) = self.default_trait.get(&tr).cloned() else { tunggu.push((tipe, tr)); continue };
+            // Method `impl` milik leluhur menang atas default trait, seperti acuan (AGI-20261120-22).
+            let leluhur: Vec<String> = self.silsilah(&tipe).into_iter().skip(1).collect();
+            let dari_leluhur = |n: &str, impls: &HashMap<String, HashMap<String, Rc<FnDecl>>>| leluhur.iter()
+                .any(|l| impls.get(l).is_some_and(|m| m.contains_key(n)));
+            let pakai: Vec<_> = daftar.into_iter().filter(|f| !dari_leluhur(&f.name, &self.impls)).collect();
             let bucket = self.impls.entry(tipe).or_insert_with(HashMap::new);
-            for f in daftar {
+            for f in pakai {
                 bucket.entry(f.name.clone()).or_insert(f);
             }
         }
@@ -269,14 +274,14 @@ pub struct TypeResolveCtx<'a> {
 pub fn resolve_prim(p: &PrimTy) -> JrgType {
     match p {
         PrimTy::I8 => JrgType::I8, PrimTy::I16 => JrgType::I16, PrimTy::I32 => JrgType::I32,
-        PrimTy::I64 => JrgType::I64, PrimTy::I128 => JrgType::I128, PrimTy::Isize => JrgType::I64,
+        PrimTy::I64 => JrgType::I64, PrimTy::I128 => JrgType::I128, PrimTy::Isize => JrgType::lebar_mesin(),
         PrimTy::U8 => JrgType::U8, PrimTy::U16 => JrgType::U16, PrimTy::U32 => JrgType::U32,
         PrimTy::U64 => JrgType::U64, PrimTy::U128 => JrgType::U128, PrimTy::Usize => JrgType::U64,
-        PrimTy::Int => JrgType::I64, PrimTy::Uint => JrgType::U64,
+        PrimTy::Int => JrgType::int_bawaan(), PrimTy::Uint => JrgType::U64,
         // `f32` di JRG anotasi, bukan tempat penyimpanan: acuannya memegang
         // `f64`, dan yang membulatkan ke 32 bit cuma batas FFI.
-        PrimTy::F32 => JrgType::F64, PrimTy::F64 => JrgType::F64,
-        PrimTy::F128 => JrgType::F64, // narrowed; f128 has no dedicated codegen path in v1
+        PrimTy::F32 => if crate::interpreter::konversi::f32_sungguhan() { JrgType::F32 } else { JrgType::F64 }, PrimTy::F64 => JrgType::F64,
+        PrimTy::F128 => JrgType::F128,
         PrimTy::C64 => JrgType::F32,  PrimTy::C128 => JrgType::F64, // placeholders; complex numbers unsupported (flagged where actually used)
         PrimTy::Bool => JrgType::Bool,
         PrimTy::Byte => JrgType::U8,
@@ -286,37 +291,45 @@ pub fn resolve_prim(p: &PrimTy) -> JrgType {
     }
 }
 
+pub(crate) const TAK_TERSIMPUL: &str = "tipe tidak bisa disimpulkan di posisi ini (butuh anotasi eksplisit)";
+
+/// Tipe isi sebuah wadah: `_` di sana berarti nilai apa pun.
+fn isi(te: &TypeExpr, ctx: &TypeResolveCtx) -> Result<JrgType, String> {
+    if matches!(te, TypeExpr::Inferred) { Ok(JrgType::Any) } else { resolve_type_expr(te, ctx) }
+}
+
 /// Resolve a parsed `TypeExpr` to a concrete `JrgType`.
 pub fn resolve_type_expr(te: &TypeExpr, ctx: &TypeResolveCtx) -> Result<JrgType, String> {
     match te {
         TypeExpr::Primitive(p) => Ok(resolve_prim(p)),
-        TypeExpr::Inferred => Err("tipe tidak bisa disimpulkan di posisi ini (butuh anotasi eksplisit)".into()),
+        TypeExpr::Inferred => Err(TAK_TERSIMPUL.into()),
         TypeExpr::Never => Ok(JrgType::Never),
         TypeExpr::Tuple(elems) => {
             let mut out = Vec::with_capacity(elems.len());
-            for e in elems { out.push(resolve_type_expr(e, ctx)?); }
+            for e in elems { out.push(isi(e, ctx)?); }
             Ok(JrgType::Tuple(out))
         }
         TypeExpr::Array(a) => {
-            let elem = resolve_type_expr(&a.elem, ctx)?;
+            let elem = isi(&a.elem, ctx)?;
             let n = const_eval_array_len(&a.len)?;
             Ok(JrgType::Array(Box::new(elem), n))
         }
         TypeExpr::Slice(s) => {
-            let elem = resolve_type_expr(&s.elem, ctx)?;
+            let elem = isi(&s.elem, ctx)?;
             Ok(JrgType::Slice(Box::new(elem)))
         }
         TypeExpr::Pointer(p) => resolve_type_expr(&p.inner, ctx), // v1: raw pointers behave like their pointee's owning value; see mod.rs notes
         TypeExpr::Ownership(o) => resolve_type_expr(&o.inner, ctx), // ownership qualifiers parsed, not yet semantically enforced (see LIMITATIONS)
-        TypeExpr::Map(_) => Err("tipe `map` belum didukung backend LLVM".into()),
-        TypeExpr::Chan(c) => Ok(JrgType::Chan(Box::new(resolve_type_expr(&c.elem, ctx)?))),
+        // `map[K]V` gaya Go: dict yang kuncinya bentuk tampil, seperti di dua mesin lain.
+        TypeExpr::Map(m) => Ok(JrgType::Dict(Box::new(isi(&m.val, ctx)?))),
+        TypeExpr::Chan(c) => Ok(JrgType::Chan(Box::new(isi(&c.elem, ctx)?))),
         TypeExpr::Fn(f) => {
             if !f.generics.params.is_empty() {
                 return Err("tipe fungsi generik belum didukung backend LLVM".into());
             }
             let mut ps = Vec::with_capacity(f.params.len());
             for p in &f.params {
-                ps.push(resolve_type_expr(p, ctx)?);
+                ps.push(isi(p, ctx)?);
             }
             let ret = match &f.ret {
                 Some(r) => resolve_type_expr(r, ctx)?,
@@ -352,34 +365,36 @@ fn resolve_named(nt: &NamedType, ctx: &TypeResolveCtx) -> Result<JrgType, String
         // `dict` telanjang berisi nilai bertag; `dict<V>` dan `dict<string, V>` menyebut V.
         "dict" => match nt.args.len() {
             0 => Ok(JrgType::Dict(Box::new(JrgType::Any))),
-            n @ (1 | 2) => Ok(JrgType::Dict(Box::new(resolve_type_expr(&nt.args[n - 1], ctx)?))),
+            n @ (1 | 2) => Ok(JrgType::Dict(Box::new(isi(&nt.args[n - 1], ctx)?))),
             _ => Err("`dict<V>` butuh satu tipe nilai (atau `dict<string, V>`)".into()),
         },
         "Option" => {
             if nt.args.len() != 1 {
                 return Err("Option<T> butuh tepat satu parameter tipe".into());
             }
-            let t = resolve_type_expr(&nt.args[0], ctx)?;
+            let t = isi(&nt.args[0], ctx)?;
             Ok(JrgType::Enum(super::mangle::mangle_option(&t))) // layout registered lazily by Codegen::instantiate_option
         }
         "Result" => {
             if nt.args.len() != 2 {
                 return Err("Result<T, E> butuh tepat dua parameter tipe".into());
             }
-            let t = resolve_type_expr(&nt.args[0], ctx)?;
-            let e = resolve_type_expr(&nt.args[1], ctx)?;
+            let t = isi(&nt.args[0], ctx)?;
+            let e = isi(&nt.args[1], ctx)?;
             Ok(JrgType::Enum(super::mangle::mangle_result(&t, &e)))
         }
-        "int" => Ok(JrgType::I64),
+        "int" => Ok(JrgType::int_bawaan()),
         "uint" => Ok(JrgType::U64),
-        "float" => Ok(JrgType::F64),
+        "float" => Ok(JrgType::pecahan_bawaan()),
         "bool" => Ok(JrgType::Bool),
         "byte" => Ok(JrgType::U8),
         "rune" => Ok(JrgType::I32),
         "str" | "string" | "String" => Ok(JrgType::Str),
         // Handle milik `jrgc` (lewat jembatan) dan nama `typeof` yang tidak punya tata letak di sini:
         // nilainya bertag, tipenya dibawa saat jalan.
-        "Canvas" | "canvas" | "tuple" | "function" | "closure" | "native_fn" => Ok(JrgType::Any),
+        // Pegangan `Canvas::` native (`codegen_kanvas`).
+        "Canvas" | "canvas" => Ok(JrgType::Struct(super::codegen_kanvas::LABEL_KANVAS.to_string())),
+        "tuple" | "function" | "closure" | "native_fn" => Ok(JrgType::Any),
         // Tidak bisa ditulis pemakai (`$`): parameter konstruktor generik sebagai nilai.
         "$campur" => Ok(JrgType::Any),
         // Handle dan rekaman `jrgc` yang sampai lewat jembatan (`req: DokRequest`), kecuali program
@@ -397,7 +412,7 @@ fn resolve_named(nt: &NamedType, ctx: &TypeResolveCtx) -> Result<JrgType, String
                             name, name, s.generics.params.len()));
                     }
                     let mut args = Vec::with_capacity(nt.args.len());
-                    for a in &nt.args { args.push(resolve_type_expr(a, ctx)?); }
+                    for a in &nt.args { args.push(isi(a, ctx)?); }
                     return Ok(JrgType::Struct(super::generik::nama_instans(name, &args)));
                 }
                 return Ok(JrgType::Struct(name.to_string()));
@@ -419,8 +434,8 @@ fn resolve_named(nt: &NamedType, ctx: &TypeResolveCtx) -> Result<JrgType, String
 fn const_eval_array_len(e: &crate::parser::Expr) -> Result<u64, String> {
     use crate::parser::{Expr, LitKind};
     match e {
-        Expr::Literal(LitKind::Int(n), _) if *n <= i64::MAX as u128 => Ok(*n as u64),
-        Expr::Literal(LitKind::Int(_), _) => {
+        Expr::Literal(LitKind::Int(n, _), _) if *n <= i64::MAX as u128 => Ok(*n as u64),
+        Expr::Literal(LitKind::Int(_, _), _) => {
             Err("panjang array terlalu besar untuk indeks i64".into())
         }
         _ => Err("panjang array harus berupa literal integer konstan".into()),

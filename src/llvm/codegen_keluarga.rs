@@ -148,7 +148,8 @@ impl Codegen {
         lain: impl FnOnce(&mut Self) -> Result<super::codegen::Val, String>,
     ) -> Result<super::codegen::Val, String> {
         let keluarga: Vec<&str> = ["Option", "Result"].into_iter()
-            .filter(|f| crate::vm::ada_builtin(&format!("{}::{}", f, nama))).collect();
+            .filter(|f| crate::vm::ada_builtin(&format!("{}::{}", f, nama)) || matches!(nama, "map" | "and_then")
+                || (nama == "map_err" && *f == "Result") || crate::opsi::nama_fungsi(f, nama).is_some()).collect();
         if keluarga.is_empty() { return lain(self); }
         let slot = self.alloca_typed("mkb.", &JrgType::Any);
         let akhir = self.fresh_label("mkb.end.");

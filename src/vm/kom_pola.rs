@@ -43,8 +43,28 @@ pub(crate) fn ada_or_pengikat(p: &Pattern) -> bool {
     }
 }
 
-/// Uraikan `|` (di kedalaman mana pun) jadi alternatif tanpa `|`, urut sumber.
+/// Batas alternatif hasil uraian `|` pengikat; di atasnya kompilasi ditolak (AGI-20261120-18).
+pub(crate) const MAKS_ALTERNATIF: u128 = 4096;
+
+/// Banyaknya alternatif yang dihasilkan `uraikan_or(p)`, jenuh — dihitung tanpa menguraikan.
+pub(crate) fn jumlah_alternatif(p: &Pattern) -> u128 {
+    if !pattern_binds_name(p) { return 1; }
+    let kali = |it: &mut dyn Iterator<Item = &Pattern>| it.fold(1u128, |a, x| a.saturating_mul(jumlah_alternatif(x)));
+    match p {
+        Pattern::Or { pats, .. } => pats.iter().fold(0u128, |a, x| a.saturating_add(jumlah_alternatif(x))),
+        Pattern::Binding { inner, .. } | Pattern::Ref { inner, .. } => jumlah_alternatif(inner),
+        Pattern::Enum { inner: Some(i), .. } => jumlah_alternatif(i),
+        Pattern::Tuple { elems, .. } => kali(&mut elems.iter()),
+        Pattern::Struct { fields, .. } => kali(&mut fields.iter().map(|f| &f.pat)),
+        Pattern::Array { before, after, .. } => kali(&mut before.iter().chain(after)),
+        _ => 1,
+    }
+}
+
+/// Uraikan `|` pengikat (di kedalaman mana pun) jadi alternatif, urut sumber. Bagian yang tidak
+/// mengikat nama dibiarkan utuh — `1|2` diuji di tempat, tidak ikut dikalikan.
 pub(crate) fn uraikan_or(p: &Pattern) -> Vec<Pattern> {
+    if !pattern_binds_name(p) { return vec![p.clone()]; }
     fn hasil_kali(bagian: Vec<Vec<Pattern>>) -> Vec<Vec<Pattern>> {
         let mut acc: Vec<Vec<Pattern>> = vec![Vec::new()];
         for pilihan in bagian {
@@ -321,6 +341,13 @@ impl Compiler {
                 || (arm.patterns.len() > 1 && arm.patterns.iter().any(pattern_binds_name));
             let (skip_arm_j, bindings) = if alternatif_pengikat {
                 let sumber = PatternSource::Local(sc_slot);
+                let n = arm.patterns.iter().fold(0u128, |a, p| a.saturating_add(jumlah_alternatif(p)));
+                if n > MAKS_ALTERNATIF {
+                    return Err(CompileError::new(format!(
+                        "pola `|` yang mengikat nama di lengan ini terurai jadi lebih dari {} alternatif; pecah lengannya, atau ikat namanya di luar `|`",
+                        MAKS_ALTERNATIF,
+                    )));
+                }
                 let alts: Vec<Pattern> = arm.patterns.iter().flat_map(uraikan_or).collect();
                 let mut awal = Vec::new();
                 ikatan_pola(&alts[0], &sumber, &mut awal);
@@ -458,7 +485,9 @@ impl Compiler {
             PatternSource::Field(parent, field) => {
                 self.emit_pattern_source(parent);
                 let ni = self.chunk.add_name(field);
-                self.chunk.emit_arg(crate::vm::visibilitas::opcode_get(field), ni);
+                // Privasi pola diputuskan per MODUL (`ruang_tipe`, AGI-20261119-37), seperti interpreter dan LLVM —
+                // dulu sub-pola literal lewat `GetFieldPrivat` ditolak di sini saja (AGI-20261203-16).
+                self.chunk.emit_arg(OpCode::GetField, ni);
             }
             PatternSource::Payload(parent) => {
                 self.emit_pattern_source(parent);
@@ -547,7 +576,7 @@ impl Compiler {
             // Jangkauannya sudah dijaga parser (literal positif sampai `i128::MAX`, yang
             // negatif disimpan sebagai pola bit-nya), jadi seluruh 128 bit sah di sini.
             // Dulu dibatasi 64 bit — sisa VM lama — dan `--vm` menolak pola yang jalan di acuan.
-            LitKind::Int(n) => {
+            LitKind::Int(n, _) => {
                 let ci = self.chunk.add_constant(VmValue::Int(*n as i128));
                 self.chunk.emit_arg(OpCode::Const, ci);
                 Ok(())
@@ -593,6 +622,11 @@ impl Compiler {
             Pattern::Literal { lit, .. } => {
                 self.emit_pattern_source(source);
                 self.compile_pattern_lit(lit)?;
+                // Aturan L (`JRG_F32=1`): literal pecahan jadi `f32` dari teksnya kalau nilai yang dicocokkan `f32`.
+                if let (true, Some(f)) = (crate::interpreter::konversi::f32_sungguhan(), crate::interpreter::konversi::lit_f32(lit)) {
+                    let ci = self.chunk.add_constant(VmValue::F32(f));
+                    self.chunk.emit_arg(OpCode::LiteralF32, ci);
+                }
                 self.chunk.emit(OpCode::Eq);
                 failures.push(self.chunk.emit_jump(OpCode::JumpFalse));
                 Ok(())

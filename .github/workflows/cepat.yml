@@ -1,0 +1,105 @@
+# Putaran cepat sebuah perubahan: bangun, tes LLVM, uji acak dengan biner yang baru, dan biner Termux untuk dicoba di HP.
+name: cepat
+
+on:
+  push:
+    branches: ['kerja-**']
+  workflow_dispatch:
+
+env:
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  cek:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            runtime
+      - name: Periksa tipe
+        run: |
+          (cd runtime && cargo check) & a=$!
+          cargo check --tests; b=$?
+          wait $a && exit $b
+        shell: bash
+
+  bangun:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            runtime
+            jembatan
+      - name: Bangun
+        run: |
+          cargo build --release --bin jrgc
+          (cd runtime && cargo build --release)
+          (cd jembatan && cargo build --release)
+          mkdir -p paket && cp target/release/jrgc paket/
+          find runtime/target jembatan/target -name 'libjrgrt.a' -o -name 'libjrgjembatan.so' | grep -v deps | xargs -I{} cp {} paket/
+          ls -la paket
+      - uses: actions/upload-artifact@v4
+        with: { name: jrgc-biner, path: paket/ }
+
+  tes:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        apa: [bebas, semua]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            runtime
+            jembatan
+      - name: Pustaka --emit-llvm
+        run: |
+          cargo build --release
+          (cd runtime && cargo build --release)
+          (cd jembatan && cargo build --release)
+      - name: Kernel dan jalur LLVM lain
+        if: matrix.apa == 'bebas'
+        run: sudo apt-get update && sudo apt-get install -y qemu-system-x86 && cargo test --release --no-fail-fast --test bebas --test fmt --test jrgi
+      - name: Semua tes LLVM
+        if: matrix.apa == 'semua'
+        run: cargo test --release --no-fail-fast --test llvm_parity --test llvm_diagnostik --lib
+
+
+  acak:
+    needs: bangun
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [serentak, campur, polos]
+        bagian: [0, 1, 2]
+    env:
+      JRG_ARENA_RACUN: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: jrgc-biner, path: bin }
+      - name: Uji acak
+        run: |
+          chmod +x bin/jrgc
+          printf 'package main\npub fn main() { wok("jalan") }\n' > /tmp/a.jrg && bin/jrgc /tmp/a.jrg --emit-llvm
+          case ${{ matrix.mode }} in
+            serentak) b="--serentak 0.35" ;; campur) b="--serentak 0.2 --urut 0.15 --bayang 0.3" ;; polos) b="" ;;
+          esac
+          python3 perkakas/acak/acak.py --jrgc bin/jrgc --kerja 4 --benih $((4000000 + ${{ matrix.bagian }} * 100000)) --banyak 60000 --detik 400 $b --simpan temuan
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: 'temuan-${{ matrix.mode }}-${{ matrix.bagian }}', path: temuan, if-no-files-found: ignore }

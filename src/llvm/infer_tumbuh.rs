@@ -10,26 +10,83 @@ use super::sema::TypeSubst;
 use super::types::JrgType;
 
 impl Codegen {
-    /// Lokal mana yang harus jadi ARRAY BERTUMBUH, dan tipe elemennya.
-    pub fn lokal_yang_tumbuh(&self, decl: &FnDecl, subst: &TypeSubst)
+    /// Nama yang sudah bertipe sebelum badan closure mulai: `var` modul, lalu tangkapannya.
+    pub(crate) fn benih_closure(&self, tangkap: &[(String, JrgType)]) -> Lokal {
+        let mut lokal: Lokal = self.var_global.iter().map(|(n, (_, t))| (n.clone(), t.clone())).collect();
+        lokal.extend(tangkap.iter().cloned());
+        lokal
+    }
+
+    /// Lokal mana yang harus jadi ARRAY BERTUMBUH, dan tipe elemennya. `lokal`: yang sudah dikenal di luar badannya
+    /// (kosong untuk fungsi, `benih_closure` untuk closure).
+    pub fn lokal_yang_tumbuh(&self, decl: &FnDecl, subst: &TypeSubst, mut lokal: Lokal)
         -> HashMap<String, JrgType>
     {
         let FnBody::Block(body) = &*decl.body else { return HashMap::new() };
-
-        let mut lokal = Lokal::new();
         for (i, p) in decl.params.iter().enumerate() {
             if let Some(nama) = pola_nama(&p.pattern) {
                 if let Some(t) = self.tipe_dari_anotasi(&p.ty, subst)
                     .or_else(|| subst.get(&format!("$param{}", i)).cloned())
                 {
                     lokal.insert(nama, t);
+                } else {
+                    lokal.remove(&nama);
                 }
             }
         }
+        self.tumbuh_dari(&self.param_boleh_ganti(decl, &lokal), body, lokal, subst, &decl.name)
+    }
 
-        let mut calon: HashMap<String, Option<JrgType>> = HashMap::new();
+    /// Lokal skalar yang berganti jenis dan dict yang ditulisi jenis lain masuk `lokal_tumbuh` (fungsi dan closure).
+    pub(crate) fn tandai_lokal_berganti(&mut self, b: &Block, subst: &TypeSubst, awal: &Lokal) {
+        for (n, t) in self.lokal_berganti(b, subst, awal) {
+            // Elemen yang sudah disimpulkan bertag tidak disempitkan lagi.
+            let bertag = |t: &JrgType| matches!(t, JrgType::Slice(e) | JrgType::Dict(e) if **e == JrgType::Any);
+            if t == JrgType::Any || !self.lokal_tumbuh.get(&n).is_some_and(bertag) { self.lokal_tumbuh.insert(n, t); }
+        }
+    }
+
+    /// Satu jawaban untuk penurun badan dan penyimpul kembaliannya: dulu yang kedua membaca `var s = 1; s = "x"; s`
+    /// sebagai `int`, jadi nilainya ditolak di `return` (#1583).
+    pub(crate) fn lokal_berganti(&self, b: &Block, subst: &TypeSubst, awal: &Lokal) -> Vec<(String, JrgType)> {
+        let (ganti, lokal) = lokal_skalar_bentrok(self, b, subst, awal);
+        // Yang diganti utuh jenis lain bertag seluruhnya, biarpun elemennya juga ditulisi jenis lain (`x[0] = "b"` lalu `x = 5`).
+        let mut hasil = dict_ditulis_jenis_lain(self, b, subst, lokal);
+        hasil.retain(|(n, _)| !ganti.contains_key(n));
+        hasil.extend(ganti);
+        for (n, t) in super::codegen_ganti::di_blok(b.span) {
+            let t = match hasil.iter().position(|(m, _)| *m == n) {
+                Some(i) => super::codegen_any::satukan_jenis(&hasil.swap_remove(i).1, &t),
+                None => t,
+            };
+            hasil.push((n, t));
+        }
+        hasil
+    }
+
+    /// `lokal_berganti` untuk penyimpul. Yang dipanggil DARI penentu itu sendiri menjawab kosong: `g` memanggil `h`
+    /// yang memanggil `g` akan menyimpulkan tanpa henti.
+    pub(crate) fn lokal_berganti_disimpul(&self, b: &Block, subst: &TypeSubst, awal: &Lokal) -> Vec<(String, JrgType)> {
+        thread_local!(static SEDANG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+        if SEDANG.with(|s| s.get()) || !format!("{:?}", b).contains("AssignStmt") { return Vec::new(); }
+        SEDANG.with(|s| s.set(true));
+        let hasil = self.lokal_berganti(b, subst, awal);
+        SEDANG.with(|s| s.set(false));
+        hasil
+    }
+
+    /// Isi `lokal_yang_tumbuh` untuk satu badan; badan closure memanggilnya langsung (#1569).
+    /// `param`: parameter larik yang ditumbuhkan badannya (`xs = xs + [x]`), panjangnya bukan bagian tipenya lagi (#1655).
+    pub(crate) fn tumbuh_dari(&self, param: &[String], body: &Block, mut lokal: Lokal, subst: &TypeSubst, nama_diri: &str)
+        -> HashMap<String, JrgType>
+    {
+        let mut calon: HashMap<String, Option<JrgType>> = param.iter().filter_map(|n| match lokal.get(n) {
+            Some(JrgType::Array(_, 0)) => Some((n.clone(), None)),
+            Some(JrgType::Array(e, _) | JrgType::Slice(e)) => Some((n.clone(), Some((**e).clone()))),
+            _ => None,
+        }).collect();
         let mut ditugasi: HashMap<String, Vec<(Expr, Option<JrgType>)>> = HashMap::new();
-        self.kumpul_calon(body, &mut lokal, subst, &decl.name, &mut calon, &mut ditugasi);
+        self.kumpul_calon(body, &mut lokal, subst, nama_diri, &mut calon, &mut ditugasi);
         let calon2 = calon.clone();
 
         let mut hasil = HashMap::new();
@@ -51,7 +108,7 @@ impl Codegen {
                 // Tipe yang dicatat SAAT penelusuran lebih dipercaya daripada
                 // yang dibaca ulang sekarang: `lokal` sudah berubah sejak itu.
                 let t = t_saat_itu.clone()
-                    .or_else(|| self.tipe_ekspresi(e, &lokal, subst, &decl.name));
+                    .or_else(|| self.tipe_ekspresi(e, &lokal, subst, nama_diri));
                 if let Some(t) = t {
                     elem = match t {
                         JrgType::Array(x, _) | JrgType::Slice(x) => Some(*x),
@@ -62,12 +119,12 @@ impl Codegen {
             if let Some(t) = elem {
                 // Elemen berukuran tetap diluruhkan: yang didorong belakangan boleh beda panjang.
                 let mut t = match t {
-                    JrgType::Array(x, _) => JrgType::Slice(x),
+                    JrgType::Array(x, n) if n > 0 => JrgType::Slice(x),
                     lain => lain,
                 };
                 // Yang didorong berjenis lain (`xs = arr::push(xs, "a")` atas `[1]`): elemennya bertag.
                 for (e, t_saat_itu) in nilai {
-                    let tx = t_saat_itu.clone().or_else(|| self.tipe_ekspresi(e, &lokal, subst, &decl.name));
+                    let tx = t_saat_itu.clone().or_else(|| self.tipe_ekspresi(e, &lokal, subst, nama_diri));
                     if let Some(JrgType::Array(x, n)) = &tx {
                         if *n > 0 { t = super::codegen_any::satukan_jenis(&t, &super::codegen_any::luruh(x)); }
                     }
@@ -75,11 +132,13 @@ impl Codegen {
                         t = super::codegen_any::satukan_jenis(&t, &super::codegen_any::luruh(x));
                     }
                     for x in elemen_didorong(e, &nama) {
-                        if let Some(tx) = self.tipe_ekspresi(x, &lokal, subst, &decl.name) {
+                        if let Some(tx) = self.tipe_ekspresi(x, &lokal, subst, nama_diri) {
                             t = super::codegen_any::satukan_jenis(&t, &super::codegen_any::luruh(&tx));
                         }
                     }
                 }
+                // Cuma `[]` yang terlihat (`[[]]`): isinya belum tentu, jadi bertag.
+                if matches!(t, JrgType::Array(_, 0)) { t = JrgType::Slice(Box::new(JrgType::Any)); }
                 let baru = JrgType::Slice(Box::new(t));
                 if hasil.get(&nama) != Some(&baru) {
                     lokal.insert(nama.clone(), baru.clone());
@@ -104,6 +163,7 @@ impl Codegen {
             if hasil.contains_key(nama) { continue; }
             let Some(Some(elem)) = calon2.get(nama) else { continue };
             let dalam = match elem {
+                JrgType::Array(_, 0) => continue,
                 JrgType::Array(x, _) | JrgType::Slice(x) => (**x).clone(),
                 _ => continue,
             };
@@ -132,6 +192,8 @@ impl Codegen {
                         .or_else(|| v.init.as_ref()
                             .and_then(|e| self.tipe_ekspresi(e, lokal, subst, nama_diri)))
                     {
+                        // `var v = nil` tanpa anotasi bertag, seperti di penurun dan `telusuri_stmt`.
+                        let t = if t == JrgType::Nil && v.ty.is_none() { JrgType::Any } else { t };
                         lokal.insert(v.name.clone(), t);
                     }
                 }
@@ -143,7 +205,9 @@ impl Codegen {
                             lokal.insert(nama, t);
                         }
                     }
+                    lokal.extend(self.ikatan_let(l, lokal, subst, nama_diri));
                 }
+                Stmt::ShortDecl(d) => lokal.extend(self.ikatan_pendek(d, lokal, subst, nama_diri)),
                 _ => {}
             }
             match st {
@@ -159,9 +223,32 @@ impl Codegen {
                                 // dari penugasan berikutnya.
                                 Some(JrgType::Array(_, 0)) => None,
                                 Some(JrgType::Array(e, _)) | Some(JrgType::Slice(e)) => Some(*e),
-                                _ => None,
+                                // `[E::A(6)]`, `[[]]`: jenis elemennya dari konstruktornya; dulu yang didorong belakangan yang menang.
+                                _ => match &**init {
+                                    Expr::Array { elems, .. } if !elems.is_empty() => elems.iter()
+                                        .map(|x| self.tipe_atau_kosong(x, lokal, subst)).collect::<Option<Vec<_>>>()
+                                        .and_then(|ts| ts.into_iter().reduce(|a, b| super::codegen_any::satukan_jenis(&a, &b)))
+                                        .filter(|t| self.sudah_ada(t)),
+                                    _ => None,
+                                },
                             };
                             calon.insert(v.name.clone(), elem);
+                        }
+                    }
+                }
+                // `a, k = f(..)` atas `var k = []`: bagian ke-i tuple-nya juga menentukan jenis `k` (tak terbaca =
+                // tetap ditulis, jadi bertag) — dulu `k` tinggal `[0]int` dan pembongkarannya ditolak (std/acak).
+                Stmt::Assign(a) if a.targets.len() > 1 && a.values.len() == 1 => {
+                    let ts = match self.tipe_ekspresi(&a.values[0], lokal, subst, nama_diri) {
+                        Some(JrgType::Tuple(ts)) if ts.len() == a.targets.len() => Some(ts),
+                        _ => None,
+                    };
+                    for (i, t) in a.targets.iter().enumerate() {
+                        if let Expr::Ident(n, _) = t {
+                            if calon.contains_key(n) {
+                                let ti = ts.as_ref().map(|ts| ts[i].clone());
+                                ditugasi.entry(n.clone()).or_default().push((a.values[0].clone(), ti));
+                            }
                         }
                     }
                 }
@@ -201,8 +288,12 @@ impl Codegen {
                 Stmt::While(w) => self.kumpul_calon(&w.body, lokal, subst, nama_diri, calon, ditugasi),
                 Stmt::Loop(l) => self.kumpul_calon(&l.body, lokal, subst, nama_diri, calon, ditugasi),
                 Stmt::For(f) => match f {
-                    ForStmt::Classic { body, .. } =>
-                        self.kumpul_calon(body, lokal, subst, nama_diri, calon, ditugasi),
+                    ForStmt::Classic { init, post, body, span, .. } => {
+                        use super::infer_bentrok::blok_satu;
+                        if let Some(i) = init { self.kumpul_calon(&blok_satu(i, *span), lokal, subst, nama_diri, calon, ditugasi); }
+                        self.kumpul_calon(body, lokal, subst, nama_diri, calon, ditugasi);
+                        if let Some(l) = post { self.kumpul_calon(&blok_satu(l, *span), lokal, subst, nama_diri, calon, ditugasi); }
+                    }
                     ForStmt::Range { vars, iter, body, .. } => {
                         self.ikat_var_loop(vars, iter, lokal, subst, nama_diri);
                         self.kumpul_calon(body, lokal, subst, nama_diri, calon, ditugasi)
@@ -305,7 +396,7 @@ impl Codegen {
 }
 
 /// Elemen yang ditambahkan `e` ke array `nama`: `arr::push(nama, v)`, `nama.push(v)`, `nama + [..]`.
-fn elemen_didorong<'a>(e: &'a Expr, nama: &str) -> Vec<&'a Expr> {
+pub(crate) fn elemen_didorong<'a>(e: &'a Expr, nama: &str) -> Vec<&'a Expr> {
     let diri = |x: &Expr| matches!(x, Expr::Ident(n, _) if n == nama);
     match e {
         Expr::Call { func, args, .. } if args.len() == 2 && diri(&args[0])

@@ -26,7 +26,7 @@ def main():
     bagian = {}
     for p in sorted((SUMBER / "dokumentasi").glob("*.md")):
         bagian[f"dokumentasi/{p.name}"] = prosa(p.read_text(encoding="utf-8"))
-    for nama in ("beranda.html", "kelas-pembuka.html"):
+    for nama in ("beranda.html", "ide.html", "kelas-pembuka.html"):
         bagian[nama] = prosa((SUMBER / nama).read_text(encoding="utf-8"))
     data = json.loads((SUMBER / "matematika.json").read_text(encoding="utf-8"))
     for bab in data["content"]:
