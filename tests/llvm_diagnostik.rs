@@ -205,57 +205,17 @@ fn penanda_lokasi_tidak_bocor_ke_pesan() {
     assert!(bocor.is_empty(), "penanda lokasi bocor ke pesan:\n{}", bocor.join("\n"));
 }
 
-// ════════════════════════════════════════════════════════════════════════
-// Sebab, bukan gejala …
-
-/// Program gagal, lalu kata yang HARUS ada dan yang TIDAK BOLEH sendirian.
-const SEBAB_DISEBUT: &[(&str, &str, &str)] = &[
-    // Programnya diganti, dan alasannya bagian dari kasusnya.
-    (
-        "var [] tak tersimpulkan dipakai sebagai string",
-        "package main\nvar jejak = []\nfn catat(s) { jejak = arr::push(jejak, s) }\n\
-         pub fn main() { catat(bikin(1))\n assert_eq(jejak, [\"a\"]) }\n\
-         fn bikin(n) { return \"a\" }\n",
-        "`jejak` dideklarasikan sebagai array kosong",
-    ),
-];
-
+/// `var xs = []` di tingkat modul terkompilasi apa pun isinya nanti; yang isinya tidak terbaca dari program jadi larik
+/// bertag (#1765).
 #[test]
-fn galat_menyebut_variabel_penyebab_bukan_cuma_gejalanya() {
-    for (nama, src, sebab) in SEBAB_DISEBUT {
-        let galat = galat_llvm(src);
-        assert!(!galat.is_empty(), "[{}] harusnya gagal, tapi lolos", nama);
-        let semua: Vec<String> = galat.iter().map(|g| g.msg.clone()).collect();
-        assert!(
-            semua.iter().any(|m| m.contains(sebab)),
-            "[{}] tidak ada pesan yang menyebut sebabnya (`{}`). Yang ada cuma gejala:\n{}",
-            nama, sebab, semua.join("\n---\n")
-        );
-        // Sebabnya harus DI DEPAN: gejalanya bisa muncul berkali-kali, dan
-        // pembaca berhenti di baris pertama.
-        assert!(
-            semua[0].contains(sebab),
-            "[{}] sebabnya ada tapi tidak di urutan pertama — yang pertama: {}",
-            nama, semua[0]
-        );
-        assert!(
-            semua[0].contains("bantuan:"),
-            "[{}] sebabnya disebut tanpa jalan keluar: {}", nama, semua[0]
-        );
-    }
-}
-
-/// Yang TIDAK boleh ikut berubah: sebuah `var []` yang memang dipakai sebagai
-/// int harus tetap terkompilasi. Bawaan `int` itu benar untuk program begitu,
-/// dan menolaknya akan menukar satu masalah dengan yang lebih besar.
-#[test]
-fn var_kosong_yang_memang_int_tetap_jalan() {
+fn var_kosong_tetap_jalan() {
     for (nama, src) in [
         ("langsung", "package main\nvar xs = []\npub fn main() { xs = xs + [1]\n wok(xs) }\n"),
         ("lewat fungsi", "package main\nvar xs = []\nfn tambah(n) { xs = arr::push(xs, n) }\n\
                           pub fn main() { tambah(7)\n wok(xs) }\n"),
         ("beranotasi", "package main\nvar xs: []string = []\nfn tambah(s) { xs = arr::push(xs, s) }\n\
                         pub fn main() { tambah(\"a\")\n wok(xs) }\n"),
+        ("tidak pernah diisi", "package main\nvar xs = []\npub fn main() { let s: string = xs[0]\n wok(s) }\n"),
     ] {
         let galat = galat_llvm(src);
         assert!(

@@ -100,6 +100,9 @@ impl Codegen {
                              bantuan: tulis lengkap, mis. `{}::{}`",
                             name, cocok.join(" dan "), cocok[0], name)));
                     }
+                    if !crate::vm::ada_builtin(name) && !self.var_global.contains_key(&self.k(name)) {
+                        if let Some(p) = self.pesan_varian_impor(name) { return Err(super::galat::tandai(span, p)); }
+                    }
                 }
                 if !self.tables.functions.contains_key(&self.k(name)) {
                     if let Some((sym, ty)) = self.var_global.get(&self.k(name)).cloned() {
@@ -317,6 +320,10 @@ impl Codegen {
             let (ns, item) = (segments[0].as_str(), segments[1].as_str());
             // Alias yang di-`import` UNIT INI menang atas namespace bawaan bernama sama.
             if let Some(u) = self.unit_alias(ns) {
+                if let Some(en) = self.varian_beralias(ns, item, span)? {
+                    self.harapan_ktor = expected.cloned();
+                    return self.construct_user_enum_variant(&en, item, args, span);
+                }
                 let kunci = self.kunci_anggota_modul(u, ns, item, span)?;
                 if self.tables.functions.contains_key(&kunci) {
                     return self.call_named_function(&kunci, args, expected, span);
@@ -1136,7 +1143,7 @@ impl Codegen {
             let tys: Vec<JrgType> = final_args.iter().map(|(t, _)| t.clone()).collect();
             mangle_fn(&dasar, &tys)
         };
-        let u = self.tables.unit_tipe.get(super::generik::dasar(self_ty_name)).copied().unwrap_or(0);
+        let u = self.tables.unit_metode(self_ty_name, &decl.name);
         self.unit_simbol.entry(mangled.clone()).or_insert(u);
         let ret_ty = self.tipe_return_duga(decl, &subst, &mangled, None, terpakai)?;
         self.enqueue_fn_arity(&decl.name, decl, subst, mangled.clone(), None, terpakai);
@@ -1586,7 +1593,7 @@ impl Codegen {
                             tipe.push(if j == i { None } else { self.tipe_ekspresi(b, &di_sini, &generik, "") });
                         }
                         let simbol = mangle_method(self_ty_name, &decl.name);
-                        let u = self.tables.unit_tipe.get(super::generik::dasar(self_ty_name)).copied().unwrap_or(0);
+                        let u = self.tables.unit_metode(self_ty_name, &decl.name);
                         self.unit_simbol.entry(simbol.clone()).or_insert(u);
                         self.tipe_param_fn_dari_badan(&simbol, decl, &tipe, i + 1, params.len(), 0)
                     }
@@ -1670,7 +1677,7 @@ impl Codegen {
         };
         // Varian ber-`self` MILIK punya simbolnya sendiri: badannya tidak menyalin penerima.
         let mangled = if milik { format!("{}{}", mangled, super::codegen_tumbuh::AKHIRAN_MILIK) } else { mangled };
-        let u = self.tables.unit_tipe.get(super::generik::dasar(self_ty_name)).copied().unwrap_or(0);
+        let u = self.tables.unit_metode(self_ty_name, &decl.name);
         self.unit_simbol.entry(mangled.clone()).or_insert(u);
         let ret_ty = self.tipe_return_duga(decl, &subst, &mangled, Some(self_ty), arity)?;
         self.enqueue_fn_arity(&decl.name, decl, subst, mangled.clone(), Some(self_ty.clone()), arity);

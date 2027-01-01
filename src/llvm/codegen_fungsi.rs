@@ -82,6 +82,7 @@ impl Codegen {
             && matches!(self.simpulkan_tipe_return(decl, subst), None | Some(JrgType::Never));
         let ditebak_lama = std::mem::replace(&mut self.ret_ditebak, ditebak);
         let te_lama = std::mem::replace(&mut self.kembali_te, decl.ret_type.clone());
+        self.hasil_diduga = Some(mangled.to_string()).filter(|_| decl.ret_type.is_none() && !self.is_main_fn);
         // Dihitung SEBELUM badannya diturunkan — `codegen_var` perlu tahu
         // sebuah lokal akan tumbuh pada saat ia dideklarasikan, bukan
         // sesudah penugasan yang menumbuhkannya terlihat.
@@ -318,7 +319,10 @@ impl Codegen {
         if !self.terminated {
             if ret_ty == JrgType::Unit {
                 self.emit_void_return();
+            } else if ret_ty == JrgType::Any && decl.ret_type.is_none() {
+                self.emit_return(&Val::unit(), &ret_ty);
             } else {
+                self.catat_hasil(&ret_ty, &JrgType::Unit);
                 return Err(format!(
                     "fungsi `{}`: ada jalur kode yang tidak mengembalikan nilai bertipe `{}`",
                     mangled, ret_ty.display_name()
@@ -466,21 +470,15 @@ impl Codegen {
                     // Array KOSONG tidak memberi tahu tipe elemennya. Yang
                     // memberi tahu adalah penugasan di fungsi mana pun di
                     // program ini — lihat `tipe_elemen_var_global`.
-                    JrgType::Array(e, 0) => {
+                    JrgType::Array(_, 0) => {
                         // Konflik dilaporkan DI SINI, di deklarasinya — tempat sebabnya berada.
                         let bentrok = self.tipe_elemen_var_global_konflik(&v.name);
                         if bentrok.len() > 1 {
                             JrgType::Slice(Box::new(JrgType::Any))
                         } else {
-                        match self.tipe_elemen_var_global(&v.name) {
-                            Some(t) => JrgType::Slice(Box::new(t)),
-                            None => {
-                                // Dicatat, BUKAN dilaporkan: bawaan `int` benar untuk program yang memang
-                                // memakainya sebagai int, dan menolaknya di sini akan merusak yang sekarang …
-                                self.var_kosong_tak_tersimpulkan.push(v.name.clone());
-                                JrgType::Slice(Box::new((**e).clone()))
-                            }
-                        }
+                            // Tak terbaca dari program: larik bertag, seperti `let a = []`. Dulu ditebak `int`, dan pemakaian
+                            // sebagai larik lain ditolak (#1765).
+                            JrgType::Slice(Box::new(self.tipe_elemen_var_global(&v.name).unwrap_or(JrgType::Any)))
                         }
                     }
                     JrgType::Array(e, _) => {
@@ -580,8 +578,8 @@ impl Codegen {
         let Some(t) = t else { return };
         if !self.ret_ditebak || matches!(t, JrgType::Unit | JrgType::Never) { return; }
         if self.mode_duga {
-            self.hasil_duga = Some(match &self.hasil_duga {
-                Some(lama) => Self::gabung_duga(lama, t),
+            self.hasil_duga = Some(match self.hasil_duga.take() {
+                Some(lama) => self.gabung_duga(&lama, t),
                 None => t.clone(),
             });
             return;
@@ -715,6 +713,7 @@ impl Codegen {
             self.emit_void_return();
         } else {
             let v = if v.ty == JrgType::Any { let te = self.kembali_te.clone(); &self.isi_anotasi(v.clone(), te.as_ref(), ret_ty) } else { v };
+            self.catat_hasil(ret_ty, &v.ty);
             let coerced = self.coerce(v, ret_ty);
             let sm = format!("{} {}", ret_ty.llvm_ty(), coerced.text);
             if self.lompat_ke_tunda(Some(&sm)) { return; }
@@ -786,6 +785,7 @@ impl Codegen {
     pub(crate) fn tipe_return_duga(&mut self, decl: &FnDecl, subst: &TypeSubst, mangled: &str,
                                    self_ty: Option<&JrgType>, arity: usize) -> Result<JrgType, String> {
         if let Some(t) = self.hasil_simbol.get(mangled) { return Ok(t.clone()); }
+        if let Some(t) = super::codegen_ganti::jenis_hasil(mangled) { return Ok(t); }
         // Badan `decl` disimpulkan di unit PEMILIKNYA: `m::dari(..)` yang memanggil `baru()` milik `m` dulu mencari
         // `baru` di unit pemanggil, jadi kembaliannya terbaca `()` (std/trie).
         let unit = self.unit_simbol_dari(mangled);

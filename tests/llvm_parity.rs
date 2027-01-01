@@ -428,6 +428,27 @@ fn modul_pemakai_sama_di_tiga_mesin() {
     if !oki || i != "1 11 21\n7 11 22\n1 11 0 99\n1 11 23 2" { masalah.push(format!("kotak: interpreter {:?}\n{}", i, gi)); }
     if v != i { masalah.push(format!("kotak: --vm {:?}\n{}", v, gv)); }
     if !okl || l != i { masalah.push(format!("kotak: llvm {:?}\n{}", l, gl)); }
+    // Nilai yang berganti jenis di dalam fungsi MODUL: modul dimuat ulang tiap putaran, dan dulu nomor berkasnya selalu
+    // baru, jadi catatan putaran lalu tidak pernah cocok (#1762).
+    tulis("gm.jrg", "package gm\nvar isi = 1\npub fn pilih(k) { if k == 0 { return 1 }\n return \"t\" }\n\
+        pub fn lokal(k) { var o = 1\n o = pilih(k)\n return o }\npub fn modul(k) { isi = pilih(k)\n return isi }\n\
+        pub fn larik(k) { var a = [1]\n a = a + [pilih(k)]\n a[0] = 2.5\n return a }\n\
+        pub fn lipat(xs) { return arr::fold(xs, 0, |a, x| if x > 1 { \"s\" } else { a }) }\n\
+        pub fn cabang(k) { return if k > 1 { Some(\"b\") } else { Some(k) } }\n");
+    tulis("gm_pakai.jrg", "package main\nimport \"gm\"\npub fn main() {\n    wok(gm::lokal(0), gm::lokal(1), gm::modul(1), gm::modul(0))\n\
+        \u{20}   wok(gm::larik(0), gm::larik(1), gm::lipat([1, 2]), gm::lipat([1]), gm::cabang(1), gm::cabang(2))\n}\n");
+    let (i, gi, oki) = jalan("gm_pakai.jrg", &[]);
+    let (l, gl, okl) = jalan("gm_pakai.jrg", &llvm);
+    if !oki || i != "1 t t 1\n[2.5, 1] [2.5, t] s 0 Option::Some(1) Option::Some(b)" { masalah.push(format!("gm: interpreter {:?}\n{}", i, gi)); }
+    if !okl || l != i { masalah.push(format!("gm: llvm {:?}\n{}", l, gl)); }
+    // `var` milik modul di closure yang menumbuhkan larik: jenisnya tidak dikenal penyimpul, lalu IR-nya ditolak clang (#1769).
+    tulis("vm_.jrg", "package vm_\nvar G = 5\npub fn jalan() {\n    let g = |n: int| {\n        var k = []\n\
+        \u{20}       for i in 0..n { k = k + [i * G] }\n        return k\n    }\n    wok(g(3), g(0))\n}\n");
+    tulis("vm_pakai.jrg", "package main\nimport \"vm_\"\nfn main() { vm_::jalan() }\n");
+    let (i, gi, oki) = jalan("vm_pakai.jrg", &[]);
+    let (l, gl, okl) = jalan("vm_pakai.jrg", &llvm);
+    if !oki || i != "[0, 5, 10] []" { masalah.push(format!("vm_: interpreter {:?}\n{}", i, gi)); }
+    if !okl || l != i { masalah.push(format!("vm_: llvm {:?}\n{}", l, gl)); }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(masalah.is_empty(), "{} masalah modul lewat LLVM:\n{}", masalah.len(), masalah.join("\n"));
 }
@@ -1489,8 +1510,8 @@ const BELUM_DIDUKUNG_LLVM: &[(&str, &str, &str)] = &[
     ("atomic::add melewati 64 bit", "package main\npub fn main() { let a = Atomic::new(9223372036854775807)\n wok(atomic::add(a, 1)) }",
      "atomic::add: hasil `9223372036854775807 + 1` = 9223372036854775808 tidak muat di bilangan bulat 64 bit"), // SENGAJA: `int` 64 bit berperiksa (arahan int bawaan), luapan dilaporkan bukan dilebarkan
     // #1407 (Agus 2026-12-11): sisa P3-muat — `store` lajur `u64` ke larik `int` dan `load`/`store` atas larik bertag.
-    ("store u64 ke larik int", "package main\npub fn main() {\n var ns = [1, 2, 3]\n ns = u64x2(1, 2).store(ns, 0)\n wok(ns)\n}",
-     "`u64x2.store` ke larik `int` belum didukung backend LLVM"),
+    ("store u64 ke larik int, lajur di atas 63 bit", "package main\npub fn main() {\n var ns = [1, 2, 3]\n ns = u64x2(1, 18446744073709551615).store(ns, 0)\n wok(ns)\n}",
+     "tidak muat di `int`"),
     ("load atas larik bertag", "package main\npub fn main() {\n let xs = [1, \"a\", 2.0, 3.0]\n wok(f64x2::load(xs, 2))\n}",
      "`f64x2::load` atas larik bertag (elemen campur) belum didukung backend LLVM"),
 ];
@@ -2209,6 +2230,11 @@ fn pesan_gagal_saat_jalan_sama() {
     assert!(basi.is_empty(), "KABAR BAIK: {:?} sekarang diterjemahkan biner LLVM — hapus dari KECUALI_TERBUANG", basi);
     assert!(terbuang.is_empty(), "{} baris galat biner LLVM (JRG_BAHASA=en) berpola di TABEL tapi polanya tidak ikut \
         tabel biner itu:\n  {}", terbuang.len(), terbuang.join("\n  "));
+    // Lokasi yang pernah ada tidak boleh hilang diam-diam (#1766): yang tanpa lokasi didaftar tertutup.
+    const TANPA_LOKASI: &[&str] = &["json::pretty atas Ptr", "rekursi tak berujung: stack habis dilaporkan, bukan SIGSEGV",
+        "stack habis: defer tetap jalan, terdalam dulu"];
+    let hilang: Vec<_> = tanpa.iter().filter(|n| !TANPA_LOKASI.contains(n)).collect();
+    assert!(hilang.is_empty(), "galat LLVM kehilangan `berkas:baris:kolom` yang dipunyai acuan: {:?}", hilang);
     assert!(gagal.is_empty(), "{} masalah pada pesan gagal saat jalan:\n\n{}", gagal.len(), gagal.join("\n\n"));
 }
 

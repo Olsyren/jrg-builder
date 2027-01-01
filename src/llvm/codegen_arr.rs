@@ -134,6 +134,10 @@ impl Codegen {
                 // Literal larik lain panjang (`[[38]].push([36, 37])`): isinya tetap `[]int`, bukan nilai bertag.
                 let e = super::codegen_any::luruh(&elem);
                 (self.coerce(&koleksi, &JrgType::Slice(Box::new(e.clone()))), e.clone(), self.coerce(&x, &e))
+            } else if x.ty != elem && matches!((&x.ty, &elem), (JrgType::Dict(_) | JrgType::DictCampur(_), JrgType::DictCampur(_))) {
+                // Dict campur dan dict lain di satu larik: isinya dict bertag, bukan tabel kunci milik elemen pertama (#1760).
+                let e = JrgType::Dict(Box::new(JrgType::Any));
+                (self.coerce(&koleksi, &JrgType::Slice(Box::new(e.clone()))), e.clone(), self.coerce(&x, &e))
             } else { (koleksi, elem, x) }
         };
         let (koleksi, elem, x) = if super::codegen_any::ganti_jenis_bebas(&elem, &x.ty) {

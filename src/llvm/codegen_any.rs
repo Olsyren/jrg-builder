@@ -244,7 +244,7 @@ impl Codegen {
         if ts.iter().any(|t| *t == JrgType::Unit) {
             return ts.iter().any(|t| !matches!(t, JrgType::Unit | JrgType::Never)).then_some(JrgType::Any);
         }
-        let bersama = ts.iter().fold(JrgType::Never, |a, t| satukan_jenis(&a, t));
+        let bersama = ts.iter().fold(JrgType::Never, |a, t| self.satukan_tempat(&a, t));
         let pertama = ts.iter().find(|t| **t != JrgType::Never)?;
         // Cabang yang separuh tipenya belum terlihat (`None`) mengikuti cabang lain. Cabang pertama yang sudah sama dengan tipe
         // bersamanya tetap disebut kalau ada yang berbeda: `b $ u[0] : 1.5` dulu memakai `float` dari literalnya (#1687).

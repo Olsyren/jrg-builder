@@ -245,7 +245,7 @@ fn simbol(def: &str) -> &str {
 pub(crate) const SEKSI_CATATAN: &str = ".jrgi";
 
 fn catatan(modul: &BTreeMap<u32, Vec<String>>, map: &mut SourceMap) -> String {
-    let mut baris = |isi: String| {
+    let baris = |isi: String| {
         let mut h = String::from(".ascii \"");
         for b in isi.bytes() {
             if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' { h.push(b as char) } else { let _ = write!(h, "\\{:03o}", b); }

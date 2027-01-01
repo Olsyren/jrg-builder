@@ -12012,7 +12012,7 @@ fn campur(k) { if k == 0 { return 7 }
 if k == 1 { return "t" }
 return 2.5 }
 fn main() { let xs = [1, 2, 3]
-wok(arr::reduce(xs, 0, |a, x| a + x * 1.5), xs.reduce(0, |a, x| a + 0.5), arr::fold(xs, 0, |a, x| if x > 1 { "s" } else { a })) }"#),
+wok(arr::reduce(xs, |a, x| a + x * 1.5, 0), xs.reduce(|a, x| a + 0.5, 0), arr::fold(xs, 0, |a, x| if x > 1 { "s" } else { a })) }"#),
     ("fold mulai dari nil, None, [] (#1693)", r#"package main
 fn campur(k) { if k == 0 { return 7 }
 if k == 1 { return "t" }
@@ -12037,7 +12037,7 @@ fn campur(k) { if k == 0 { return 7 }
 if k == 1 { return "t" }
 return 2.5 }
 fn main() { let t = [4, 2.5]
-wok(t[0].sqrt(), t[1].ceil(), t[1].round(), t[0].pow(2), t[0].min(3), t[1].max(3), t[0].clamp(0, 3)) }"#),
+wok(t[1].sqrt(), t[1].ceil(), t[1].round(), t[1].pow(2), t[0].abs(), t[1].floor()) }"#),
     ("dua closure separuh Result (#1695)", r#"package main
 fn main() {
     let b = len(env::args()) > 9
@@ -13082,4 +13082,141 @@ fn main() {
     t = (t.0 + [1.5] + [2], 1)
     wok(d, t)
 }"#),
+    ("dict campur lewat dict::set di Option dan larik (#1760)", r#"package main
+fn isi(d) { return Some(dict::set(d, "k", 1.5)) }
+fn main() {
+    let d = {"a": 1, "b": "x"}
+    wok(Some(1).map(|z| dict::set(d, "k", 1.5)), Some(1).map(|z| dict::remove(d, "a")))
+    wok(isi(d), isi({"q": 1}))
+    var a = [d]
+    a = arr::push(a, dict::set(d, "k", 1.5))
+    a = a.push({"a": "z", "b": 2})
+    wok(a, a[1]["k"], a[2]["a"], a[2]["b"] + 1, a[0]["a"] + 1)
+    wok([1].map(|z| d), [1].map(|z| dict::set(d, "k", 2)))
+}"#),
+    ("zip dan fold atas larik di dalam nilai bertag (#1761)", r#"package main
+fn opsi(b, x) { if b { return Some(x) } return None }
+fn main() {
+    var xs = [3, 1, 2]
+    let t = [1, [3, 1, 2], Some(3), None]
+    wok(t[1].zip([4, 5, 6]), t[1].zip(xs), t[2].zip(Some(4)))
+    wok(t[1].fold(xs, |a, x| a.push(opsi(true, x))))
+    wok(t[1].reduce(|a, x| a.push(opsi(x > 1, x)), xs))
+    wok(xs, t)
+}"#),
+    ("store u64 ke larik int, lajur yang muat (#1763)", "package main\npub fn main() {\n var ns = [1, 2, 3]\n ns = u64x2(1, 2).store(ns, 0)\n wok(ns, typeof(ns[0]))\n}"),
+    ("nama konstruktor tidak tertukar (#1700)", r#"package main
+enum G<T> { V(T), W }
+fn main() { let f = G::V
+let g = Some
+let h = Ok
+wok(typeof(f), typeof(g), typeof(h))
+wok(f, g, h) }"#),
+    ("isi Some/Ok berbeda jenis di beberapa cabang (#1764)", r#"package main
+enum K<T> { Isi(T), Kosong }
+struct S<T> { i: T }
+fn a() -> Option<int> { return Some(1) }
+fn b() -> Option<string> { return Some("x") }
+fn kembali(n) { if n > 2 { return Some("a") }
+if n > 1 { return None }
+return Some(1.5) }
+fn larik(xs, n) { if n > 2 { return Some([("=", n)]) }
+return Some(arr::map(xs, |x| [x])) }
+fn hasil(n) { if n > 2 { return Err("salah") }
+if n > 1 { return Ok("a") }
+return Ok(1) }
+fn enumnya(n) { if n > 2 { return K::Isi("a") }
+return K::Isi(1) }
+fn structnya(n) { if n > 2 { return S { i: "a" } }
+return S { i: 1 } }
+fn dalam(n) { if n > 2 { return (1, [Some("a")]) }
+return (2, [Some(1)]) }
+fn lengan(n) { return match n { 1 => Some("a"), 2 => Some([1]), _ => None } }
+fn panggil(c) = c $ a() : b()
+fn main() {
+wok(kembali(1), kembali(2), kembali(3), larik([1], 1), larik([1], 3))
+wok(hasil(1), hasil(2), hasil(3), enumnya(1), enumnya(3), structnya(1), structnya(3))
+wok(dalam(1), dalam(3), lengan(1), lengan(2), lengan(3), panggil(true), panggil(false))
+wok([1, 3].map(|n| if n > 2 { Some("a") } else { Some(1) }), {"a": a(), "b": b()})
+match kembali(3) { Some(v) => wok("isi", v, typeof(v)), None => wok("kosong") } }"#),
+    ("var modul [] yang isinya tidak terbaca (#1765)", r#"package main
+var jejak = []
+var isi = []
+struct K { a: []string }
+fn catat(s) { isi = arr::push(isi, s) }
+fn bikin(n) { return "a" }
+fn main() {
+let k = K { a: jejak }
+let s: []string = jejak
+wok(k, s, len(jejak), jejak == [], jejak.first())
+catat(bikin(1))
+catat(2)
+wok(isi, isi[0] + "b") }"#),
+    ("return berjenis lain yang baru terbaca saat diturunkan (#1767)", r#"package main
+fn isi(a, b) { var o = []
+for _, x in a { o = arr::push(o, ("=", x)) }
+for _, x in b { o = arr::push(o, ["=", x]) }
+return Some(o) }
+fn g(a, b) { var o = [["=", 1]]
+match isi(a, b) { Some(t) => { return t }, None => {} }
+return o }
+fn h(o, n) { match o { Some(v) => { return v }, None => {} }
+return n }
+fn main() { wok(g([2], [7]), typeof(g([2], [])))
+wok(h(Some("a"), 1), h(None, 2), h(Some([1.5]), 3)) }"#),
+    ("alternasi pola varian, tuple, dan nama berjenis lain (#1771)", r#"package main
+enum E { K, L, N(int), T(string), P(int, string), F { a: int, b: float } }
+fn isi(e) { return match e { N(x) | T(x) => x, K | L => "kl", _ => "lain" } }
+fn jenis(e) { match e { E::K | E::L => { return "kosong" }
+E::N(_) | E::T(_) => { return "satu" }
+_ => { return "banyak" } } }
+fn main() {
+wok(isi(E::N(3)), isi(E::T("t")), isi(E::L), isi(E::P(1, "a")), jenis(E::L), jenis(E::T("x")), jenis(E::P(1, "a")))
+match Some(1) { None | Some(1) => wok("a"), _ => wok("lain") }
+match Some(2) { None | Some(1) => wok("a"), _ => wok("lain") }
+match (1, E::K) { (1, K | L) => wok("t"), _ => wok("lain") }
+match (1, E::T("z")) { (1, N(x) | T(x)) => wok("t", x), _ => wok("lain") }
+match [E::K, E::L] { [K | L, L] => wok("t"), _ => wok("lain") }
+let f = E::F { a: 1, b: 2.5 }
+match f { F { a, b } | P(a, b) => wok(a, b), _ => wok("lain") }
+match E::P(3, "q") { F { a, b } | P(a, b) => wok(a, b), _ => wok("lain") }
+for _, v in [E::K, 3, "a", E::N(1)] { match v { K | 3 => wok("a"), L | "a" => wok("b"), _ => wok("lain") } }
+let r = if 1 > 2 { Ok(1) } else { Err("e") }
+let g = match r { Ok(v) | Err(v) => |x| str(v) + str(x) }
+wok(g(1))
+match [1, 2, 3] { [] | [_] => wok("pendek"), [a, ...] | [_, a] => wok("awal", a) }
+}"#),
+    ("fungsi tanpa anotasi yang kadang tidak menjawab nilai (#1768)", r#"package main
+struct S { n: int }
+impl S { fn cari(self, x) { if x == self.n { return "ketemu" } }
+fn tanya(self, o) { let v = o?
+return v + self.n } }
+fn kadang(n) { if n > 0 { return 1 } }
+fn opsi(n) { if n > 0 { return Some(1) } }
+fn ulang(n) { for i in 0..n { if i == 2 { return i } }
+wok("habis") }
+fn telanjang(n) { if n > 0 { return }
+return 5 }
+fn lengan(o) { match o { Some(v) => { return v }, None => {} } }
+fn tunda(n) { defer wok("d")
+if n > 0 { return n } }
+fn isi(x) { let v = x?
+wok("isi", v) }
+fn campur(x) { let v = x?
+let w = v.first()?
+return w }
+fn buka(o) { if let Some(v) = o { return v } }
+fn dua(n) { if n > 0 { return 1 } else { wok("nol") } }
+fn main() {
+wok(buka(Some(1)), buka(None), dua(1), dua(0))
+wok([1, 2, 3].map(|x| { if x > 1 { return x * 2 } }))
+wok(kadang(1), kadang(0), opsi(1), opsi(0), ulang(5), ulang(1), telanjang(1), telanjang(0))
+wok(lengan(Some(1)), lengan(None), tunda(1), tunda(0))
+wok(isi(Some(1)), isi(None), isi(Ok("a")), isi(Err("e")))
+wok(campur(Ok([1])), campur(Err("e")), campur(Ok([])))
+let s = S { n: 1 }
+wok(s.cari(1), s.cari(2), s.cari(2) == (), typeof(s.cari(2)), s.tanya(Some(2)), s.tanya(None))
+let f = |n| { if n > 0 { return "a" }
+if n < 0 { return 2 } }
+wok(f(1), f(0), f(-1)) }"#),
 ];

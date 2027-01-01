@@ -36,6 +36,13 @@ impl Codegen {
         self.simpulkan_tipe_return_dgn(decl, subst, &[])
     }
 
+    /// `var` tingkat atas milik unit yang sedang dibaca, dengan nama seperti yang ditulis di sana. Dulu berkunci `mN$nama`, jadi fungsi
+    /// milik modul tidak mengenal jenis `var`-nya sendiri dan hasilnya jatuh ke nilai bertag (#1769).
+    pub(crate) fn var_unit_ini(&self) -> impl Iterator<Item = (String, JrgType)> + '_ {
+        self.var_global.iter().filter(|(n, _)| super::modul::unit_dari(n) == self.unit_kini)
+            .map(|(n, (_, t))| (super::modul::tampil(n).to_string(), t.clone()))
+    }
+
     /// Sama, dengan lokal yang sudah diketahui lebih dulu.
     pub fn simpulkan_tipe_return_dgn(
         &self, decl: &FnDecl, subst: &TypeSubst, awal: &[(String, JrgType)],
@@ -54,9 +61,7 @@ impl Codegen {
         let mut lokal = Lokal::new();
         // `var` tingkat modul dulu: parameter dan tangkapan boleh membayanginya,
         // jadi keduanya ditulis SESUDAH ini.
-        for (n, (_, t)) in &self.var_global {
-            lokal.insert(n.clone(), t.clone());
-        }
+        lokal.extend(self.var_unit_ini());
         for (n, t) in awal {
             lokal.insert(n.clone(), t.clone());
         }
@@ -654,6 +659,9 @@ impl Codegen {
                         _ => return None,
                     };
                     let en = segs.get(segs.len().checked_sub(2)?)?;
+                    if let [a, v] = segs.as_slice() {
+                        if let Some(en) = self.enum_beralias(a, v).pop() { return Some(JrgType::Enum(en)); }
+                    }
                     self.tables.enums.contains_key(en).then(|| JrgType::Enum(en.clone()))
                 };
                 for e in &elems[1..] {
@@ -838,6 +846,10 @@ impl Codegen {
                             && args.get(1).and_then(|x| self.tipe_ekspresi(x, lokal, subst, nama_diri))
                                 .is_some_and(|t| super::codegen_any::ganti_jenis_bebas(e, &super::codegen_any::luruh(&t)));
                         if el.as_ref().is_some_and(lain) { return Some(JrgType::Slice(Box::new(JrgType::Any))); }
+                        if let Some(e @ JrgType::DictCampur(_)) = &el {
+                            let x = self.tipe_ekspresi(args.get(1)?, lokal, subst, nama_diri)?;
+                            return Some(JrgType::Slice(Box::new(super::codegen_any::satukan_jenis(e, &super::codegen_any::luruh(&x)))));
+                        }
                         let el = el.or_else(|| {
                             self.tipe_ekspresi(args.get(1)?, lokal, subst, nama_diri)
                                 .map(|t| super::codegen_any::luruh(&t))
@@ -964,7 +976,8 @@ impl Codegen {
                         JrgType::Dict(v) if args.len() == 3 && self.tipe_ekspresi(&args[2], lokal, subst, nama_diri)
                             .map_or(false, |t| super::codegen_any::ganti_jenis_bebas(&v, &t)) =>
                             Some(JrgType::Dict(Box::new(JrgType::Any))),
-                        t @ (JrgType::Dict(_) | JrgType::DictCampur(_)) => Some(t),
+                        // Dict campur keluar sebagai dict bertag, tipe yang dijawab `dict_pasang` dan `dict_buang` (#1760).
+                        t @ (JrgType::Dict(_) | JrgType::DictCampur(_)) => Some(super::codegen_any::samakan_tipe(&t)),
                         _ => None,
                     },
                 }

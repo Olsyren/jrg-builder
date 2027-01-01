@@ -1726,4 +1726,21 @@ fn main() { let n = math::NAN
 wok("a")
 wok(arr::sort([(n, 1), (1.0, 2)])) }"#,
      "a", "arr::sort: tidak bisa membandingkan `tuple` dengan `tuple`"),
+    ("membaca var modul [] yang tidak pernah diisi (#1765)", r#"package main
+var jejak = []
+fn main() { wok("mulai")
+let s: string = jejak[0]
+wok(s) }"#,
+     "mulai", "index [0] di luar batas — array ini kosong"),
+    ("jumlah sub-pola varian pustaka lebih dari isinya (#1774)", r#"package main
+fn main() { wok("mulai")
+match Some(1) { Some(_, _) => wok("a"), _ => wok("lain") } }"#,
+     "mulai", "varian `Option::Some` butuh 1 sub-pola, dapat 2"),
+    ("jumlah sub-pola atas nilai bertag, panjangnya baru diketahui saat jalan (#1774)", r#"package main
+fn main() { for _, v in [None, 2, Some((1, 2)), Some((1, 2, 3)), None] { match v { Some((a, b)) => wok(a, b), _ => wok("lain") } } }"#,
+     "lain\nlain\n1 2", "varian `Option::Some` butuh 3 sub-pola, dapat 2"),
+    ("varian program berisi satu dibongkar jadi dua (#1774)", r#"package main
+enum E { K, N(int) }
+fn main() { for _, v in [E::K, 2, E::N(5)] { match v { N(a, b) => wok(a, b), _ => wok("lain") } } }"#,
+     "lain\nlain", "varian `E::N` butuh 1 sub-pola, dapat 2"),
 ];

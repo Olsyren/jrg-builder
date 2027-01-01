@@ -168,6 +168,7 @@ impl Codegen {
         self.cur_fn_generics = generik;
         let ditebak_lama = std::mem::replace(&mut self.ret_ditebak, false);
         let te_lama = self.kembali_te.take();
+        let diduga_lama = self.hasil_diduga.take();
         let nama_lama = std::mem::replace(&mut self.nama_diikat, None);
 
         let tipe_blok = JrgType::Tuple(beku.iter().map(|(_, t)| t.clone()).collect()).llvm_ty();
@@ -192,6 +193,7 @@ impl Codegen {
         self.selesai_fungsi_kosong();
         self.ret_ditebak = ditebak_lama;
         self.kembali_te = te_lama;
+        self.hasil_diduga = diduga_lama;
         self.nama_diikat = nama_lama;
         self.fn_bersarang = sarang_lama;
         hasil?;

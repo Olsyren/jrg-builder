@@ -33,7 +33,7 @@ impl Codegen {
                 "Ok" | "Err" => "Result".to_string(),
                 _ => {
                     let mut calon = self.tables.enums.iter()
-                        .filter(|(_, e)| !e.generics.params.is_empty() && e.variants.iter().any(|v| v.name == varian))
+                        .filter(|(n, e)| self.enum_berkas_ini(n) && !e.generics.params.is_empty() && e.variants.iter().any(|v| v.name == varian))
                         .map(|(n, _)| n.clone());
                     let satu = calon.next()?;
                     if calon.next().is_some() { return None; }
@@ -162,7 +162,19 @@ impl Codegen {
             self.terminate(format!("br i1 {}, label %{}, label %{}", c, ya, terus));
             self.start_block(ya);
             let penerima = self.lokal_sementara(o, ty.clone(), span);
-            let r = self.codegen_method(&penerima, nama, args, None, span)?;
+            // `zip` juga milik larik: di lengan `Option` larik lewat kotak, jadi salah jenis gagal saat jalan, bukan menolak
+            // programnya (#1761).
+            let kotak = match (nama, args) {
+                ("zip", [x]) if matches!(x, Expr::Array { .. })
+                    || matches!(self.peek_expr_type(x), Some(JrgType::Array(..) | JrgType::Slice(_))) => {
+                    let x = self.codegen_expr(x, None)?;
+                    let x = self.coerce(&x, &JrgType::Any);
+                    let p = self.spill_to_place(&x);
+                    Some([self.lokal_sementara(p, JrgType::Any, span)])
+                }
+                _ => None,
+            };
+            let r = self.codegen_method(&penerima, nama, kotak.as_ref().map_or(args, |k| k), None, span)?;
             if !self.is_terminated() {
                 let r = if matches!(r.ty, JrgType::Unit | JrgType::Never) { super::codegen::Val::unit() } else { r };
                 let k = self.coerce(&r, &JrgType::Any);

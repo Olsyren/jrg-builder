@@ -546,7 +546,7 @@ impl Codegen {
     }
 
     /// Gagal dengan kalimat `templat` yang `TANDA[i]`-nya diisi teks `nilai[i]` saat jalan.
-    fn panik_rakit(&mut self, templat: &str, nilai: &[Val]) {
+    pub(crate) fn panik_rakit(&mut self, templat: &str, nilai: &[Val]) {
         let mut acc: Option<Val> = None;
         let mut sisa = templat;
         loop {
@@ -902,7 +902,9 @@ impl Codegen {
     /// Pemeriksaan `load`/`store` bersama: larik, indeks `int`, rentang (`simd::rentang_muat`). Menjawab penunjuk ke
     /// elemen ke-`i` dan `i` (`i64`); `None` kalau yang statis sudah gagal (panik dipancarkan, blok sesudahnya mati).
     fn rentang_larik(&mut self, apa: &str, j: Jenis, xs: &Val, i: &Val, span: Span) -> Result<Option<(String, String)>, String> {
-        let Some(e) = self.elemen_larik(&xs.ty) else {
+        // Nilai yang seluruhnya bertag juga larik bertag, bukan "bukan larik".
+        let e = if xs.ty == JrgType::Any { Some(JrgType::Any) } else { self.elemen_larik(&xs.ty) };
+        let Some(e) = e else {
             self.panik(&format!("`{}`: butuh larik, dapat `{}`", apa, xs.ty.nama_typeof()));
             return Ok(None);
         };
@@ -992,11 +994,13 @@ impl Codegen {
             (_, t) if t.is_float() => *t != JrgType::F32 || j.lebar == 32,
             _ => false,
         };
-        // Lajur `u64` ke elemen `int` 64 bit: lajur di atas 2^63 tidak muat — celah yang ditolak keras, bukan dibungkus.
+        // Lajur `u64` di atas 2^63 tidak muat di elemen `int`: diperiksa untuk semua lajur sebelum satu pun ditulis (#1763).
         if cocok && lajur == JrgType::U64 && e != JrgType::U64 {
-            return Err(super::galat::tandai(span, format!(
-                "`{}` ke larik `{}` belum didukung backend LLVM (lajur `u64` di atas 2^63 tidak muat di `int` 64 bit)",
-                apa, e.nama_typeof())));
+            for k in 0..j.n as usize {
+                let x = self.fresh("vsu.");
+                self.emit(format!("{} = extractelement {} {}, i64 {}", x, v.ty.llvm_ty(), v.text, k));
+                self.periksa_muat_bulat(&Val { text: x, ty: lajur.clone() }, &e);
+            }
         }
         if !cocok {
             let t = simd::pesan_simpan_golongan(&apa, TANDA[0], &e.nama_typeof(), j);
@@ -1212,7 +1216,7 @@ impl Codegen {
 }
 
 /// Tempat nilai yang diisi saat jalan di kalimat `panik_rakit` (nomor lajur, operand kiri, operand kanan).
-const TANDA: [&str; 3] = ["\u{E001}", "\u{E002}", "\u{E003}"];
+pub(crate) const TANDA: [&str; 3] = ["\u{E001}", "\u{E002}", "\u{E003}"];
 
 fn cg_k(k: &str) -> Val { Val { text: k.to_string(), ty: JrgType::lebar_mesin() } }
 

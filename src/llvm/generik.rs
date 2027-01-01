@@ -51,7 +51,50 @@ pub(crate) fn argumen_simpulan(t: &JrgType) -> JrgType {
     }
 }
 
+/// Dua instans berbeda dari satu tipe generik: `Option<int>` dan `Option<string>`.
+pub(crate) fn beda_instans(a: &JrgType, b: &JrgType) -> bool {
+    matches!((a, b), (JrgType::Enum(x), JrgType::Enum(y)) | (JrgType::Struct(x), JrgType::Struct(y)) if x != y && dasar(x) == dasar(y))
+}
+
 impl Codegen {
+    /// `satukan_jenis` yang juga menyatukan ISI dua instans: `Some(1)` di satu cabang dan `Some("a")` di cabang lain adalah
+    /// `Option` berisi bertag. Dulu cabang pertama menang dan yang lain ditolak (#1764).
+    pub(crate) fn satukan_tempat(&mut self, a: &JrgType, b: &JrgType) -> JrgType {
+        use super::codegen_any::{luruh, satukan_jenis};
+        use JrgType as T;
+        match (a, b) {
+            _ if a == b => a.clone(),
+            (T::Array(_, 0), _) | (_, T::Array(_, 0)) => satukan_jenis(a, b),
+            (T::Array(x, _) | T::Slice(x), T::Array(y, _) | T::Slice(y)) => T::Slice(Box::new(self.satukan_tempat(&luruh(x), &luruh(y)))),
+            (T::Dict(x), T::Dict(y)) => T::Dict(Box::new(self.satukan_tempat(x, y))),
+            (T::Tuple(x), T::Tuple(y)) if x.len() == y.len() => T::Tuple(x.iter().zip(y).map(|(p, q)| self.satukan_tempat(p, q)).collect()),
+            _ if beda_instans(a, b) => self.satukan_isi_instans(a, b).unwrap_or_else(|| a.clone()),
+            _ => satukan_jenis(a, b),
+        }
+    }
+
+    fn satukan_isi_instans(&mut self, a: &JrgType, b: &JrgType) -> Option<JrgType> {
+        let ((JrgType::Enum(x), JrgType::Enum(y)) | (JrgType::Struct(x), JrgType::Struct(y))) = (a, b) else { return None };
+        let satu = |cg: &mut Self, p: &JrgType, q: &JrgType| match (p, q) {
+            (JrgType::Unit, q) if !matches!(q, JrgType::Unit | JrgType::Never) => JrgType::Any,
+            (p, JrgType::Unit) if !matches!(p, JrgType::Unit | JrgType::Never) => JrgType::Any,
+            _ => cg.satukan_tempat(p, q),
+        };
+        if let (Some(p), Some(q)) = (self.option_args.get(x).cloned(), self.option_args.get(y).cloned()) {
+            let t = satu(self, &p, &q);
+            return Some(JrgType::Enum(self.instantiate_option(&t)));
+        }
+        if let (Some(p), Some(q)) = (self.result_args.get(x).cloned(), self.result_args.get(y).cloned()) {
+            let (t, e) = (satu(self, &p.0, &q.0), satu(self, &p.1, &q.1));
+            return Some(JrgType::Enum(self.instantiate_result(&t, &e)));
+        }
+        let enum_ = matches!(a, JrgType::Enum(_));
+        let peta = if enum_ { &self.enum_instans } else { &self.struct_instans };
+        let ((d, p), (_, q)) = (peta.get(x).cloned()?, peta.get(y).cloned()?);
+        let args: Vec<JrgType> = p.iter().zip(&q).map(|(p, q)| satu(self, p, q)).collect();
+        if enum_ { self.instantiate_enum(&d, &args).ok().map(JrgType::Enum) } else { self.instantiate_struct(&d, &args).ok().map(JrgType::Struct) }
+    }
+
     /// Parameter tipe struct `nama`, kalau ia generik.
     pub(crate) fn param_struct(&self, nama: &str) -> Option<Vec<String>> {
         let d = self.tables.structs.get(nama)?;
@@ -90,8 +133,9 @@ impl Codegen {
             let t = if super::codegen::is_bare_array_type(&f.ty) {
                 JrgType::Slice(Box::new(JrgType::Any))
             } else {
-                self.resolve_type_with_subst(&f.ty, &subst).map_err(|e| super::galat::beri_span_bila_kosong(
-                    format!("{}\ncatatan: dipakai sebagai tipe field `{}` di struct `{}`", e, f.name, pemilik), f.span))?
+                let u = self.tables.unit_tipe.get(pemilik.as_str()).copied().unwrap_or(0);
+                self.resolve_type_with_subst(&f.ty, &subst).map_err(|e| self.dengan_unit(u, |cg| cg.di_berkas_unit(super::galat::beri_span_bila_kosong(
+                    format!("{}\ncatatan: dipakai sebagai tipe field `{}` di struct `{}`", e, f.name, pemilik), f.span))))?
             };
             fields.push((f.name.clone(), t));
         }

@@ -210,6 +210,14 @@ impl Codegen {
                 // `xs.get_or(9, "x")` atas larik angka: yang tidak bisa bertipe dilayani golongan umumnya.
                 self.terminate(format!("br label %{}", label[i]));
             } else {
+                // Akumulator yang berganti jenis tidak dicatat oleh percobaan: diturunkan sekali lagi di salinan yang
+                // mencatat, dan putaran berikutnya memakai akumulator bertag (#1761).
+                if *t == TAG_SLICE && !self.mode_duga && matches!(nama, "fold" | "reduce") {
+                    let jadi = std::mem::take(&mut self.fn_defs);
+                    let mut catat = self.clone();
+                    self.fn_defs = jadi;
+                    let _ = catat.codegen_method(&o, nama, args, None, span);
+                }
                 self.panik(&format!("method `{}` atas `{}` di dalam nilai bertag belum didukung backend `--emit-llvm` \
                     — ini celah backend, bukan salah programmu", nama, ty.nama_typeof()));
             }

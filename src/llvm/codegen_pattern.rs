@@ -29,7 +29,7 @@ impl Codegen {
         let tahu: Vec<&JrgType> = sekilas.iter().flatten()
             .filter(|t| !matches!(t, JrgType::Unit | JrgType::Never)).collect();
         let berbeda = sekilas.iter().any(|t| t.is_none())
-            || tahu.iter().any(|t| super::codegen_any::satukan_jenis(tahu[0], t) != *tahu[0])
+            || tahu.iter().any(|t| super::generik::beda_instans(tahu[0], t) || super::codegen_any::satukan_jenis(tahu[0], t) != *tahu[0])
             || !tahu.is_empty() && sekilas.iter().flatten().any(|t| *t == JrgType::Unit);
         if expected.is_none() && (berbeda || self.tipe_hasil_arm(arms).is_none()) {
             let jadi = std::mem::take(&mut self.fn_defs);
@@ -101,11 +101,7 @@ impl Codegen {
     fn tipe_nama_terikat(
         &self, arm: &MatchArm, badan: &Expr, skrutini: Option<&JrgType>,
     ) -> Option<JrgType> {
-        let sty = skrutini?;
-        let mut ikatan = Vec::new();
-        for pola in &arm.patterns {
-            self.tipe_pengikat(pola, sty, &mut ikatan);
-        }
+        let ikatan = self.ikatan_alternatif(&arm.patterns, skrutini?);
         let cari = |n: &str| ikatan.iter().find(|(m, _)| m == n).map(|(_, t)| t.clone());
         match badan {
             Expr::Ident(n, _) => cari(n),
@@ -124,6 +120,32 @@ impl Codegen {
         }
     }
 
+    /// Nama yang diikat alternatif-alternatif `pats`; yang berjenis lain di alternatif lain jadi nilai bertag.
+    fn ikatan_alternatif(&self, pats: &[Pattern], ty: &JrgType) -> Vec<(String, JrgType)> {
+        let mut hasil: Vec<(String, JrgType)> = Vec::new();
+        for p in pats {
+            let mut nama = Vec::new();
+            self.tipe_pengikat(p, ty, &mut nama);
+            for (n, t) in nama {
+                match hasil.iter_mut().find(|(m, _)| *m == n) {
+                    Some((_, l)) => if *l != t { *l = JrgType::Any },
+                    None => hasil.push((n, t)),
+                }
+            }
+        }
+        hasil
+    }
+
+    /// Enum tak generik yang disebut pola varian atas nilai bertag; `None`: generik atau tak pasti, isinya dibaca bertag.
+    fn enum_pola_bertag(&self, pty: &TypeExpr, varian: &str) -> Option<JrgType> {
+        let TypeExpr::Named(nt) = pty else { return None };
+        let calon = match &nt.package {
+            Some(p) => [vec![p.clone(), self.k(p)], self.enum_beralias(p, varian)].concat(),
+            None => self.enum_punya_varian(varian, false),
+        };
+        calon.into_iter().find(|n| self.param_enum(n).is_none() && self.types.enums.contains_key(n)).map(JrgType::Enum)
+    }
+
     /// Nama yang diikat `pola` beserta tipenya, kalau nilai yang dicocokkan
     /// bertipe `ty`.
     fn tipe_pengikat(&self, pola: &Pattern, ty: &JrgType, keluar: &mut Vec<(String, JrgType)>) {
@@ -140,6 +162,7 @@ impl Codegen {
                 self.tipe_pengikat(inner, ty, keluar);
             }
             Pattern::Ref { inner, .. } => self.tipe_pengikat(inner, ty, keluar),
+            Pattern::Or { pats, .. } => keluar.extend(self.ikatan_alternatif(pats, ty)),
             Pattern::Tuple { elems, .. } => {
                 if let JrgType::Tuple(ts) = ty {
                     for (p, t) in elems.iter().zip(ts.iter()) {
@@ -149,6 +172,10 @@ impl Codegen {
                     for p in elems { self.tipe_pengikat(p, &JrgType::Any, keluar); }
                 }
             }
+            Pattern::Enum { ty: pty, variant, inner: Some(dalam), .. } if *ty == JrgType::Any => match self.enum_pola_bertag(pty, variant) {
+                Some(t) => self.tipe_pengikat(pola, &t, keluar),
+                None => self.tipe_pengikat(dalam, &JrgType::Any, keluar),
+            },
             Pattern::Enum { variant, inner: Some(dalam), .. } => {
                 let JrgType::Enum(en) = ty else { return };
                 let Some(layout) = self.types.enums.get(en) else { return };
@@ -165,6 +192,7 @@ impl Codegen {
             Pattern::Array { before, rest, after, .. } => {
                 let elem = match ty {
                     JrgType::Array(e, _) | JrgType::Slice(e) => (**e).clone(),
+                    JrgType::Any => JrgType::Any,
                     _ => return,
                 };
                 for p in before { self.tipe_pengikat(p, &elem, keluar); }
@@ -174,18 +202,18 @@ impl Codegen {
                 for p in after { self.tipe_pengikat(p, &elem, keluar); }
             }
             Pattern::Struct { ty: pty, fields, .. } if *ty == JrgType::Any => match self.sasaran_pola(pty) {
-                Some(SasaranPola::Tipe(t @ JrgType::Struct(_))) => self.tipe_pengikat(pola, &t, keluar),
-                Some(SasaranPola::Tipe(JrgType::Enum(n))) => {
-                    let TypeExpr::Named(nt) = pty else { return };
-                    let Some(v) = self.types.enums.get(&n).and_then(|l| l.variant(&nt.name)).cloned() else { return };
-                    for f in fields {
-                        let Some(i) = v.payload.field_index_by_name(&f.name) else { continue };
-                        self.tipe_pengikat(&f.pat, &v.payload.field_types()[i], keluar);
-                    }
-                }
+                Some(SasaranPola::Tipe(t @ (JrgType::Struct(_) | JrgType::Enum(_)))) => self.tipe_pengikat(pola, &t, keluar),
                 Some(SasaranPola::Umum(_)) => for f in fields { self.tipe_pengikat(&f.pat, &JrgType::Any, keluar); },
                 _ => {}
             },
+            Pattern::Struct { ty: TypeExpr::Named(nt), fields, .. } if matches!(ty, JrgType::Enum(_)) => {
+                let JrgType::Enum(n) = ty else { return };
+                let Some(v) = self.types.enums.get(n).and_then(|l| l.variant(&nt.name)).cloned() else { return };
+                for f in fields {
+                    let Some(i) = v.payload.field_index_by_name(&f.name) else { continue };
+                    self.tipe_pengikat(&f.pat, &v.payload.field_types()[i], keluar);
+                }
+            }
             Pattern::Struct { fields, .. } => {
                 let JrgType::Struct(nama) = ty else { return };
                 let Some(layout) = self.types.structs.get(nama).cloned() else { return };
@@ -256,7 +284,7 @@ impl Codegen {
             self.push_scope();
             let mut lama_pindah: Option<Option<String>> = None;
             // Lengan yang PASTI tidak cocok (`Some(n)` atas dict) tidak diturunkan: pengikatnya tidak pernah ada.
-            if rencana.is_none() && !arm.patterns.is_empty() && arm.patterns.iter().all(|p| Self::pola_varian_mustahil(p, &sty)) {
+            if rencana.is_none() && !arm.patterns.is_empty() && arm.patterns.iter().all(|p| self.pola_mustahil(p, &sty)) {
                 self.terminate(format!("br label %{}", next_lbl));
             } else {
                 if rencana.is_some() {
@@ -292,16 +320,17 @@ impl Codegen {
                 let bv = bv?;
                 lengan_unit |= bv.ty == JrgType::Unit && !self.is_terminated();
                 if !need_result && rekam && !self.is_terminated() && !matches!(bv.ty, JrgType::Unit | JrgType::Never) {
-                    self.lengan_terlihat = Some(match &self.lengan_terlihat {
+                    self.lengan_terlihat = Some(match self.lengan_terlihat.take() {
                         // Bulat beda lebar/tanda (`None => 0` lawan `Some(v)` ber-`i128`): tipe yang memuat keduanya.
-                        Some(lama) => Codegen::int_bersama(lama, &bv.ty)
-                            .unwrap_or_else(|| super::codegen_any::satukan_jenis(lama, &bv.ty)),
+                        Some(lama) => Codegen::int_bersama(&lama, &bv.ty).unwrap_or_else(|| self.satukan_tempat(&lama, &bv.ty)),
                         None => bv.ty.clone(),
                     });
                 }
                 if !self.is_terminated() {
                     if need_result {
                         self.catat_cabang(span, &result_ty, &bv.ty);
+                        // Lengan kosong di ekor fungsi tanpa anotasi: hasilnya bisa `()` (#1768).
+                        if bv.ty == JrgType::Unit { self.catat_hasil(&result_ty, &JrgType::Unit); }
                         let bv2 = self.coerce(&bv, &result_ty);
                         self.emit(format!("store {} {}, ptr {}", result_ty.llvm_ty(), bv2.text, result_slot.clone().unwrap()));
                     }
@@ -437,6 +466,17 @@ impl Codegen {
     ) -> Result<(), String> {
         let elem = match ty {
             JrgType::Array(e, _) | JrgType::Slice(e) => (**e).clone(),
+            // Nilai bertag: dibuka sebagai larik bertag kalau tagnya memang larik (#1773).
+            JrgType::Any => {
+                let v = self.load_place(place, ty);
+                let (tag, c) = (self.tag_any(&v), self.fresh("apt."));
+                self.emit(format!("{} = icmp eq i32 {}, {}", c, tag.text, super::codegen_any::TAG_SLICE));
+                self.branch_or_fail(c, on_fail);
+                let t = JrgType::Slice(Box::new(JrgType::Any));
+                let isi = self.buka_any(&v, &t, span)?;
+                let tempat = self.spill_to_place(&isi);
+                return self.pola_array(before, rest, after, &tempat, &t, on_fail, span);
+            }
             other => return Err(super::galat::tandai(span, format!(
                 "pola array tidak cocok dengan tipe `{}`", other.display_name()))),
         };
@@ -540,7 +580,7 @@ impl Codegen {
     fn try_arm(&mut self, arm: &MatchArm, splace: &str, sty: &JrgType, on_fail: &str) -> Result<(), String> {
         if arm.patterns.len() == 1 {
             self.test_pattern(&arm.patterns[0], splace, sty, on_fail)?;
-        } else if arm.patterns.iter().any(|p| self.mengikat(p, sty)) {
+        } else if !arm.patterns.iter().all(Self::syarat_murni) {
             let or = Pattern::Or { pats: arm.patterns.clone(), span: arm.span };
             self.test_pattern(&or, splace, sty, on_fail)?;
         } else {
@@ -564,11 +604,15 @@ impl Codegen {
         Ok(())
     }
 
-    /// Apakah pola ini mengikat sedikitnya satu nama?
-    fn mengikat(&self, p: &Pattern, ty: &JrgType) -> bool {
-        let mut nama = Vec::new();
-        self.tipe_pengikat(p, ty, &mut nama);
-        !nama.is_empty()
+    /// Pola yang ujinya satu syarat tanpa cabang (`pattern_condition_only`): literal, rentang, `_`, dan alternasinya.
+    fn syarat_murni(p: &Pattern) -> bool {
+        match p {
+            Pattern::Wildcard(_) | Pattern::Literal { .. } | Pattern::Range { .. } => true,
+            Pattern::Ident { name, .. } => name == "_",
+            Pattern::Ref { inner, .. } => Self::syarat_murni(inner),
+            Pattern::Or { pats, .. } => pats.iter().all(Self::syarat_murni),
+            _ => false,
+        }
     }
 
     pub(super) fn branch_or_fail(&mut self, cond_i1: String, on_fail: &str) {
@@ -611,6 +655,18 @@ impl Codegen {
         if let JrgType::Kotak(t) = ty {
             let p = self.isi_kotak(place);
             return self.test_pattern(pat, &p, t, on_fail);
+        }
+        if matches!(pat, Pattern::Array { .. } | Pattern::Struct { .. } | Pattern::Enum { .. }) && self.pola_mustahil(pat, ty) {
+            return self.pola_mati(pat, on_fail);
+        }
+        // Varian milik modul yang ditulis telanjang akan MENGIKAT dan menelan semua lengan: gagal saat jalan, kalimat acuan (#1770).
+        if let Pattern::Ident { name, .. } = pat {
+            if name != "_" && self.enum_punya_varian(name, true).is_empty() {
+                if let Some((e, a)) = self.varian_impor(name, true) {
+                    let p = crate::interpreter::pesan_varian_modul_pola(name, &e, a.as_deref().unwrap_or("yang diimpor"));
+                    self.gagal_sesudah_argumen(&p, &[])?;
+                }
+            }
         }
         // Pola varian atas nilai BERTAG (`match hasil[1] { Pindah::Tetap => .. }`): tipe enumnya dari
         // pola itu sendiri; kotak berisi tipe lain berarti pola ini tidak cocok, bukan galat.
@@ -672,7 +728,7 @@ impl Codegen {
                 // ia ternyata varian enum TANPA PAYLOAD.
                 if name != "_" {
                     if let JrgType::Enum(ename) = ty {
-                        if let Some(layout) = self.types.enums.get(ename).cloned() {
+                        if let Some(layout) = self.types.enums.get(ename).filter(|_| self.enum_berkas_ini(ename)).cloned() {
                             if let Some(v) = layout.variant(name).cloned() {
                                 if v.payload.field_types().is_empty() {
                                     self.test_enum_tag(place, ty, &v, on_fail);
@@ -683,9 +739,7 @@ impl Codegen {
                     }
                     // Varian unit milik enum LAIN: nama itu tetap menguji, jadi tidak pernah cocok
                     // dengan nilai berjenis lain — dulu ia mengikat dan menelan lengannya.
-                    let varian_unit = name == "None" || self.tables.enums.values().any(|en|
-                        en.variants.iter().any(|v| &v.name == name
-                            && matches!(v.kind, EnumVariantKind::Unit)));
+                    let varian_unit = name == "None" || !self.enum_punya_varian(name, true).is_empty();
                     if varian_unit {
                         self.branch_or_fail("false".to_string(), on_fail);
                         return Ok(());
@@ -714,45 +768,14 @@ impl Codegen {
                 self.branch_or_fail(cond, on_fail);
                 Ok(())
             }
-            // Alternatif yang MENGIKAT (`(1, a) | (a, 5) => a`): tiap alternatif diuji dan ikatannya disalin
-            // ke satu tempat bersama per nama — dulu ditolak "tidak didukung di dalam alternasi".
-            Pattern::Or { pats, .. } if pats.iter().any(|p| self.mengikat(p, ty)) => {
-                let ok = self.fresh_label("or.ok.");
-                let mut bersama: Vec<(String, String, JrgType)> = Vec::new();
-                for (i, p) in pats.iter().enumerate() {
-                    let terakhir = i + 1 == pats.len();
-                    let lanjut = if terakhir { on_fail.to_string() } else { self.fresh_label("or.alt.") };
-                    self.test_pattern(p, place, ty, &lanjut)?;
-                    let mut nama = Vec::new();
-                    self.tipe_pengikat(p, ty, &mut nama);
-                    for (n, _) in nama {
-                        let Some((src, t)) = self.lookup_local(&n) else { continue };
-                        let tujuan = match bersama.iter().find(|(m, _, _)| *m == n) {
-                            Some((_, s, t0)) if *t0 == t => s.clone(),
-                            Some((_, _, t0)) => return Err(format!(
-                                "`{}` terikat bertipe `{}` di satu alternatif dan `{}` di alternatif lain — backend \
-                                 LLVM butuh satu tipe per nama", n, t0.display_name(), t.display_name())),
-                            None => {
-                                let s = self.alloca_typed("or.ikat.", &t);
-                                bersama.push((n.clone(), s.clone(), t.clone()));
-                                s
-                            }
-                        };
-                        let v = self.load_place(&src, &t);
-                        if t != JrgType::Unit { self.emit(format!("store {} {}, ptr {}", t.llvm_ty(), v.text, tujuan)); }
-                    }
-                    self.terminate(format!("br label %{}", ok));
-                    if !terakhir { self.start_block(lanjut); }
+            // Alternatif selain literal dan rentang (`E::K | E::L`, `(1, a) | (a, 5)`): dulu ditolak (#1771).
+            Pattern::Or { pats, .. } if !pats.iter().all(Self::syarat_murni) => {
+                let hidup: Vec<&Pattern> = pats.iter().filter(|p| !self.pola_mustahil(p, ty)).collect();
+                match hidup.as_slice() {
+                    [] => self.pola_mati(pat, on_fail),
+                    [p] => self.test_pattern(p, place, ty, on_fail),
+                    _ => self.pola_alternatif(&hidup, place, ty, on_fail),
                 }
-                self.start_block(ok);
-                // Lewat `alloca_local`: nama yang ditangkap closure yang lolos dapat kotak heap, bukan stack (AGI-20261202-14).
-                for (n, s, t) in bersama {
-                    let v = self.load_place(&s, &t);
-                    let slot = self.alloca_local(&n, t.clone());
-                    if t != JrgType::Unit { self.emit(format!("store {} {}, ptr {}", t.llvm_ty(), v.text, slot)); }
-                    self.naikkan_ganti(&n);
-                }
-                Ok(())
             }
             Pattern::Or { pats, .. } => {
                 let mut acc: Option<String> = None;
@@ -768,22 +791,7 @@ impl Codegen {
                 Ok(())
             }
             // Tuple di dalam nilai bertag: bentuk dan isinya dibaca saat jalan (`jrg_tupel_bertag`), tiap elemen bertag.
-            Pattern::Tuple { elems, .. } if *ty == JrgType::Any => {
-                let n = elems.len();
-                let buf = self.alloca_typed("tpb.", &JrgType::Array(Box::new(JrgType::Any), n.max(1) as u64));
-                self.ensure_extern("declare i32 @jrg_tupel_bertag(ptr, i64, ptr)", "jrg_tupel_bertag");
-                self.pakai_jemb_buram = true;
-                let (rc, ok) = (self.fresh("tpb."), self.fresh("tpb."));
-                self.emit(format!("{} = call i32 @jrg_tupel_bertag(ptr {}, i64 {}, ptr {})", rc, place, n, buf));
-                self.emit(format!("{} = icmp ne i32 {}, 0", ok, rc));
-                self.branch_or_fail(ok, on_fail);
-                for (i, p) in elems.iter().enumerate() {
-                    let fp = self.fresh("tpb.");
-                    self.emit(format!("{} = getelementptr %JrgAny, ptr {}, i64 {}", fp, buf, i));
-                    self.test_pattern(p, &fp, &JrgType::Any, on_fail)?;
-                }
-                Ok(())
-            }
+            Pattern::Tuple { elems, .. } if *ty == JrgType::Any => self.pola_tuple_bertag(elems, place, on_fail, None),
             Pattern::Tuple { elems, .. } => {
                 // Bentuk lain (instans monomorf `f(7)` dari `fn f(x)` yang juga menerima tuple) tidak cocok, bukan ditolak.
                 let tys = match ty {
@@ -884,17 +892,30 @@ impl Codegen {
                             let payload_struct = v.payload.as_llvm_struct();
                             let blob = self.fresh("epb.");
                             self.emit(format!("{} = getelementptr {}, ptr {}, i32 0, i32 1", blob, ty.llvm_ty(), place));
-                            if fields.len() == 1 {
+                            let nama = format!("{}::{}", super::generik::dasar(ename), variant);
+                            let dapat = match subpat.as_ref() { Pattern::Tuple { elems, .. } => elems.len(), _ => 1 };
+                            let butuh = match fields.as_slice() {
+                                [JrgType::Tuple(ts)] => ts.len(),
+                                [JrgType::Kotak(t)] => match &**t { JrgType::Tuple(ts) => ts.len(), JrgType::Any => dapat, _ => 1 },
+                                [JrgType::Any | JrgType::Never] => dapat,
+                                f => f.len(),
+                            };
+                            if dapat != butuh && !(dapat == 1 && butuh > 1) {
+                                self.gagal_subpola(&nama, Some(butuh), subpat, "");
+                                let mati = self.fresh_label("sub.mati.");
+                                self.start_block(mati);
+                                self.ikat_mati(subpat)?;
+                            } else if fields.len() == 1 {
                                 let addr = self.fresh("epf.");
                                 self.emit(format!("{} = getelementptr {}, ptr {}, i32 0, i32 0", addr, payload_struct, blob));
-                                self.test_pattern(subpat, &addr, &fields[0], on_fail)?;
+                                match subpat.as_ref() {
+                                    Pattern::Tuple { elems, .. } if fields[0] == JrgType::Any && dapat != 1 =>
+                                        self.pola_tuple_bertag(elems, &addr, on_fail, Some((&nama, subpat)))?,
+                                    _ => self.test_pattern(subpat, &addr, &fields[0], on_fail)?,
+                                }
                             } else if fields.len() > 1 {
                                 match subpat.as_ref() {
                                     Pattern::Tuple { elems, .. } => {
-                                        if elems.len() != fields.len() {
-                                            return Err(crate::interpreter::pesan_subpola_varian(
-                                                &format!("{}::{}", ename, variant), fields.len(), elems.len()));
-                                        }
                                         for (i, (p, fty)) in elems.iter().zip(fields.iter()).enumerate() {
                                             let addr = self.fresh("epfm.");
                                             self.emit(format!("{} = getelementptr {}, ptr {}, i32 0, i32 {}", addr, payload_struct, blob, i));
@@ -903,6 +924,9 @@ impl Codegen {
                                     }
                                     Pattern::Ident { name, .. } if name == "_" => {}
                                     Pattern::Wildcard(_) => {}
+                                    // `P(a)` atas varian berisi dua: `a` seluruh isinya sebagai tuple.
+                                    p if JrgType::Tuple(fields.clone()).llvm_ty() == payload_struct =>
+                                        self.test_pattern(p, &blob, &JrgType::Tuple(fields.clone()), on_fail)?,
                                     _ => return Err(format!("variant `{}::{}` punya {} field — gunakan pola tuple `(a, b, ..)`", ename, variant, fields.len())),
                                 }
                             }
@@ -918,14 +942,153 @@ impl Codegen {
         }
     }
 
-    /// Pola varian atas nilai yang tipenya pasti bukan enum (bukan bertag atau kotak) — acuannya tidak pernah cocok.
-    fn pola_varian_mustahil(pat: &Pattern, ty: &JrgType) -> bool {
-        match pat {
-            Pattern::Enum { .. } => !matches!(ty, JrgType::Enum(_) | JrgType::Any | JrgType::Kotak(_)),
-            Pattern::Binding { inner, .. } => Self::pola_varian_mustahil(inner, ty),
-            Pattern::Or { pats, .. } => !pats.is_empty() && pats.iter().all(|p| Self::pola_varian_mustahil(p, ty)),
+    /// Pola yang bentuknya pasti lain dari nilainya (`Some(n)` atas dict, `[a]` atas `int`): tidak pernah cocok, seperti acuan.
+    fn pola_mustahil(&self, pat: &Pattern, ty: &JrgType) -> bool {
+        if matches!(ty, JrgType::Any | JrgType::Kotak(_)) { return false; }
+        match (pat, ty) {
+            (Pattern::Enum { variant, .. }, JrgType::Enum(en)) => self.varian_enum_lain(en, variant),
+            (Pattern::Enum { .. }, _) => true,
+            (Pattern::Array { before, after, .. }, JrgType::Array(e, _) | JrgType::Slice(e)) =>
+                before.iter().chain(after).any(|p| self.pola_mustahil(p, e)),
+            (Pattern::Array { .. }, _) => true,
+            (Pattern::Tuple { elems, .. }, JrgType::Tuple(ts)) =>
+                elems.len() != ts.len() || elems.iter().zip(ts).any(|(p, t)| self.pola_mustahil(p, t)),
+            (Pattern::Tuple { .. }, _) => true,
+            (Pattern::Struct { ty: TypeExpr::Named(nt), .. }, JrgType::Enum(en)) => self.varian_enum_lain(en, &nt.name)
+                || self.types.enums.get(en).is_some_and(|l| l.variant(&nt.name).is_none())
+                    && (self.tables.structs.contains_key(&nt.name) || self.tables.structs.contains_key(&self.k(&nt.name))),
+            (Pattern::Struct { .. }, _) => !matches!(ty, JrgType::Struct(_)),
+            (Pattern::Binding { inner, .. } | Pattern::Ref { inner, .. }, _) => self.pola_mustahil(inner, ty),
+            (Pattern::Or { pats, .. }, _) => !pats.is_empty() && pats.iter().all(|p| self.pola_mustahil(p, ty)),
             _ => false,
         }
+    }
+
+    /// `varian` bukan milik `en` tapi milik enum lain: polanya tidak cocok. Yang bukan milik siapa pun salah ketik, ditolak.
+    fn varian_enum_lain(&self, en: &str, varian: &str) -> bool {
+        self.types.enums.get(en).is_some_and(|l| l.variant(varian).is_none()) && (matches!(varian, "Some" | "None" | "Ok" | "Err")
+            || [true, false].iter().any(|u| !self.enum_program_bervarian(varian, *u).is_empty()))
+    }
+
+    /// Pola tuple atas nilai bertag. Sebagai isi varian (`Some((a, b))`), jumlah yang salah gagal, bukan "tidak cocok".
+    fn pola_tuple_bertag(&mut self, elems: &[Pattern], place: &str, on_fail: &str, isi: Option<(&str, &Pattern)>) -> Result<(), String> {
+        let n = elems.len();
+        let buf = self.alloca_typed("tpb.", &JrgType::Array(Box::new(JrgType::Any), n.max(1) as u64));
+        self.ensure_extern("declare i32 @jrg_tupel_bertag(ptr, i64, ptr)", "jrg_tupel_bertag");
+        self.pakai_jemb_buram = true;
+        let (rc, ok) = (self.fresh("tpb."), self.fresh("tpb."));
+        self.emit(format!("{} = call i32 @jrg_tupel_bertag(ptr {}, i64 {}, ptr {})", rc, place, n, buf));
+        self.emit(format!("{} = icmp eq i32 {}, 1", ok, rc));
+        match isi {
+            None => self.branch_or_fail(ok, on_fail),
+            Some((nama, sub)) => {
+                let salah = self.fresh_label("sub.salah.");
+                self.branch_or_fail(ok, &salah);
+                let lanjut = self.fresh_label("sub.lanjut.");
+                self.terminate(format!("br label %{}", lanjut));
+                self.start_block(salah);
+                self.gagal_subpola(nama, None, sub, &rc);
+                self.start_block(lanjut);
+            }
+        }
+        for (i, p) in elems.iter().enumerate() {
+            let fp = self.fresh("tpb.");
+            self.emit(format!("{} = getelementptr %JrgAny, ptr {}, i64 {}", fp, buf, i));
+            self.test_pattern(p, &fp, &JrgType::Any, on_fail)?;
+        }
+        Ok(())
+    }
+
+    /// Varian yang cocok dengan jumlah sub-pola yang salah: gagal saat jalan, kalimat acuan; `butuh` kosong = `isi` bertag (#1774).
+    fn gagal_subpola(&mut self, varian: &str, butuh: Option<usize>, sub: &Pattern, rc: &str) {
+        let dapat = match sub { Pattern::Tuple { elems, .. } => elems.len(), _ => 1 };
+        let nama = crate::ruang_tipe::bersih(varian).into_owned();
+        match butuh {
+            Some(b) => self.panik(&crate::interpreter::pesan_subpola_varian(&nama, b, dapat)),
+            None => {
+                // `rc` 0 = bukan tuple (satu isi), selain itu -(panjang + 1).
+                let (a, b, c) = (self.fresh("sub."), self.fresh("sub."), self.fresh("sub."));
+                self.emit(format!("{} = xor i32 {}, -1", a, rc));
+                self.emit(format!("{} = icmp eq i32 {}, 0", b, rc));
+                self.emit(format!("{} = select i1 {}, i32 1, i32 {}", c, b, a));
+                let n = self.fresh("sub.");
+                self.emit(format!("{} = sext i32 {} to i64", n, c));
+                let t = crate::interpreter::pesan_subpola_varian(&nama, 987_654_321, dapat).replace("987654321", super::codegen_simd::TANDA[0]);
+                self.panik_rakit(&t, &[Val { text: n, ty: JrgType::int_bawaan() }]);
+            }
+        }
+    }
+
+    /// Nama yang benar-benar diikat pola ini, termasuk yang berhuruf besar; varian unit menguji, bukan mengikat.
+    fn nama_diikat(&self, pat: &Pattern) -> Vec<String> {
+        let mut semua = Vec::new();
+        crate::parser::nama_ekspor_let_else(pat, &mut semua);
+        let mut nama: Vec<String> = Vec::new();
+        for n in semua { if !self.nama_menguji(&n) && !nama.contains(&n) { nama.push(n); } }
+        nama
+    }
+
+    /// Pola yang tidak pernah cocok: melompat ke `on_fail`, dan namanya diikat di blok mati supaya badan lengannya terkompilasi.
+    fn pola_mati(&mut self, pat: &Pattern, on_fail: &str) -> Result<(), String> {
+        self.branch_or_fail("false".to_string(), on_fail);
+        self.ikat_mati(pat)
+    }
+
+    /// Di blok mati: nama-nama pola diikat atas nilai kosong supaya badan lengannya terkompilasi.
+    fn ikat_mati(&mut self, pat: &Pattern) -> Result<(), String> {
+        for n in self.nama_diikat(pat) {
+            let slot = self.alloca_local(&n, JrgType::Any);
+            self.emit(format!("store %JrgAny zeroinitializer, ptr {}", slot));
+        }
+        Ok(())
+    }
+
+    /// `p | q`: tiap alternatif diuji di lingkupnya sendiri dan berakhir di bloknya sendiri. Sesudah jenis semua ikatan diketahui,
+    /// tiap blok itu menyalin ikatannya ke satu tempat per nama; nama yang berjenis lain di alternatif lain jadi bertag (#1771).
+    fn pola_alternatif(&mut self, pats: &[&Pattern], place: &str, ty: &JrgType, on_fail: &str) -> Result<(), String> {
+        let nama = self.nama_diikat(pats[0]);
+        let mut alt: Vec<(String, Vec<(String, JrgType)>)> = Vec::new();
+        for (i, p) in pats.iter().enumerate() {
+            let terakhir = i + 1 == pats.len();
+            let lanjut = if terakhir { on_fail.to_string() } else { self.fresh_label("or.alt.") };
+            self.push_scope();
+            let r = self.test_pattern(p, place, ty, &lanjut);
+            let lingkup = self.locals.pop().unwrap_or_default();
+            r?;
+            let ikat = nama.iter().map(|n| lingkup.get(n).cloned().ok_or_else(|| format!(
+                "`{}` tidak terikat di alternatif ke-{} dari pola `|` ini", n, i + 1))).collect::<Result<Vec<_>, _>>()?;
+            let l = self.fresh_label("or.ikat.");
+            self.terminate(format!("br label %{}", l));
+            alt.push((l, ikat));
+            if !terakhir { self.start_block(lanjut); }
+        }
+        let ok = self.fresh_label("or.ok.");
+        let bersama: Vec<(String, JrgType)> = (0..nama.len()).map(|k| {
+            let t = alt[0].1[k].1.clone();
+            let t = if alt.iter().all(|(_, i)| i[k].1 == t) { t } else { JrgType::Any };
+            (self.alloca_typed("or.ikat.", &t), t)
+        }).collect();
+        for (l, ikat) in alt {
+            self.start_block(l);
+            for ((src, t), (tujuan, tt)) in ikat.iter().zip(&bersama) {
+                if *tt == JrgType::Unit { continue; }
+                let v = if *t == JrgType::Unit { Val::unit() } else { self.load_place(src, t) };
+                let v = self.coerce(&v, tt);
+                self.emit(format!("store {} {}, ptr {}", tt.llvm_ty(), v.text, tujuan));
+            }
+            self.terminate(format!("br label %{}", ok));
+        }
+        self.start_block(ok);
+        // Lewat `alloca_local`: nama yang ditangkap closure yang lolos dapat kotak heap, bukan stack (AGI-20261202-14).
+        for (n, (s, t)) in nama.iter().zip(bersama) {
+            let slot = self.alloca_local(n, t.clone());
+            if t != JrgType::Unit {
+                let v = self.load_place(&s, &t);
+                self.emit(format!("store {} {}, ptr {}", t.llvm_ty(), v.text, slot));
+            }
+            self.naikkan_ganti(n);
+        }
+        Ok(())
     }
 
     fn test_enum_tag(&mut self, place: &str, ty: &JrgType, variant: &EnumVariantLayout, on_fail: &str) {
@@ -996,6 +1159,7 @@ impl Codegen {
         let batas = [lo, hi].iter().filter_map(|b| b.as_ref()).map(|p| extract_lit(p)).collect::<Result<Vec<_>, _>>()?;
         // Rune cuma lawan batas rune, angka cuma lawan batas angka, seperti acuan: `match 100 { 'a'..='z' }` dulu cocok (#1679).
         if batas.iter().any(|l| matches!(l, LitKind::Rune(_)) != (*ty == JrgType::Rune)) { return Ok("false".to_string()); }
+        if *ty != JrgType::Rune && !ty.is_numeric() && *ty != JrgType::F128 { return Ok("false".to_string()); }
         // Selain bulat lawan bulat dan `float` lawan pecahan, batasnya dibandingkan lewat `>=`/`<=` bahasa: tepat untuk bulat
         // di atas 2^53, literal `f32` dibulatkan dari teksnya, dan `f128` punya pembandingnya sendiri (#1679).
         let bulat = |l: &LitKind| matches!(l, LitKind::Int(_, _));
@@ -1111,6 +1275,12 @@ impl Codegen {
         }
         if segments.len() == 2 {
             if let Some(u) = self.unit_alias(&segments[0]) {
+                if let Some(en) = self.varian_beralias(&segments[0], &segments[1], span)? {
+                    let jalur = format!("{}::{}", en, segments[1]);
+                    if let Some(r) = self.nilai_konstruktor(&jalur, _expected, span) { return r; }
+                    if let Some(p) = self.penjelasan_bukan_nilai(&jalur) { return Err(crate::llvm::galat::tandai(span, p)); }
+                    return self.varian_unit_jalur(&en, &segments[1], _expected);
+                }
                 return self.nilai_anggota_modul(u, &segments[0], &segments[1], _expected, span);
             }
             match (segments[0].as_str(), segments[1].as_str()) {
@@ -1134,11 +1304,7 @@ impl Codegen {
             }
             if let Some(en) = self.tables.enums.get(&segments[0]).cloned() {
                 if en.variants.iter().any(|v| v.name == segments[1] && matches!(v.kind, EnumVariantKind::Unit)) {
-                    if self.param_enum(&segments[0]).is_some() {
-                        let inst = self.instans_ktor(&segments[0], &segments[1], &[], _expected)?;
-                        return self.build_enum_unit_variant(&inst, &segments[1]);
-                    }
-                    return self.build_enum_unit_variant(&segments[0], &segments[1]);
+                    return self.varian_unit_jalur(&segments[0], &segments[1], _expected);
                 }
             }
         }
@@ -1211,7 +1377,7 @@ impl Codegen {
         if name == "_" { return Ok(None); }
         if name == "None" { return Ok(Some("Option".to_string())); }
         let mut pemilik: Vec<&String> = self.tables.enums.iter()
-            .filter(|(_, e)| e.variants.iter().any(|v| v.name == name && matches!(v.kind, EnumVariantKind::Unit)))
+            .filter(|(n, e)| self.enum_berkas_ini(n) && e.variants.iter().any(|v| v.name == name && matches!(v.kind, EnumVariantKind::Unit)))
             .map(|(n, _)| n).collect();
         pemilik.sort();
         match pemilik.as_slice() {
@@ -1261,7 +1427,7 @@ impl Codegen {
         } else {
             self.types.structs.keys().filter(|k| sama(k)).min().cloned().map(JrgType::Struct)
         };
-        let Some(ty) = ty else { return Ok(()) };
+        let Some(ty) = ty else { return self.ikat_mati(p) };
         let slot = self.alloca_typed("polamati.", &ty);
         self.emit(format!("store {} zeroinitializer, ptr {}", ty.llvm_ty(), slot));
         self.test_pattern(p, &slot, &ty, on_fail)

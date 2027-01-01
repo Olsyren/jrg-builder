@@ -24,6 +24,8 @@ thread_local! {
     static MODUL: RefCell<HashMap<String, JrgType>> = RefCell::new(HashMap::new());
     /// Akumulator `reduce`/`fold`, dikenali dari letak panggilannya (#1693).
     static SITUS: RefCell<HashMap<(u32, u32, u32), JrgType>> = RefCell::new(HashMap::new());
+    /// Hasil fungsi tanpa anotasi, menurut nama simbolnya (#1767).
+    static HASIL: RefCell<HashMap<String, JrgType>> = RefCell::new(HashMap::new());
     /// Instans generik putaran lalu, didaftarkan di awal putaran ini (#1725).
     static INSTANS: RefCell<Vec<Instans>> = const { RefCell::new(Vec::new()) };
     static BARU: Cell<bool> = const { Cell::new(false) };
@@ -34,6 +36,7 @@ pub(crate) fn dengan_ulang(mut turunkan: impl FnMut() -> Result<String, Vec<Stri
     LOKAL.with(|t| t.borrow_mut().clear());
     MODUL.with(|t| t.borrow_mut().clear());
     SITUS.with(|t| t.borrow_mut().clear());
+    HASIL.with(|t| t.borrow_mut().clear());
     INSTANS.with(|t| t.borrow_mut().clear());
     let mut simpanan: Option<Result<String, Vec<String>>> = None;
     for _ in 0..PUTARAN_MAKS {
@@ -81,6 +84,8 @@ fn catat_kunci<K: std::hash::Hash + Eq>(t: &mut HashMap<K, JrgType>, kunci: K, j
 }
 
 fn catat_modul(nama: &str, jenis: JrgType) { MODUL.with(|t| catat_kunci(&mut t.borrow_mut(), nama.to_string(), jenis)); }
+
+pub(crate) fn jenis_hasil(simbol: &str) -> Option<JrgType> { HASIL.with(|t| t.borrow().get(simbol).cloned()) }
 
 pub(crate) fn jenis_situs(s: Span) -> Option<JrgType> {
     SITUS.with(|t| t.borrow().get(&(s.file_id, s.lo.0, s.hi.0)).cloned())
@@ -165,6 +170,11 @@ fn akar_baru(akar: &JrgType, jalur: &[&Expr], baru: &JrgType) -> Option<JrgType>
 }
 
 impl Codegen {
+    /// Badan lapis dipakai bersama semua pemanggilnya, jadi satu pemanggil tidak boleh membuat lokalnya bertag bagi semua.
+    fn di_lapis(&self, s: Span) -> bool {
+        self.unit_lapis.and_then(|u| self.unit_berkas.get(u)).is_some_and(|b| *b == s.file_id)
+    }
+
     /// Catat kalau sasaran `t` (bertipe `lama`) menerima nilai berjenis lain.
     pub(crate) fn catat_bila_ganti(&mut self, t: &Expr, span: Span, lama: &JrgType, baru: &JrgType) {
         if !self.mode_duga && (berganti(lama, baru) || self.instans_melebar(lama, baru)) { self.catat_ganti(t, span, baru); }
@@ -172,8 +182,18 @@ impl Codegen {
 
     /// Akumulator `reduce`/`fold` di `s` (bertipe `lama`) menerima hasil closure berjenis lain.
     pub(crate) fn catat_situs(&mut self, s: Span, lama: &JrgType, baru: &JrgType) {
-        if self.mode_duga || !(berganti(lama, baru) || self.instans_melebar(lama, baru)) { return; }
+        if self.mode_duga || self.di_lapis(s) || !(berganti(lama, baru) || self.instans_melebar(lama, baru)) { return; }
         SITUS.with(|t| catat_kunci(&mut t.borrow_mut(), (s.file_id, s.lo.0, s.hi.0), naikkan(lama, baru)));
+    }
+
+    /// Nilai yang dikembalikan fungsi tanpa anotasi berjenis lain dari dugaan hasilnya: penyimpul cuma melihat `return` lain
+    /// yang terbaca (`return t` dari pola `match` tidak). Hasilnya dilebarkan di putaran berikut (#1767).
+    pub(crate) fn catat_hasil(&mut self, lama: &JrgType, baru: &JrgType) {
+        let Some(simbol) = self.hasil_diduga.clone().filter(|_| !self.mode_duga) else { return };
+        let t = if *baru == JrgType::Unit && !matches!(lama, JrgType::Unit | JrgType::Any) { JrgType::Any }
+            else if !(berganti(lama, baru) || self.instans_melebar(lama, baru) || super::generik::beda_instans(lama, baru)) { return }
+            else { match self.satukan_tempat(lama, baru) { t if t == *lama => JrgType::Any, t => t } };
+        HASIL.with(|m| catat_kunci(&mut m.borrow_mut(), simbol, t));
     }
 
     /// Cabang `if`/ternary/`match` di `s` berjenis lain dari tempat hasilnya: di putaran berikut tempat itu memuat keduanya.
@@ -207,6 +227,7 @@ impl Codegen {
     }
 
     fn catat_ganti(&mut self, t: &Expr, span: Span, baru: &JrgType) {
+        if self.di_lapis(span) { return; }
         let (mut jalur, mut kini) = (Vec::new(), t);
         while let Expr::Index { obj, .. } | Expr::Field { obj, .. } = kini { jalur.push(kini); kini = obj; }
         let Expr::Ident(nama, _) = kini else { return };

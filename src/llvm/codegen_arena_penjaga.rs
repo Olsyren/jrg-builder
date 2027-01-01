@@ -647,7 +647,7 @@ impl Codegen {
                 for n in &p.metode {
                     let Some(f) = m.get(n) else { continue };
                     if sudah.insert(format!("{}::{}", t, n)) {
-                        antre.push((self.tables.unit_tipe.get(super::generik::dasar(t)).copied().unwrap_or(0), Self::pindai_fungsi(f)));
+                        antre.push((self.tables.unit_metode(t, n), Self::pindai_fungsi(f)));
                     }
                 }
             }
@@ -759,7 +759,7 @@ impl Codegen {
         let metode: Vec<(String, std::rc::Rc<FnDecl>)> = self.tables.impls.iter()
             .flat_map(|(t, m)| m.values().map(move |f| (t.clone(), f.clone()))).collect();
         for (t, f) in &metode {
-            let u = self.tables.unit_tipe.get(super::generik::dasar(t)).copied().unwrap_or(0);
+            let u = self.tables.unit_metode(t, &f.name);
             if Some(u) == lapis { continue; }
             badan.push((u, Self::pindai_fungsi(f)));
         }
@@ -822,7 +822,7 @@ impl Codegen {
     fn nilai_jalur_aman(&mut self, j: &[String]) -> bool {
         // `alias::E::V`: varian enum milik modul.
         if let [alias, e, v] = j {
-            return self.unit_alias(alias).is_some() && self.enum_punya_varian(v, false).iter().chain(self.enum_punya_varian(v, true).iter())
+            return self.unit_alias(alias).is_some() && self.enum_program_bervarian(v, false).iter().chain(self.enum_program_bervarian(v, true).iter())
                 .any(|n| crate::ruang_tipe::bersih(super::generik::dasar(n)) == e.as_str());
         }
         let [ns, item] = j else { return false };
@@ -839,7 +839,7 @@ impl Codegen {
         if ns == "math" && item.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()) { return true; }
         // `Tipe::metode` sebagai nilai: badannya diperiksa di unit tipenya. Selain itu bawaan sebagai nilai: tidak dijaga.
         if let Some(f) = self.tables.impls.get(ns.as_str()).and_then(|m| m.get(item.as_str())).cloned() {
-            let u = self.tables.unit_tipe.get(super::generik::dasar(ns)).copied().unwrap_or(0);
+            let u = self.tables.unit_metode(ns, item);
             return self.dengan_unit(u, |cg| cg.fungsi_bersih(&format!("{}::{}", ns, item), &f));
         }
         false

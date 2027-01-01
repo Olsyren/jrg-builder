@@ -280,7 +280,7 @@ fn milik(nama: &str) -> bool {
     inti::dilayani_mini(nama)
 }
 
-/// Pola tuple atas nilai bertag: 1 kalau kotaknya tuple berelemen `n`, elemennya ditulis ke `keluar` sebagai kotak.
+/// Pola tuple atas nilai bertag: 1 cocok (elemennya ke `keluar`), 0 bukan tuple, -(panjang + 1) tuple berpanjang lain.
 /// # Safety
 /// `a` kotak yang sah; `keluar` muat `n` kotak.
 #[no_mangle]
@@ -289,9 +289,9 @@ pub unsafe extern "C" fn jrg_tupel_bertag(a: *const KotakAny, n: i64, keluar: *m
     let mut o = KotakAny { tag: 0, sela: 0, a: 0, b: 0 };
     if jrg_buram_ke_bertanda(a, &mut o) == 0 || o.tag & 255 != TAG_BERTANDA { return 0; }
     let p = pasangan(&o);
-    if !p.iter().any(|(k, _)| k == TANDA_TUPLE) || p.iter().filter(|(k, _)| !k.starts_with('\u{1}')).count() as i64 != n {
-        return 0;
-    }
+    if !p.iter().any(|(k, _)| k == TANDA_TUPLE) { return 0; }
+    let ada = p.iter().filter(|(k, _)| !k.starts_with('\u{1}')).count();
+    if ada as i64 != n { return -(ada as i32) - 1; }
     for i in 0..n as usize {
         let k = alloc::format!("{}", i);
         match p.iter().find(|(t, _)| *t == k) { Some((_, v)) => *keluar.add(i) = *v, None => return 0 }

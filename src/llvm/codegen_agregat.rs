@@ -1031,8 +1031,8 @@ impl Codegen {
     }
 
     /// Gabungkan dua tipe yang dilihat penduga: `Never` di mana pun diisi dari sisi lain.
-    pub(crate) fn gabung_duga(lama: &JrgType, baru: &JrgType) -> JrgType {
-        super::codegen_any::satukan_jenis(lama, baru)
+    pub(crate) fn gabung_duga(&mut self, lama: &JrgType, baru: &JrgType) -> JrgType {
+        self.satukan_tempat(lama, baru)
     }
 
     /// `?` di `main` yang menemukan `Err`/`None`: program berhenti dengan kalimat yang sama dengan
@@ -1128,8 +1128,10 @@ impl Codegen {
     }
 
     /// Satu separuh `Result` yang terlihat penduga: `Ok(None)` (isinya `!`) tidak memakukan tipe `Ok(Some(..))`.
-    fn catat_separuh(slot: &mut Option<JrgType>, t: JrgType) {
-        *slot = Some(match slot.take() { Some(lama) => Self::gabung_duga(&lama, &t), None => t });
+    fn catat_separuh(&mut self, galat: bool, t: JrgType) {
+        let lama = if galat { self.separuh_duga.1.take() } else { self.separuh_duga.0.take() };
+        let t = Some(match lama { Some(lama) => self.gabung_duga(&lama, &t), None => t });
+        if galat { self.separuh_duga.1 = t; } else { self.separuh_duga.0 = t; }
     }
 
     pub(crate) fn memuat_never(t: &JrgType) -> bool {
@@ -1201,7 +1203,7 @@ impl Codegen {
                 let t = super::codegen_any::luruh(&t_hint.unwrap_or_else(|| v.ty.clone()));
                 let v = self.coerce(&v, &t);
                 if e_hint.is_none() && self.mode_duga && kembali {
-                    Self::catat_separuh(&mut self.separuh_duga.0, t);
+                    self.catat_separuh(false, t);
                     return Ok(Self::nilai_belum_tahu());
                 }
                 let e = e_hint.unwrap_or(JrgType::Any);
@@ -1224,7 +1226,7 @@ impl Codegen {
                 let e = super::codegen_any::luruh(&e_hint.unwrap_or_else(|| v.ty.clone()));
                 let v = self.coerce(&v, &e);
                 if t_hint.is_none() && self.mode_duga && kembali {
-                    Self::catat_separuh(&mut self.separuh_duga.1, e);
+                    self.catat_separuh(true, e);
                     return Ok(Self::nilai_belum_tahu());
                 }
                 let t = t_hint.unwrap_or(JrgType::Any);
@@ -1276,7 +1278,11 @@ impl Codegen {
                     let n = self.build_enum_unit_variant(&ren, "None")?;
                     Some(self.kotak_any(&n, span)?)
                 }
-                _ => return Err(format!("[{}:{}] {}", span.lo.0, span.hi.0, crate::interpreter::pesan_sebar_keluarga("Option"))),
+                // Fungsi tanpa anotasi yang hasil lainnya bukan `Option`: acuan menjawab `None` begitu saja, jadi hasilnya bertag (#1768).
+                lain => {
+                    self.catat_hasil(&lain.clone(), &JrgType::Any);
+                    return Err(format!("[{}:{}] {}", span.lo.0, span.hi.0, crate::interpreter::pesan_sebar_keluarga("Option")));
+                }
             };
             match noneval {
                 Some(n) => self.emit_return(&n, &ret_ty),
@@ -1333,7 +1339,7 @@ impl Codegen {
                 _ if self.is_main_fn => self.main_berhenti("Result", "Err", Some(errval), span)?,
                 // Penduga tipe kembalian: `?` menyumbang separuh `E`, `return Ok(..)` separuh `T`.
                 _ if self.mode_duga => {
-                    Self::catat_separuh(&mut self.separuh_duga.1, e_ty.clone());
+                    self.catat_separuh(true, e_ty.clone());
                     self.terminate("unreachable".to_string());
                 }
                 JrgType::Unit if self.badan_spawn => self.emit_return(&Val::unit(), &ret_ty),
@@ -1346,7 +1352,10 @@ impl Codegen {
                     let k = self.kotak_any(&new_err, span)?;
                     self.emit_return(&k, &ret_ty);
                 }
-                _ => return Err(format!("[{}:{}] {}", span.lo.0, span.hi.0, crate::interpreter::pesan_sebar_keluarga("Result"))),
+                lain => {
+                    self.catat_hasil(&lain.clone(), &JrgType::Any);
+                    return Err(format!("[{}:{}] {}", span.lo.0, span.hi.0, crate::interpreter::pesan_sebar_keluarga("Result")));
+                }
             }
 
             self.start_block(ok_lbl);

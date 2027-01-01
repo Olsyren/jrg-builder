@@ -123,8 +123,9 @@ impl Codegen {
                 ret.llvm_ty(), super::mangle::llvm_quoted_ident(asli), pakai.join(", "),
                 ret.llvm_ty())
         };
+        // Alamatnya dibandingkan `jrg_nama_fn`, sama dengan closure (#1700).
         self.tambah_definisi(format!(
-            "define internal {} @{}({}) local_unnamed_addr nounwind {{\nentry:\n{}}}\n",
+            "define internal {} @{}({}) nounwind {{\nentry:\n{}}}\n",
             ret.llvm_ret_ty(), super::mangle::llvm_quoted_ident(pembungkus), sig.join(", "), badan));
         Ok(())
     }
@@ -269,7 +270,7 @@ impl Codegen {
             [e, v] => (self.tables.enums.get(*e)?.clone(), v.to_string()),
             [v] => {
                 let mut cocok = self.tables.enums.values()
-                    .filter(|en| en.variants.iter().any(|x| x.name == *v));
+                    .filter(|en| self.enum_berkas_ini(&en.name) && en.variants.iter().any(|x| x.name == *v));
                 let en = cocok.next()?.clone();
                 if cocok.next().is_some() { return None; }
                 (en, v.to_string())
@@ -423,10 +424,10 @@ impl Codegen {
                     .map_err(|e| super::galat::beri_span_bila_kosong(e, span))?);
             }
             let simbol = if subst.is_empty() { name.to_string() } else { super::mangle::mangle_fn(name, &params) };
+            if bersarang { self.catat_sarang(&simbol); }
             let ret = self.tipe_return_duga(&decl, &subst, &simbol, None, decl.params.len())
                 .map_err(|e| super::galat::beri_span_bila_kosong(e, span))?;
 
-            if bersarang { self.catat_sarang(&simbol); }
             let u = self.unit_simbol_dari(name);
             self.unit_simbol.entry(simbol.clone()).or_insert(u);
             self.enqueue_fn(name, &decl, subst, simbol.clone(), None);
@@ -566,6 +567,7 @@ impl Codegen {
                     return Some(it::pesan_nama_enum(n, en.variants.first().map(|v| v.name.as_str())));
                 }
                 if self.tables.traits.iter().any(|t| t == n) { return Some(it::pesan_nama_trait(n)); }
+                if let Some(p) = self.pesan_varian_impor(n) { return Some(p); }
                 // Varian telanjang: ber-payload (`A` milik `enum E { A(int) }`) atau ber-field.
                 // Urutan nama, bukan urutan `HashMap` — yang itu berganti tiap proses.
                 let mut semua: Vec<_> = self.tables.enums.values().collect();
@@ -602,8 +604,74 @@ impl Codegen {
 }
 
 impl Codegen {
-    /// Enum mana saja yang punya varian bernama `name`.
+    /// Enum `en` dideklarasikan berkas yang sedang diturunkan: cuma variannya yang boleh ditulis telanjang di sini. Dulu dicari
+    /// di seluruh program: `K` milik berkas utama menguji di pola modul, dan dua berkas bervarian sama ditolak "ambigu" (#1770).
+    pub(crate) fn enum_berkas_ini(&self, en: &str) -> bool {
+        let d = super::generik::dasar(en);
+        matches!(d, "Option" | "Result") || self.tables.unit_tipe.get(d).copied().unwrap_or(0) == self.unit_kini
+    }
+
+    /// Varian milik modul yang diimpor berkas ini: (enum, alias langsung terkecil). Alias `None`: terimpor berantai.
+    pub(crate) fn varian_impor(&self, name: &str, unit: bool) -> Option<(String, Option<String>)> {
+        let langsung = self.tables.alias_unit.get(self.unit_kini)?;
+        let (mut antre, mut terlihat) = (vec![self.unit_kini], std::collections::BTreeSet::new());
+        while let Some(u) = antre.pop() {
+            antre.extend(self.tables.alias_unit.get(u).into_iter().flat_map(|m| m.values().copied()).filter(|v| terlihat.insert(*v)));
+        }
+        self.enum_program_bervarian(name, unit).into_iter().filter(|e| !self.enum_berkas_ini(e)).filter_map(|e| {
+            let u = *self.tables.unit_tipe.get(e.as_str())?;
+            let alias = langsung.iter().filter(|(_, v)| **v == u).map(|(a, _)| a.clone()).min();
+            terlihat.contains(&u).then_some((alias.is_none(), alias, e))
+        }).min().map(|(_, alias, e)| (crate::ruang_tipe::bersih(&e).into_owned(), alias))
+    }
+
+    /// Enum milik modul beralias `alias` yang punya varian `item`: `isi::X` sama dengan `isi::A::X` (#1772).
+    pub(crate) fn enum_beralias(&self, alias: &str, item: &str) -> Vec<String> {
+        let Some(u) = self.unit_alias(alias) else { return Vec::new() };
+        let mut c = self.enum_program_bervarian(item, true);
+        c.extend(self.enum_program_bervarian(item, false));
+        c.retain(|e| self.tables.unit_tipe.get(e.as_str()) == Some(&u));
+        c
+    }
+
+    /// Pemilik tunggal `alias::item`; dua enum modul itu yang variannya senama ditolak, tidak dipilihkan.
+    pub(crate) fn varian_beralias(&self, alias: &str, item: &str, span: Span) -> Result<Option<String>, String> {
+        let mut c = self.enum_beralias(alias, item);
+        if c.len() < 2 { return Ok(c.pop()); }
+        c.iter_mut().for_each(|e| *e = crate::ruang_tipe::bersih(e).into_owned());
+        c.sort();
+        Err(super::galat::tandai(span, format!("`{}::{}` ambigu — varian dengan nama itu ada di {}\n\
+            bantuan: tulis lengkap, mis. `{}::{}::{}`", alias, item, c.join(" dan "), alias, c[0], item)))
+    }
+
+    /// Varian tanpa payload `en::varian`, generik atau tidak.
+    pub(crate) fn varian_unit_jalur(&mut self, en: &str, varian: &str, harap: Option<&JrgType>) -> Result<Val, String> {
+        if self.param_enum(en).is_none() { return self.build_enum_unit_variant(en, varian); }
+        let inst = self.instans_ktor(en, varian, &[], harap)?;
+        self.build_enum_unit_variant(&inst, varian)
+    }
+
+    /// Kalimat acuan untuk varian milik modul yang dipakai telanjang sebagai nilai atau dipanggil.
+    pub(crate) fn pesan_varian_impor(&self, name: &str) -> Option<String> {
+        if !self.enum_punya_varian(name, true).is_empty() || !self.enum_punya_varian(name, false).is_empty() { return None; }
+        [true, false].into_iter().find_map(|u| self.varian_impor(name, u))
+            .and_then(|(e, a)| Some(crate::interpreter::pesan_varian_modul(name, &e, &a?)))
+    }
+
+    /// Nama ini MENGUJI kalau ditulis di pola, bukan mengikat: varian unit berkas ini, atau milik modul (yang ditolak).
+    pub(crate) fn nama_menguji(&self, name: &str) -> bool {
+        name == "None" || !self.enum_punya_varian(name, true).is_empty() || self.varian_impor(name, true).is_some()
+    }
+
+    /// Enum berkas ini yang punya varian bernama `name`.
     pub fn enum_punya_varian(&self, name: &str, harus_unit: bool) -> Vec<String> {
+        let mut c = self.enum_program_bervarian(name, harus_unit);
+        c.retain(|n| self.enum_berkas_ini(n));
+        c
+    }
+
+    /// Enum mana saja di seluruh program yang punya varian bernama `name`, untuk jalur tertulis (`E::V`, `alias::E::V`).
+    pub(crate) fn enum_program_bervarian(&self, name: &str, harus_unit: bool) -> Vec<String> {
         use crate::parser::EnumVariantKind;
         let mut cocok: Vec<String> = self.tables.enums.iter()
             .filter(|(_, ed)| ed.variants.iter().any(|v| {

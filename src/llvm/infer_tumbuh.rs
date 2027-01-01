@@ -12,7 +12,7 @@ use super::types::JrgType;
 impl Codegen {
     /// Nama yang sudah bertipe sebelum badan closure mulai: `var` modul, lalu tangkapannya.
     pub(crate) fn benih_closure(&self, tangkap: &[(String, JrgType)]) -> Lokal {
-        let mut lokal: Lokal = self.var_global.iter().map(|(n, (_, t))| (n.clone(), t.clone())).collect();
+        let mut lokal: Lokal = self.var_unit_ini().collect();
         lokal.extend(tangkap.iter().cloned());
         lokal
     }

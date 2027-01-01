@@ -682,7 +682,7 @@ impl Penulis<'_> {
                 for x in elems { self.expr(x); }
             }
             Expr::Range { lo, hi, .. } => { self.opsi(lo); self.opsi(hi); }
-            Expr::MakeChan { cap, .. } => self.opsi(cap),
+            Expr::MakeChan { ty, cap, .. } => { self.anotasi(ty); self.opsi(cap); }
             Expr::PathExpr { segments, span } => self.jalur(segments, *span),
             Expr::Match { scrutinee, arms, .. } => { self.expr(scrutinee); self.lengan(arms); }
             Expr::If(i) => self.jika(i),

@@ -42,6 +42,14 @@ struct Pemuat {
     ruang: crate::ruang_tipe::Ruang,
 }
 
+/// Nomor berkas sebuah modul. Program diturunkan beberapa putaran dan modulnya dimuat ulang tiap putaran: dulu nomornya
+/// selalu baru, jadi catatan putaran lalu tidak pernah cocok dengan letak di modul (#1762).
+fn nomor_berkas(nama: &str, sumber: &str) -> u32 {
+    let lama = crate::diag::berkas_modul().lock().unwrap_or_else(|p| p.into_inner())
+        .iter().find(|b| b.name == nama && b.src == sumber).map(|b| b.id);
+    lama.unwrap_or_else(|| crate::diag::register_module_source(nama.to_string(), sumber.to_string()))
+}
+
 /// Nama unit lapis ketiga: builtin pustaka yang ditulis dalam JRG (`lapis.jrg`).
 pub const NAMA_LAPIS: &str = "<lapis>";
 
@@ -66,7 +74,7 @@ pub fn muat(utama: &ParsedFile, jalur: &[PathBuf]) -> Result<Vec<UnitLlvm>, Stri
 fn unit_lapis() -> Result<UnitLlvm, String> {
     // Method `Option`/`Result` milik prelude (`src/opsi.jrg`) ikut unit ini: `kunci_lapis("Option", m)`.
     let sumber = format!("{}\n{}\n", include_str!("lapis.jrg"), crate::opsi::badan());
-    let file_id = crate::diag::register_module_source(NAMA_LAPIS.to_string(), sumber.clone());
+    let file_id = nomor_berkas(NAMA_LAPIS, &sumber);
     let sf = SourceFile { id: file_id, name: NAMA_LAPIS.to_string(), src: sumber };
     let tokens = lex(&sf).map_err(|e| format!("lapis.jrg: {}", e.msg))?;
     let (mut file, errors) = parse(tokens, false);
@@ -115,7 +123,7 @@ impl Pemuat {
                 rantai.push(alias);
                 return Err(tandai(crate::module::pesan_impor_melingkar(&rantai)));
             }
-            let file_id = crate::diag::register_module_source(nama.clone(), sumber.clone());
+            let file_id = nomor_berkas(&nama, &sumber);
             let sf = SourceFile { id: file_id, name: nama.clone(), src: sumber };
             let galat = |g: Vec<(String, crate::lexer::Span)>| {
                 let (pesan, span) = crate::pipa::galat_parse_modul(&sf.src, &g);

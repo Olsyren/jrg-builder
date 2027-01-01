@@ -43,7 +43,9 @@ pub struct GlobalTables {
     /// Nama trait — cuma untuk menjelaskan `T` yang dipakai sebagai nilai.
     pub traits: Vec<String>,
     /// Method DEFAULT tiap trait, dan pasangan (tipe, trait) dari `impl Trait for Tipe`.
-    default_trait: HashMap<String, Vec<Rc<FnDecl>>>,
+    default_trait: HashMap<String, (usize, Vec<Rc<FnDecl>>)>,
+    /// (tipe, method) yang badannya default trait milik unit lain dari tipenya.
+    unit_bawaan: HashMap<(String, String), usize>,
     impl_trait: Vec<(String, String)>,
 }
 
@@ -65,6 +67,7 @@ impl GlobalTables {
             extern_desk: HashMap::new(),
             traits: Vec::new(),
             default_trait: HashMap::new(),
+            unit_bawaan: HashMap::new(),
             impl_trait: Vec::new(),
         }
     }
@@ -98,15 +101,17 @@ impl GlobalTables {
         // trait milik modul terdaftar sesudah `main`, jadi pasangan yang belum ketemu menunggu.
         let mut tunggu = Vec::new();
         for (tipe, tr) in std::mem::take(&mut self.impl_trait) {
-            let Some(daftar) = self.default_trait.get(&tr).cloned() else { tunggu.push((tipe, tr)); continue };
+            let Some((unit, daftar)) = self.default_trait.get(&tr).cloned() else { tunggu.push((tipe, tr)); continue };
             // Method `impl` milik leluhur menang atas default trait, seperti acuan (AGI-20261120-22).
             let leluhur: Vec<String> = self.silsilah(&tipe).into_iter().skip(1).collect();
             let dari_leluhur = |n: &str, impls: &HashMap<String, HashMap<String, Rc<FnDecl>>>| leluhur.iter()
                 .any(|l| impls.get(l).is_some_and(|m| m.contains_key(n)));
             let pakai: Vec<_> = daftar.into_iter().filter(|f| !dari_leluhur(&f.name, &self.impls)).collect();
-            let bucket = self.impls.entry(tipe).or_insert_with(HashMap::new);
+            let bucket = self.impls.entry(tipe.clone()).or_insert_with(HashMap::new);
             for f in pakai {
-                bucket.entry(f.name.clone()).or_insert(f);
+                if bucket.contains_key(&f.name) { continue; }
+                self.unit_bawaan.insert((tipe.clone(), f.name.clone()), unit);
+                bucket.insert(f.name.clone(), f);
             }
         }
         self.impl_trait = tunggu;
@@ -138,7 +143,7 @@ impl GlobalTables {
                         crate::parser::TraitItem::DefaultMethod(f) => Some(Rc::new(f.clone())),
                         _ => None,
                     }).collect();
-                    self.default_trait.insert(t.name.clone(), d);
+                    self.default_trait.insert(t.name.clone(), (self.unit_kumpul, d));
                 }
                 Item::Const(c) => { self.consts.insert(super::modul::kunci(self.unit_kumpul, &c.name), c.clone()); }
                 Item::Var(v) => {
@@ -190,6 +195,15 @@ impl GlobalTables {
                 bucket.insert(f.name.clone(), Rc::new(f.clone()));
             }
         }
+    }
+
+    /// Unit tempat badan method `m` atas penerima `t` berjalan: berkas tipe yang mendeklarasikannya (bisa leluhur), atau berkas
+    /// trait kalau badannya default trait.
+    pub(crate) fn unit_metode(&self, t: &str, m: &str) -> usize {
+        let pemilik = self.silsilah(t).into_iter().find(|p| self.impls.get(p).is_some_and(|i| i.contains_key(m)))
+            .unwrap_or_else(|| super::generik::dasar(t).to_string());
+        let unit = self.unit_tipe.get(&pemilik).copied().unwrap_or(0);
+        self.unit_bawaan.get(&(pemilik, m.to_string())).copied().unwrap_or(unit)
     }
 
     /// Silsilah sebuah struct: dirinya dulu, lalu induknya ke atas.

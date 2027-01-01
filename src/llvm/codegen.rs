@@ -242,6 +242,8 @@ pub struct Codegen {
     pub(crate) ret_ditebak: bool,
     /// Anotasi kembalian fungsi yang sedang disusun, `None` di closure tanpa anotasi — lihat `isi_anotasi`.
     pub(crate) kembali_te: Option<TypeExpr>,
+    /// Simbol fungsi yang sedang diturunkan kalau hasilnya tidak beranotasi (`codegen_ganti::catat_hasil`).
+    pub(crate) hasil_diduga: Option<String>,
     pub(crate) cur_fn_generics: TypeSubst,
     pub(crate) is_main_fn: bool,
     /// Fungsi yang sedang diturunkan (simbol, nama tampil): panggilan ke dirinya sendiri dicatat di `jrg_rekursi`.
@@ -324,9 +326,6 @@ pub struct Codegen {
     /// Indeks lebar (`u64`/`i128`) yang dijenuhkan `indeks_bulat`: (register jenuh, nilai asli `i128`) untuk kalimat
     /// luar batasnya — dulu kalimatnya menyebut `i64::MAX`, bukan angka yang ditulis.
     pub(crate) indeks_lebar: Option<(String, String)>,
-    /// `var` tingkat modul yang dideklarasikan `[]` dan tipe elemennya TIDAK bisa
-    /// disimpulkan dari program.
-    pub(crate) var_kosong_tak_tersimpulkan: Vec<String>,
 
     /// Fungsi BERSARANG yang terlihat di sini, satu lapis per blok.
     pub(crate) fn_bersarang: Vec<HashMap<String, (String, Rc<FnDecl>)>>,
@@ -599,7 +598,6 @@ impl Codegen {
             catatan_bayang: None,
             koersi_longgar: false,
             indeks_lebar: None,
-            var_kosong_tak_tersimpulkan: Vec::new(),
             fn_bersarang: Vec::new(),
             fn_bersarang_ke: 0,
             sarang_fn: HashMap::new(),
@@ -628,6 +626,7 @@ impl Codegen {
             cur_ret_ty: JrgType::Unit,
             ret_ditebak: false,
             kembali_te: None,
+            hasil_diduga: None,
             cur_fn_generics: TypeSubst::new(),
             is_main_fn: false,
             rekursi_kini: None,
@@ -1293,6 +1292,13 @@ impl Codegen {
         name
     }
 
+    /// Catat galat di deklarasi tipe `nama`, dengan berkas tempat tipe itu dideklarasikan.
+    fn lapor_di_tipe(&mut self, nama: &str, pesan: String, sp: Span) {
+        let u = self.tables.unit_tipe.get(super::generik::dasar(nama)).copied().unwrap_or(0);
+        let e = self.dengan_unit(u, |cg| cg.di_berkas_unit(super::galat::beri_span_bila_kosong(pesan, sp)));
+        self.errors.push(e);
+    }
+
     // ── struct / enum layout registration (non-generic user types) ─────
 
     pub fn register_all_struct_enum_layouts(&mut self) {
@@ -1329,8 +1335,7 @@ impl Codegen {
                         // Konteksnya ditambahkan sebagai `catatan:`, bukan ditempelkan di DEPAN
                         // pesan: `e` bisa sudah membawa penanda `[lo:hi]`, dan menempel di depan …
                         let pesan = format!("{}\ncatatan: dipakai sebagai tipe field `{}` di struct `{}`", e, f.name, pemilik);
-                        let sp = f.span;
-                        self.errors.push(crate::llvm::galat::beri_span_bila_kosong(pesan, sp));
+                        self.lapor_di_tipe(pemilik, pesan, f.span);
                         ok = false;
                     }
                 }
@@ -1362,8 +1367,7 @@ impl Codegen {
                                 Ok(rt) => out.push(rt),
                                 Err(e) => {
                                     let pesan = format!("{}\ncatatan: dipakai di variant `{}::{}`", e, en.name, v.name);
-                                    let sp = v.span;
-                                    self.errors.push(crate::llvm::galat::beri_span_bila_kosong(pesan, sp));
+                                    self.lapor_di_tipe(&en.name, pesan, v.span);
                                     ok = false;
                                 }
                             }
@@ -1377,8 +1381,7 @@ impl Codegen {
                                 Ok(rt) => out.push((f.name.clone(), rt)),
                                 Err(e) => {
                                     let pesan = format!("{}\ncatatan: dipakai sebagai tipe field `{}` di variant `{}::{}`", e, f.name, en.name, v.name);
-                                    let sp = f.span;
-                                    self.errors.push(crate::llvm::galat::beri_span_bila_kosong(pesan, sp));
+                                    self.lapor_di_tipe(&en.name, pesan, f.span);
                                     ok = false;
                                 }
                             }

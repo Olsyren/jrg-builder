@@ -267,18 +267,6 @@ fn generate_ir_inti(
 
     if !cg.errors.is_empty() {
         let mut errs = cg.errors.clone();
-        // Sebabnya ditambahkan di DEPAN, bukan di belakang.
-        if !cg.var_kosong_tak_tersimpulkan.is_empty() {
-            let mut nama: Vec<String> = cg.var_kosong_tak_tersimpulkan.iter()
-                .map(|n| modul::tampil(n).to_string()).collect();
-            nama.sort();
-            nama.dedup();
-            let daftar: Vec<String> = nama.iter().map(|n| format!("`{}`", n)).collect();
-            errs.insert(0, format!(
-                "{} dideklarasikan sebagai array kosong (`[]`) dan tipe elemennya tidak bisa disimpulkan dari program ini, jadi backend `--emit-llvm` memakai `int` sebagai bawaan — pemakaian dengan tipe elemen lain lalu ditolak, dan itu yang dilaporkan di bawah\n  bantuan: beri anotasi eksplisit, misalnya `var {}: []string = []`\n  catatan: kalau variabel itu memang dipakai dengan tipe elemen yang BERBEDA di tempat berbeda, itu pengetikan dinamis — interpreter dan VM membolehkannya karena keduanya menyimpan tipe bersama nilainya saat jalan, sedangkan backend statis butuh nilai bertag untuk itu",
-                daftar.join(" dan "),
-                nama[0]));
-        }
         errs.truncate(50);
         return Err(errs);
     }

@@ -31,6 +31,9 @@ pub fn pola_nama(p: &Pattern) -> Option<String> {
     super::codegen_access::pattern_simple_name_pub(p)
 }
 
+/// Kunci catatan hasil sebuah closure (`codegen_ganti::catat_hasil`): letak badannya, karena nomor simbolnya berubah tiap putaran.
+fn kunci_hasil_closure(badan: Span) -> String { format!("$clo{}_{}_{}", badan.file_id, badan.lo.0, badan.hi.0) }
+
 impl Codegen {
     /// Alokasikan sebuah lokal DI HEAP, bukan di `alloca`.
     pub fn kotak_lokal(&mut self, nama: &str, ty: &JrgType) -> String {
@@ -266,6 +269,7 @@ impl Codegen {
         &mut self, params: &[FnParam], ptys: &[JrgType], body: &Expr,
         tangkap: &[(String, JrgType, String)], rantai: &[Vec<JrgType>], span: Span,
     ) -> Result<JrgType, String> {
+        if let Some(t) = super::codegen_ganti::jenis_hasil(&kunci_hasil_closure(body.span())) { return Ok(t); }
         // Mesin penyimpulan yang SAMA dengan fungsi tanpa anotasi. Closure
         // dijadikan `FnDecl` sementara supaya tidak ada penyimpul kedua yang
         // bisa menyimpang dari yang pertama.
@@ -387,6 +391,7 @@ impl Codegen {
         // `periksa_nilai_terbuang` milik fungsi pembungkusnya tidak berlaku di sini.
         let ditebak_lama = std::mem::replace(&mut self.ret_ditebak, false);
         let te_lama = self.kembali_te.take();
+        let diduga_lama = self.hasil_diduga.replace(kunci_hasil_closure(body.span()));
         let nama_lama = std::mem::replace(&mut self.nama_diikat, None);
 
         // Tangkapan: `%env` adalah larik penunjuk ke kotak masing-masing.
@@ -420,7 +425,7 @@ impl Codegen {
 
         let v = self.codegen_expr(body, Some(ret))?;
         // Ekor closure seperti `return`: tangkapan dan `var` modul yang dikembalikan disalin (AGI-20261120-04).
-        let v = self.lepas_dari_self(body, v);
+        let v = if self.is_terminated() { v } else { self.lepas_dari_self(body, v) };
         self.emit_return(&v, ret);
         if !self.is_terminated() {
             self.emit_return(&Val::unit(), ret);
@@ -430,14 +435,16 @@ impl Codegen {
 
         let badan = self.take_function_body();
         let kepala = self.kepala_debug("<closure>", Some(body.span()));
+        // Tanpa `local_unnamed_addr`: `jrg_nama_fn` mengenali fungsi dari alamatnya, jadi penaut tidak boleh menyatukannya (#1700).
         self.tambah_definisi(format!(
-            "define internal {} @{}({}) local_unnamed_addr nounwind {{\n{kepala}{}}}\n",
+            "define internal {} @{}({}) nounwind {{\n{kepala}{}}}\n",
             ret.llvm_ret_ty(), super::mangle::llvm_quoted_ident(nama), sig.join(", "), badan));
         self.selesai_fungsi_kosong();
         self.tangkap_masuk = masuk_lama;
         self.rantai_hasil = rantai_lama;
         self.ret_ditebak = ditebak_lama;
         self.kembali_te = te_lama;
+        self.hasil_diduga = diduga_lama;
         self.nama_diikat = nama_lama;
         self.fn_bersarang = sarang_lama;
         (self.tipe_argumen, self.paruh_result, self.koleksi_arg) = tabel_lama;

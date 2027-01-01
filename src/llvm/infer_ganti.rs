@@ -20,12 +20,18 @@ impl Codegen {
             let mut p = self.enum_punya_varian(v, unit);
             if p.len() == 1 { p.pop() } else { None }
         };
+        // `E::V`, `modul::E::V`, dan `modul::V` (#1772).
+        let jalur = |s: &[String]| match s {
+            [m, e, _] if self.unit_alias(m).is_some() => kunci(e),
+            [e, v] => match self.enum_beralias(e, v) { c if c.len() == 1 => c.into_iter().next(), _ => kunci(e) },
+            _ => None,
+        };
         let (en, varian, isi): (String, &str, Vec<&Expr>) = match e {
             // `(0, [])`: larik kosong di dalam tuple ditulis dengan jenis isi yang belum tentu (`satukan_jenis`).
             Expr::Tuple { elems, .. } if !elems.is_empty() =>
                 return elems.iter().map(|x| self.tipe_atau_kosong(x, lokal, subst)).collect::<Option<Vec<_>>>().map(JrgType::Tuple),
             Expr::Closure { params, .. } => return Some(JrgType::Fn(vec![JrgType::Any; params.len()], Box::new(JrgType::Any))),
-            Expr::PathExpr { segments, .. } if segments.len() == 2 => (kunci(&segments[0])?, &segments[1], Vec::new()),
+            Expr::PathExpr { segments, .. } if segments.len() > 1 => (jalur(segments)?, segments.last()?, Vec::new()),
             // `o = o.unwrap_or(3)`: isinya. Method Option/Result lain dijawab `tipe_ekspresi`.
             Expr::Method { obj, method, args, .. } if matches!(method.as_str(), "unwrap" | "unwrap_or" | "unwrap_or_else" | "expect") => {
                 let Some(JrgType::Enum(n)) = self.tipe_ekspresi(obj, lokal, subst, "").or_else(|| self.tipe_konstruktor(obj, lokal, subst))
@@ -40,7 +46,7 @@ impl Codegen {
                 return Some(JrgType::Slice(Box::new(JrgType::int_bawaan()))),
             Expr::Ident(v, _) => (tunggal(v, true)?, v, Vec::new()),
             Expr::Call { func, args, .. } => match &**func {
-                Expr::PathExpr { segments, .. } if segments.len() == 2 => (kunci(&segments[0])?, &segments[1], args.iter().collect()),
+                Expr::PathExpr { segments, .. } if segments.len() > 1 => (jalur(segments)?, segments.last()?, args.iter().collect()),
                 Expr::Ident(v, _) => (tunggal(v, false)?, v, args.iter().collect()),
                 _ => return None,
             },

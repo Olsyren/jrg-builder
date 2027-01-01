@@ -681,13 +681,13 @@ impl Codegen {
                 let s = super::infer::tanpa_awalan_bawaan(segments);
                 // `alias::E::V(..)`: konstruktor varian enum milik modul.
                 if let [alias, e, v] = s {
-                    return self.unit_alias(alias).is_some() && self.enum_punya_varian(v, false).iter()
+                    return self.unit_alias(alias).is_some() && self.enum_program_bervarian(v, false).iter()
                         .any(|n| crate::ruang_tipe::bersih(super::generik::dasar(n)) == e.as_str());
                 }
                 let [ns, item] = s else { return false };
                 // `E::V(..)`, `Option::Some(..)`: konstruktor varian.
                 if matches!(ns.as_str(), "Option" | "Result") && matches!(item.as_str(), "Some" | "Ok" | "Err") { return true; }
-                if self.enum_punya_varian(item, false).iter().any(|e| super::generik::dasar(e) == ns.as_str()) { return true; }
+                if self.enum_program_bervarian(item, false).iter().any(|e| super::generik::dasar(e) == ns.as_str()) { return true; }
                 let nama = format!("{}::{}", ns, item);
                 // `canvas::m(c, ..)`: keadaan kanvas di `malloc`, bukan arena nilai (arena-rancangan E3). `Canvas::new`
                 // tidak: tiap putaran akan menambah kanvas yang tak pernah dilepas.
@@ -818,7 +818,7 @@ impl Codegen {
 
     /// Method milik tipe `t`: badannya berjalan di unit pemilik tipenya.
     fn metode_bersih(&mut self, t: &str, m: &str, f: &FnDecl) -> bool {
-        let u = self.tables.unit_tipe.get(super::generik::dasar(t)).copied().unwrap_or(0);
+        let u = self.tables.unit_metode(t, m);
         self.dengan_unit(u, |cg| cg.fungsi_bersih(&format!("{}::{}", t, m), f))
     }
 

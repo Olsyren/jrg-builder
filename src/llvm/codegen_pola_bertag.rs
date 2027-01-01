@@ -30,7 +30,7 @@ impl Codegen {
             return Some(if lebih { SasaranPola::Umum(n) } else { SasaranPola::Tipe(JrgType::Struct(n)) });
         }
         // Varian ber-field yang ditulis telanjang: pemiliknya satu di berkasnya (`cek_ganda`).
-        let mut pemilik = self.tables.enums.iter().filter(|(_, e)| e.variants.iter()
+        let mut pemilik = self.tables.enums.iter().filter(|(n, e)| self.enum_berkas_ini(n) && e.variants.iter()
             .any(|v| v.name == nt.name && matches!(v.kind, EnumVariantKind::Struct(_)))).map(|(n, _)| n.clone());
         match (pemilik.next(), pemilik.next()) { (Some(e), None) => enum_tunggal(&e), _ => None }
     }

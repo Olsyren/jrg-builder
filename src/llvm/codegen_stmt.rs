@@ -114,13 +114,15 @@ impl Codegen {
         self.fn_bersarang.push(lapis);
     }
 
-    /// Cari sebuah fungsi bersarang yang terlihat dari sini.
+    /// Simpan fungsi bersarang yang terlihat oleh `simbol`, dan unitnya: badannya milik berkas yang sedang diturunkan.
     pub fn catat_sarang(&mut self, simbol: &str) {
+        self.unit_simbol.entry(simbol.to_string()).or_insert(self.unit_kini);
         if self.sarang_fn.contains_key(simbol) { return; }
         let l = self.fn_bersarang.clone();
         self.sarang_fn.insert(simbol.to_string(), l);
     }
 
+    /// Cari sebuah fungsi bersarang yang terlihat dari sini.
     pub fn cari_fn_bersarang(&self, nama: &str) -> Option<(String, Rc<FnDecl>)> {
         for lapis in self.fn_bersarang.iter().rev() {
             if let Some(v) = lapis.get(nama) { return Some(v.clone()); }
@@ -142,7 +144,10 @@ impl Codegen {
         }
         // `match` sebagai pernyataan: nilai lengannya dibuang, jadi jenisnya tidak disatukan (#1672).
         if let Expr::Match { scrutinee, arms, span } = e {
-            return self.codegen_match_buang(scrutinee, arms, *span).map(|_| None);
+            let lama = self.masuk_span(*span);
+            let r = self.codegen_match_buang(scrutinee, arms, *span);
+            self.pulih_span(lama);
+            return r.map(|_| None);
         }
         // Nama telanjang yang ternyata sebuah FUNGSI: tidak mengerjakan apa
         // pun. Dua mesin acuan menolaknya sejak Fase KURUNG; di sini tipenya
@@ -315,8 +320,8 @@ impl Codegen {
 
     pub fn bind_pattern(&mut self, pat: &Pattern, v: &Val, ty: &JrgType) -> Result<(), String> {
         match pat {
-            // Nama berhuruf besar bisa varian unit (`let None = …`): ia MENGUJI, bukan mengikat.
-            Pattern::Ident { name, .. } if name.starts_with(char::is_uppercase) =>
+            // Varian unit (`let None = …`) MENGUJI, bukan mengikat.
+            Pattern::Ident { name, .. } if name == "None" || !self.enum_punya_varian(name, true).is_empty() =>
                 self.ikat_lewat_pencocok(pat, v, ty),
             Pattern::Ident { name, .. } => {
                 if name == "_" { return Ok(()); }
@@ -329,7 +334,7 @@ impl Codegen {
             }
             // Tuple yang memuat pola yang bisa gagal (`let (a, 5) = ..`) diuji UTUH: kalimat acuan
             // menyebut tipe nilai seluruhnya, bukan elemen yang gagal.
-            Pattern::Tuple { elems, .. } if elems.iter().any(Self::pola_bisa_gagal) || *ty == JrgType::Any =>
+            Pattern::Tuple { elems, .. } if elems.iter().any(|p| self.pola_bisa_gagal(p)) || *ty == JrgType::Any =>
                 self.ikat_lewat_pencocok(pat, v, ty),
             Pattern::Tuple { elems, .. } => {
                 let field_tys: Vec<JrgType> = match ty {
@@ -355,12 +360,12 @@ impl Codegen {
     }
 
     /// Apakah pola ini bisa TIDAK cocok (bukan cuma mengikat nama)?
-    fn pola_bisa_gagal(p: &Pattern) -> bool {
+    fn pola_bisa_gagal(&self, p: &Pattern) -> bool {
         match p {
-            Pattern::Ident { name, .. } => name.starts_with(char::is_uppercase),
+            Pattern::Ident { name, .. } => self.nama_menguji(name),
             Pattern::Wildcard(_) => false,
-            Pattern::Tuple { elems, .. } => elems.iter().any(Self::pola_bisa_gagal),
-            Pattern::Ref { inner, .. } => Self::pola_bisa_gagal(inner),
+            Pattern::Tuple { elems, .. } => elems.iter().any(|p| self.pola_bisa_gagal(p)),
+            Pattern::Ref { inner, .. } => self.pola_bisa_gagal(inner),
             _ => true,
         }
     }
@@ -829,6 +834,7 @@ impl Codegen {
             Some((ptr, ty)) => {
                 if acc.saw_valueless_branch {
                     // Some branch produced a value and another produced none.
+                    self.catat_hasil(&ty, &JrgType::Unit);
                     return Err(format!(
                         "`if` dipakai sebagai nilai bertipe `{}`, tetapi ada cabang yang tidak menghasilkan nilai — \
                          setiap cabang (termasuk `else`) harus diakhiri sebuah ekspresi",
@@ -1094,7 +1100,8 @@ impl Codegen {
     pub(crate) fn codegen_return(&mut self, r: &ReturnStmt) -> Result<(), String> {
         let ret_ty = self.cur_ret_ty.clone();
         if r.values.is_empty() {
-            self.emit_void_return();
+            // `return` telanjang di fungsi yang di tempat lain menjawab nilai.
+            if matches!(ret_ty, JrgType::Unit) || self.is_main_fn { self.emit_void_return(); } else { self.emit_return(&Val::unit(), &ret_ty); }
             return Ok(());
         }
         if r.values.len() == 1 {
